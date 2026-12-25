@@ -16,6 +16,7 @@
 const { execFile } = require('child_process');
 
 const OPENCODE_GO_CATALOG_URL = 'https://opencode.ai/inference/go/v1/models';
+const OPENCODE_CONSOLE_MODELS_URL = 'https://opencode.ai/console/api/v1/models';
 const OPENCODE_GO_DEFAULT_OPENAI_BASE = 'https://opencode.ai/inference/go/openai/v1';
 const OPENCODE_GO_DEFAULT_ANTHROPIC_BASE = 'https://opencode.ai/inference/go/anthropic/v1';
 
@@ -57,16 +58,73 @@ const FALLBACK_GO_MODELS = [
   { id: 'grok-4.7', name: 'Grok 4.7', recommendedApi: 'responses', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE }
 ];
 
-let goCatalogCache = { fetchedAt: 0, models: FALLBACK_GO_MODELS };
+let goCatalogCache = { fetchedAt: 0, keyTag: '', models: FALLBACK_GO_MODELS };
+
+function parseGoModelEntries(rawList) {
+  const supportedApis = new Set(['chat-completions', 'messages', 'responses']);
+  const parsed = [];
+  for (const m of rawList) {
+    if (!m || !m.id) continue;
+    const rec = String(m.recommended_api || '').trim();
+    const apiMap = m.api && typeof m.api === 'object' ? m.api : {};
+    let chosenApi = supportedApis.has(rec) ? rec : '';
+    if (!chosenApi) {
+      if (apiMap['chat-completions']) chosenApi = 'chat-completions';
+      else if (apiMap.messages) chosenApi = 'messages';
+      else if (apiMap.responses) chosenApi = 'responses';
+    }
+    if (!chosenApi) continue;
+    const apiObj = apiMap[chosenApi] || {};
+    const baseUrl = String(apiObj.base_url || (chosenApi === 'messages' ? OPENCODE_GO_DEFAULT_ANTHROPIC_BASE : OPENCODE_GO_DEFAULT_OPENAI_BASE)).replace(/\/+$/, '');
+    parsed.push({
+      id: String(m.id),
+      name: String(m.name || m.id),
+      recommendedApi: chosenApi,
+      baseUrl,
+      featured: !!(m.go && m.go.featured)
+    });
+  }
+  return parsed;
+}
 
 /**
- * 拉取并缓存 OpenCode Go 官方实时模型目录（过滤掉 embeddings / systemone 等非对话模型）
+ * 拉取并缓存 OpenCode Go 官方实时模型目录
+ * 若传入 apiKey，优先查询账户已开通的 opencode-go 专属模型清单（避免列出未启用模型）
  */
-async function fetchOpenCodeGoModels(force = false) {
+async function fetchOpenCodeGoModels(force = false, apiKey = '') {
   const now = Date.now();
-  if (!force && goCatalogCache.fetchedAt > 0 && (now - goCatalogCache.fetchedAt) < 15 * 60 * 1000) {
-    return { ok: true, cached: true, models: goCatalogCache.models };
+  const cleanKey = String(apiKey || '').trim();
+  const keyTag = cleanKey ? cleanKey.slice(-6) : 'public';
+  if (!force && goCatalogCache.fetchedAt > 0 && goCatalogCache.keyTag === keyTag && (now - goCatalogCache.fetchedAt) < 15 * 60 * 1000) {
+    return { ok: true, cached: true, scoped: !!cleanKey, models: goCatalogCache.models };
   }
+
+  // 1) 若已有 API Key，优先拉取当前工作区实际开通的 OpenCode Go 模型
+  if (cleanKey) {
+    const c1 = new AbortController();
+    const t1 = setTimeout(() => c1.abort(), 8000);
+    try {
+      const r1 = await fetch(OPENCODE_CONSOLE_MODELS_URL, {
+        signal: c1.signal,
+        headers: { 'User-Agent': 'DeskCore/1.1', 'Authorization': 'Bearer ' + cleanKey }
+      });
+      if (r1.ok) {
+        const j1 = await r1.json();
+        const goMap = j1 && j1['opencode-go'] && j1['opencode-go'].models;
+        const rawArr = goMap && typeof goMap === 'object' ? Object.values(goMap) : [];
+        const parsed = parseGoModelEntries(rawArr);
+        if (parsed.length > 0) {
+          goCatalogCache = { fetchedAt: now, keyTag, models: parsed };
+          return { ok: true, cached: false, scoped: true, models: parsed };
+        }
+      }
+    } catch (_) {
+    } finally {
+      clearTimeout(t1);
+    }
+  }
+
+  // 2) 回退公共 OpenCode Go 目录
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), 8000);
   try {
@@ -77,35 +135,12 @@ async function fetchOpenCodeGoModels(force = false) {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const json = await r.json();
     const rawList = Array.isArray(json && json.data) ? json.data : [];
-    const supportedApis = new Set(['chat-completions', 'messages', 'responses']);
-    const parsed = [];
-    for (const m of rawList) {
-      if (!m || !m.id) continue;
-      const rec = String(m.recommended_api || '').trim();
-      const apiMap = m.api && typeof m.api === 'object' ? m.api : {};
-      let chosenApi = supportedApis.has(rec) ? rec : '';
-      if (!chosenApi) {
-        if (apiMap['chat-completions']) chosenApi = 'chat-completions';
-        else if (apiMap.messages) chosenApi = 'messages';
-        else if (apiMap.responses) chosenApi = 'responses';
-      }
-      if (!chosenApi) continue;
-      const apiObj = apiMap[chosenApi] || {};
-      const baseUrl = String(apiObj.base_url || (chosenApi === 'messages' ? OPENCODE_GO_DEFAULT_ANTHROPIC_BASE : OPENCODE_GO_DEFAULT_OPENAI_BASE)).replace(/\/+$/, '');
-      parsed.push({
-        id: String(m.id),
-        name: String(m.name || m.id),
-        recommendedApi: chosenApi,
-        baseUrl,
-        featured: !!(m.go && m.go.featured)
-      });
-    }
+    const parsed = parseGoModelEntries(rawList);
     if (parsed.length > 0) {
-      goCatalogCache = { fetchedAt: now, models: parsed };
-      return { ok: true, cached: false, models: parsed };
+      goCatalogCache = { fetchedAt: now, keyTag, models: parsed };
+      return { ok: true, cached: false, scoped: false, models: parsed };
     }
   } catch (_) {
-    // 网络异常时优雅回退内置目录
   } finally {
     clearTimeout(t);
   }
@@ -441,12 +476,38 @@ function callOpenCodeCli(promptObj, aiCfg) {
 }
 
 /**
+ * 生成 OpenCode Go 网关所需的会话路由头（按日复用 session ID 提升缓存命中）
+ */
+function buildOpenCodeHeaders() {
+  const day = new Date().toISOString().slice(0, 10);
+  const reqId = 'dc-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+  return {
+    'x-opencode-session': 'desk-core-voice-' + day,
+    'x-opencode-request': reqId,
+    'x-opencode-client': 'desk-core'
+  };
+}
+
+/**
  * 调用 OpenAI Chat Completions 兼容 HTTP 接口
  */
-async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag) {
+async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}, extraBody = {}) {
   const endpoint = baseUrl.replace(/\/+$/, '') + (/\/chat\/completions$/i.test(baseUrl) ? '' : '/chat/completions');
-  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.1' };
+  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.1', ...extraHeaders };
   if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
+
+  const reqBody = {
+    model: model || 'deepseek-v4.1-flash',
+    max_tokens: 400,
+    messages: [
+      { role: 'system', content: promptObj.system },
+      { role: 'user', content: promptObj.user }
+    ],
+    ...extraBody
+  };
+  if (reqBody.temperature === undefined && !/^opencode-go:/i.test(String(routeTag || ''))) {
+    reqBody.temperature = 0.6;
+  }
 
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), 25000);
@@ -455,19 +516,11 @@ async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag) {
       method: 'POST',
       signal: c.signal,
       headers,
-      body: JSON.stringify({
-        model: model || 'deepseek-v4.1-flash',
-        temperature: 0.6,
-        max_tokens: 400,
-        messages: [
-          { role: 'system', content: promptObj.system },
-          { role: 'user', content: promptObj.user }
-        ]
-      })
+      body: JSON.stringify(reqBody)
     });
     if (!r.ok) {
       const errBody = await r.text().catch(() => '');
-      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 140)}`);
+      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 180)}`);
     }
     const data = await r.json();
     const msg = data && data.choices && data.choices[0] && data.choices[0].message;
@@ -482,12 +535,13 @@ async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag) {
 /**
  * 调用 Anthropic Messages 兼容 HTTP 接口（如 OpenCode Go 里的 claude-haiku-5-5 / qwen3.8-flash）
  */
-async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag) {
+async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}) {
   const endpoint = baseUrl.replace(/\/+$/, '') + (/\/messages$/i.test(baseUrl) ? '' : '/messages');
   const headers = {
     'Content-Type': 'application/json',
     'User-Agent': 'DeskCore/1.1',
-    'anthropic-version': '2023-06-01'
+    'anthropic-version': '2023-06-01',
+    ...extraHeaders
   };
   if (apiKey) {
     headers['x-api-key'] = apiKey;
@@ -510,7 +564,7 @@ async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag
     });
     if (!r.ok) {
       const errBody = await r.text().catch(() => '');
-      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 140)}`);
+      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 180)}`);
     }
     const data = await r.json();
     const blocks = Array.isArray(data && data.content) ? data.content : [];
@@ -525,9 +579,9 @@ async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag
 /**
  * 调用 OpenAI Responses 兼容 HTTP 接口（如 OpenCode Go 里的 gpt-5.6-luna / grok-4.7）
  */
-async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag) {
+async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}) {
   const endpoint = baseUrl.replace(/\/+$/, '') + (/\/responses$/i.test(baseUrl) ? '' : '/responses');
-  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.1' };
+  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.1', ...extraHeaders };
   if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
 
   const c = new AbortController();
@@ -546,7 +600,7 @@ async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag) 
     });
     if (!r.ok) {
       const errBody = await r.text().catch(() => '');
-      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 140)}`);
+      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 180)}`);
     }
     const data = await r.json();
     let text = typeof data.output_text === 'string' ? data.output_text.trim() : '';
@@ -577,19 +631,20 @@ async function callOpenCodeGo(promptObj, aiCfg) {
   const model = String((aiCfg && aiCfg.opencodeGoModel) || 'deepseek-v4.1-flash').trim().replace(/^opencode-go\//i, '');
   const customBase = String((aiCfg && aiCfg.opencodeGoBaseUrl) || '').trim().replace(/\/+$/, '');
 
-  const catalog = await fetchOpenCodeGoModels(false);
+  const catalog = await fetchOpenCodeGoModels(false, apiKey);
   const meta = (catalog.models || []).find(m => m.id === model);
   const proto = meta ? meta.recommendedApi : (/^(claude|qwen)/i.test(model) ? 'messages' : (/^(gpt|grok|muse|subq)/i.test(model) ? 'responses' : 'chat-completions'));
   const baseUrl = customBase || (meta && meta.baseUrl) || (proto === 'messages' ? OPENCODE_GO_DEFAULT_ANTHROPIC_BASE : OPENCODE_GO_DEFAULT_OPENAI_BASE);
   const routeTag = 'opencode-go:' + model;
+  const ocHeaders = buildOpenCodeHeaders();
 
   if (proto === 'messages') {
-    return await callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag);
+    return await callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag, ocHeaders);
   }
   if (proto === 'responses') {
-    return await callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag);
+    return await callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, ocHeaders);
   }
-  return await callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag);
+  return await callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, ocHeaders);
 }
 
 /**

@@ -1059,10 +1059,10 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, msg: '中枢节点与 AI 配置已保存并立即生效' });
   }
 
-  // 拉取 OpenCode Go 官方实时对话模型目录（由本机中枢代理，无浏览器 CORS 限制）
+  // 拉取 OpenCode Go 官方实时对话模型目录（若已填 Key 则精准拉取当前账户已开通的模型）
   if (urlPath === '/api/ai/opencode-go/models' && req.method === 'GET') {
     const force = parsedUrl.searchParams.get('refresh') === '1';
-    const data = await assistant.fetchOpenCodeGoModels(force);
+    const data = await assistant.fetchOpenCodeGoModels(force, appConfig.aiRouter.opencodeGoApiKey);
     return sendJson(res, 200, data);
   }
 
