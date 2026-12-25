@@ -222,14 +222,19 @@ body.core-autonomous .pc-only-btn {
 }
 .voice-bars span {
   width: 0.22rem;
-  height: 0.45rem;
+  height: 1.55rem;
   border-radius: 999px;
   background: linear-gradient(180deg, #38bdf8, #818cf8);
+  transform: scaleY(0.28);
+  transform-origin: center;
+}
+.voice-hud.show .voice-bars span {
+  will-change: transform, opacity;
   animation: voiceWave 0.9s ease-in-out infinite;
 }
-.voice-bars span:nth-child(2) { animation-delay: 0.14s; }
-.voice-bars span:nth-child(3) { animation-delay: 0.28s; }
-.voice-bars span:nth-child(4) { animation-delay: 0.42s; }
+.voice-hud.show .voice-bars span:nth-child(2) { animation-delay: 0.14s; }
+.voice-hud.show .voice-bars span:nth-child(3) { animation-delay: 0.28s; }
+.voice-hud.show .voice-bars span:nth-child(4) { animation-delay: 0.42s; }
 .voice-hud.state-speaking .voice-bars span {
   background: linear-gradient(180deg, #34d399, #38bdf8);
 }
@@ -237,8 +242,8 @@ body.core-autonomous .pc-only-btn {
   background: linear-gradient(180deg, #fbbf24, #c084fc);
 }
 @keyframes voiceWave {
-  0%, 100% { height: 0.42rem; opacity: 0.65; }
-  50% { height: 1.65rem; opacity: 1; }
+  0%, 100% { transform: scaleY(0.28); opacity: 0.65; }
+  50% { transform: scaleY(1); opacity: 1; }
 }
 .voice-body {
   flex: 1;
