@@ -30,7 +30,28 @@
     };
     const wakeTxt = voice.wakeWord ? `「${voice.wakeWord}」· ` : '';
     el('voiceHudState').textContent = wakeTxt + (stateLabels[st] || st);
-    el('voiceHudRoute').textContent = (compute && compute.labelZh) || '中枢路由';
+    const spkEl = el('voiceHudSpeaker');
+    if (spkEl) {
+      const spk = voice.speaker;
+      if (spk && spk.provided && spk.enrolledCount > 0) {
+        const pct = Math.round((spk.score || 0) * 100);
+        spkEl.style.display = 'inline-flex';
+        spkEl.classList.remove('owner', 'member', 'guest');
+        if (spk.isOwner) {
+          spkEl.classList.add('owner');
+          spkEl.textContent = `🛡️ ${spk.name || '主人'} ${pct}%`;
+        } else if (spk.verified) {
+          spkEl.classList.add('member');
+          spkEl.textContent = `👤 ${spk.name || '成员'} ${pct}%`;
+        } else {
+          spkEl.classList.add('guest');
+          spkEl.textContent = `🫧 访客`;
+        }
+      } else {
+        spkEl.style.display = 'none';
+      }
+    }
+    el('voiceHudRoute').textContent = voice.computeSource || (compute && compute.labelZh) || '中枢路由';
     el('voiceHudTranscript').textContent = voice.transcript || '';
     el('voiceHudReply').textContent = voice.reply || '';
     el('voiceHudReply').style.display = voice.reply ? '' : 'none';
@@ -210,6 +231,125 @@
     }
   };
 
+  let cachedGoModels = [];
+
+  function populateGoModelSelect(models, currentId) {
+    const sel = el('coreGoModelSel');
+    if (!sel) return;
+    const list = Array.isArray(models) && models.length ? models : [];
+    const target = String(currentId || (el('coreGoModelCustom') && el('coreGoModelCustom').value) || 'deepseek-v4.1-flash').trim();
+    sel.innerHTML = '';
+    let found = false;
+    for (const m of list) {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      const protoTag = m.recommendedApi === 'messages' ? ' [Anthropic]' : (m.recommendedApi === 'responses' ? ' [Responses]' : '');
+      opt.textContent = `${m.id} — ${m.name || m.id}${protoTag}`;
+      if (m.id === target) {
+        opt.selected = true;
+        found = true;
+      }
+      sel.appendChild(opt);
+    }
+    if (!found && target) {
+      const opt = document.createElement('option');
+      opt.value = target;
+      opt.textContent = `${target} (自定义)`;
+      opt.selected = true;
+      sel.insertBefore(opt, sel.firstChild);
+    }
+  }
+
+  window.refreshOpenCodeGoModels = async function (force) {
+    const btn = el('btnRefreshGoModels');
+    if (btn) btn.textContent = '⏳ 拉取中...';
+    try {
+      const r = await fetch('./api/ai/opencode-go/models' + (force ? '?refresh=1' : ''), { cache: 'no-store' });
+      const d = await r.json();
+      if (d && Array.isArray(d.models)) {
+        cachedGoModels = d.models;
+        const cur = el('coreGoModelCustom') ? el('coreGoModelCustom').value.trim() : 'deepseek-v4.1-flash';
+        populateGoModelSelect(cachedGoModels, cur);
+        if (force && typeof showToast === 'function') {
+          showToast(`✅ 已同步 ${cachedGoModels.length} 个 OpenCode Go 可用模型`);
+        }
+      }
+    } catch (_) {
+      if (force && typeof showToast === 'function') showToast('拉取 OpenCode Go 模型目录失败，已使用内置清单');
+    } finally {
+      if (btn) btn.textContent = '🔄 刷新目录';
+    }
+  };
+
+  window.onGoModelSelectChange = function () {
+    const sel = el('coreGoModelSel');
+    const custom = el('coreGoModelCustom');
+    if (sel && custom) custom.value = sel.value;
+  };
+
+  window.onCoreAiProviderChange = function () {
+    const p = el('coreAiProvider') ? el('coreAiProvider').value : 'opencode';
+    const goBox = el('coreGoPanel');
+    if (goBox) goBox.classList.toggle('active-go', p === 'opencode-go');
+  };
+
+  window.clearOpenCodeGoKey = async function () {
+    try {
+      const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
+      const res = await fetcher('./api/core/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ aiRouter: { clearOpencodeGoKey: true } })
+      });
+      const d = await res.json();
+      if (el('coreGoKey')) el('coreGoKey').value = '';
+      if (el('coreGoKeyBadge')) {
+        el('coreGoKeyBadge').textContent = '未配置';
+        el('coreGoKeyBadge').classList.remove('ok');
+      }
+      if (typeof showToast === 'function') showToast(d.ok ? '已清除本地 OpenCode Go Key' : '清除失败');
+    } catch (_) {}
+  };
+
+  window.testCoreAiConnection = async function () {
+    const btn = el('btnTestAiConn');
+    if (btn) btn.textContent = '⏳ 测试中...';
+    const provider = el('coreAiProvider') ? el('coreAiProvider').value : 'opencode';
+    const payload = {
+      aiRouter: {
+        provider,
+        opencodeGoModel: (el('coreGoModelCustom') && el('coreGoModelCustom').value.trim()) || (el('coreGoModelSel') && el('coreGoModelSel').value) || 'deepseek-v4.1-flash',
+        opencodeGoBaseUrl: el('coreGoBaseUrl') ? el('coreGoBaseUrl').value.trim() : '',
+        opencodeModel: el('coreOcModel') ? el('coreOcModel').value.trim() : 'opencode/deepseek-v4.1-flash-free',
+        cloudApiBase: el('coreCloudBase') ? el('coreCloudBase').value.trim() : '',
+        cloudModel: el('coreCloudModel') ? el('coreCloudModel').value.trim() : ''
+      }
+    };
+    const goKey = el('coreGoKey') ? el('coreGoKey').value.trim() : '';
+    if (goKey) payload.aiRouter.opencodeGoApiKey = goKey;
+    const cloudKey = el('coreCloudKey') ? el('coreCloudKey').value.trim() : '';
+    if (cloudKey) payload.aiRouter.cloudApiKey = cloudKey;
+
+    try {
+      const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
+      const res = await fetcher('./api/ai/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const d = await res.json();
+      if (d.ok) {
+        if (typeof showToast === 'function') showToast(`✅ 连通成功 (${d.latencyMs}ms · ${d.route})：${d.reply}`);
+      } else {
+        if (typeof showToast === 'function') showToast(`❌ 测试失败：${d.error || '请检查 Key 与网络'}`);
+      }
+    } catch (_) {
+      if (typeof showToast === 'function') showToast('❌ 测试请求失败');
+    } finally {
+      if (btn) btn.textContent = '⚡ 测试 AI 连通';
+    }
+  };
+
   // 打开中枢节点管理弹窗并加载可编辑配置
   window.openCoreModal = async function () {
     if (typeof openModal === 'function') openModal('modalCore');
@@ -219,20 +359,44 @@
       const res = await fetch('./api/core/config', { cache: 'no-store' });
       const d = await res.json();
       if (d && d.ok) {
+        const ai = d.aiRouter || {};
         if (el('corePcName')) el('corePcName').value = (d.pcNode && d.pcNode.name) || '';
         if (el('corePcUrl')) el('corePcUrl').value = (d.pcNode && d.pcNode.baseUrl) || '';
         if (el('corePcMac')) el('corePcMac').value = (d.pcNode && d.pcNode.mac) || '';
         if (el('corePcBcast')) el('corePcBcast').value = (d.pcNode && d.pcNode.broadcast) || '';
         if (el('corePcComputeUrl')) el('corePcComputeUrl').value = (d.pcNode && d.pcNode.computeUrl) || '';
-        if (el('coreOcModel')) el('coreOcModel').value = (d.aiRouter && d.aiRouter.opencodeModel) || 'opencode/deepseek-v4.1-flash-free';
-        if (el('corePcAiModel')) el('corePcAiModel').value = (d.aiRouter && d.aiRouter.pcAiModel) || '';
-        if (el('coreCloudBase')) el('coreCloudBase').value = (d.aiRouter && d.aiRouter.cloudApiBase) || '';
-        if (el('coreCloudModel')) el('coreCloudModel').value = (d.aiRouter && d.aiRouter.cloudModel) || '';
+        if (el('coreAiProvider')) el('coreAiProvider').value = ai.provider || 'opencode';
+        if (el('coreVpPolicy')) el('coreVpPolicy').value = ai.voiceprintPolicy || 'tiered';
+        if (el('coreGoKey')) el('coreGoKey').value = '';
+        if (el('coreGoKeyBadge')) {
+          el('coreGoKeyBadge').textContent = ai.hasOpencodeGoKey ? `已保存 (${ai.opencodeGoKeyMask || '****'})` : '未配置';
+          el('coreGoKeyBadge').classList.toggle('ok', !!ai.hasOpencodeGoKey);
+        }
+        if (el('coreGoModelCustom')) el('coreGoModelCustom').value = ai.opencodeGoModel || 'deepseek-v4.1-flash';
+        if (el('coreGoBaseUrl')) el('coreGoBaseUrl').value = ai.opencodeGoBaseUrl || '';
+        if (el('coreOcModel')) el('coreOcModel').value = ai.opencodeModel || 'opencode/deepseek-v4.1-flash-free';
+        if (el('corePcAiModel')) el('corePcAiModel').value = ai.pcAiModel || '';
+        if (el('coreCloudBase')) el('coreCloudBase').value = ai.cloudApiBase || '';
+        if (el('coreCloudModel')) el('coreCloudModel').value = ai.cloudModel || '';
+        if (el('coreCloudKey')) el('coreCloudKey').value = '';
+        if (el('coreCloudKeyBadge')) {
+          el('coreCloudKeyBadge').textContent = ai.hasCloudKey ? `已保存 (${ai.cloudKeyMask || '****'})` : '未配置';
+          el('coreCloudKeyBadge').classList.toggle('ok', !!ai.hasCloudKey);
+        }
+        window.onCoreAiProviderChange();
+        window.refreshOpenCodeGoModels(false);
       }
     } catch (_) {}
   };
 
   window.saveCoreNodeConfig = async function () {
+    const goKeyVal = el('coreGoKey') ? el('coreGoKey').value.trim() : '';
+    let providerVal = el('coreAiProvider') ? el('coreAiProvider').value : 'opencode';
+    // 若用户刚刚填入了 OpenCode Go Key 而忘了切引擎下拉，自动帮切到 opencode-go
+    if (goKeyVal && providerVal === 'opencode') {
+      providerVal = 'opencode-go';
+      if (el('coreAiProvider')) el('coreAiProvider').value = 'opencode-go';
+    }
     const payload = {
       pcNode: {
         name: el('corePcName') ? el('corePcName').value.trim() : '',
@@ -242,14 +406,18 @@
         computeUrl: el('corePcComputeUrl') ? el('corePcComputeUrl').value.trim() : ''
       },
       aiRouter: {
-        provider: 'opencode',
+        provider: providerVal,
         preferPcCompute: true,
+        opencodeGoModel: (el('coreGoModelCustom') && el('coreGoModelCustom').value.trim()) || (el('coreGoModelSel') && el('coreGoModelSel').value) || 'deepseek-v4.1-flash',
+        opencodeGoBaseUrl: el('coreGoBaseUrl') ? el('coreGoBaseUrl').value.trim() : '',
         opencodeModel: el('coreOcModel') ? el('coreOcModel').value.trim() : 'opencode/deepseek-v4.1-flash-free',
         pcAiModel: el('corePcAiModel') ? el('corePcAiModel').value.trim() : '',
         cloudApiBase: el('coreCloudBase') ? el('coreCloudBase').value.trim() : '',
-        cloudModel: el('coreCloudModel') ? el('coreCloudModel').value.trim() : ''
+        cloudModel: el('coreCloudModel') ? el('coreCloudModel').value.trim() : '',
+        voiceprintPolicy: el('coreVpPolicy') ? el('coreVpPolicy').value : 'tiered'
       }
     };
+    if (goKeyVal) payload.aiRouter.opencodeGoApiKey = goKeyVal;
     const keyVal = el('coreCloudKey') ? el('coreCloudKey').value.trim() : '';
     if (keyVal) payload.aiRouter.cloudApiKey = keyVal;
 
@@ -261,6 +429,11 @@
         body: JSON.stringify(payload)
       });
       const d = await res.json();
+      if (d.ok) {
+        if (el('coreGoKey')) el('coreGoKey').value = '';
+        if (el('coreCloudKey')) el('coreCloudKey').value = '';
+        window.openCoreModal();
+      }
       if (typeof showToast === 'function') showToast(d.msg || (d.ok ? '已保存' : '保存失败'));
       if (d.ok && typeof pollStatus === 'function') setTimeout(pollStatus, 350);
     } catch (_) {
@@ -296,18 +469,26 @@
       if (typeof showToast === 'function') showToast('请输入一条语音指令进行测试');
       return;
     }
+    const roleMode = el('coreVoiceTestRole') ? el('coreVoiceTestRole').value : 'none';
+    const bodyObj = { text: txt, wakeWord: '小七小七' };
+    if (roleMode === 'owner') {
+      bodyObj.speaker = { name: '主人', role: 'owner', score: 0.91, verified: true, enrolledCount: 1 };
+    } else if (roleMode === 'guest') {
+      bodyObj.speaker = { name: '访客', role: 'guest', score: 0.28, verified: false, enrolledCount: 1 };
+    }
     if (el('modalCore')) el('modalCore').classList.remove('open');
     try {
       const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
       const res = await fetcher('./api/assistant/command', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: txt, wakeWord: '小七小七' })
+        body: JSON.stringify(bodyObj)
       });
       const d = await res.json();
       if (inp) inp.value = '';
       if (typeof pollStatus === 'function') setTimeout(pollStatus, 250);
-      if (typeof showToast === 'function') showToast(d.reply || (d.ok ? '已执行' : '执行失败'));
+      const msg = d.silent ? '🔒 严格声纹模式：已静默拦截访客指令' : (d.reply || (d.ok ? '已执行' : '执行失败'));
+      if (typeof showToast === 'function') showToast(msg);
     } catch (_) {
       if (typeof showToast === 'function') showToast('指令发送失败');
     }

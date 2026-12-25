@@ -20,6 +20,8 @@ import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
 import kotlin.math.PI
@@ -27,7 +29,12 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * 全离线中文语音引擎：Sherpa-ONNX 唤醒词 (KWS) + 静音断句 (Silero VAD) + 离线识别 (Paraformer) + 离线女声播报 (VITS)
+ * 全离线中文语音引擎：
+ *   1) KWS 唤醒词（小七小七 / 你好小七，单线程低功耗）
+ *   2) Silero VAD 静音断句
+ *   3) 3D-Speaker CAM++ 离线中文声纹（192 维说话人向量提取）
+ *   4) Paraformer int8 离线中文识别
+ *   5) VITS 离线中文女声播报
  */
 class VoiceEngine(private val assets: AssetManager) {
     companion object {
@@ -38,6 +45,7 @@ class VoiceEngine(private val assets: AssetManager) {
     private var kws: KeywordSpotter? = null
     private var kwsStream: OnlineStream? = null
     private var vad: Vad? = null
+    private var speakerExtractor: SpeakerEmbeddingExtractor? = null
     private var asr: OfflineRecognizer? = null
     private var tts: OfflineTts? = null
 
@@ -45,9 +53,13 @@ class VoiceEngine(private val assets: AssetManager) {
     var isReady = false
         private set
 
+    @Volatile
+    var speakerReady = false
+        private set
+
     fun initAll(keywordsThreshold: Float = 0.25f, onProgress: (String) -> Unit = {}) {
         release()
-        onProgress("正在加载离线唤醒模型（小七小七）...")
+        onProgress("正在加载离线唤醒模型（小七小七 · 低功耗）...")
         val kwsCfg = KeywordSpotterConfig(
             featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
             modelConfig = OnlineModelConfig(
@@ -57,7 +69,7 @@ class VoiceEngine(private val assets: AssetManager) {
                     joiner = "models/kws/joiner.onnx"
                 ),
                 tokens = "models/kws/tokens.txt",
-                numThreads = 2,
+                numThreads = 1, // 单线程低功耗，配合能量门限大幅降低 24h 待机 CPU
                 debug = false,
                 provider = "cpu"
             ),
@@ -86,6 +98,22 @@ class VoiceEngine(private val assets: AssetManager) {
             debug = false
         )
         vad = Vad(assetManager = assets, config = vadCfg)
+
+        onProgress("正在加载离线声纹模型 (3D-Speaker CAM++)...")
+        try {
+            val spkCfg = SpeakerEmbeddingExtractorConfig(
+                model = "models/speaker/campplus.onnx",
+                numThreads = 1,
+                debug = false,
+                provider = "cpu"
+            )
+            speakerExtractor = SpeakerEmbeddingExtractor(assetManager = assets, config = spkCfg)
+            speakerReady = true
+            Log.i(TAG, "Speaker CAM++ ready, dim=${speakerExtractor!!.dim()}")
+        } catch (e: Exception) {
+            speakerReady = false
+            Log.w(TAG, "Speaker model init skipped: ${e.message}")
+        }
 
         onProgress("正在加载离线中文识别模型 (Paraformer)...")
         val asrCfg = OfflineRecognizerConfig(
@@ -122,8 +150,8 @@ class VoiceEngine(private val assets: AssetManager) {
         tts = OfflineTts(assetManager = assets, config = ttsCfg)
 
         isReady = true
-        onProgress("全部离线语音引擎就绪")
-        Log.i(TAG, "All offline models initialized successfully")
+        onProgress(if (speakerReady) "全部 5 套离线语音与声纹引擎就绪" else "离线语音引擎就绪（未检测到声纹模型）")
+        Log.i(TAG, "All offline models initialized successfully (speakerReady=$speakerReady)")
     }
 
     /**
@@ -181,6 +209,28 @@ class VoiceEngine(private val assets: AssetManager) {
         }
         if (all.isEmpty()) return null
         return FloatArray(all.size) { all[it] }
+    }
+
+    /**
+     * 提取 192 维离线声纹特征向量（仅在唤醒后或声纹录入时调用，待机 0 消耗）
+     */
+    fun extractSpeakerEmbedding(samples: FloatArray): FloatArray? {
+        val ext = speakerExtractor ?: return null
+        // 至少 0.45 秒音频以保证声纹区分度
+        if (samples.size < (SAMPLE_RATE * 45) / 100) return null
+        val stream = ext.createStream()
+        return try {
+            stream.acceptWaveform(samples, SAMPLE_RATE)
+            stream.inputFinished()
+            if (!ext.isReady(stream)) return null
+            val raw = ext.compute(stream)
+            if (raw.isEmpty()) null else VoiceprintStore.l2Normalize(raw)
+        } catch (e: Exception) {
+            Log.e(TAG, "Speaker embedding error: ${e.message}")
+            null
+        } finally {
+            stream.release()
+        }
     }
 
     /**
@@ -279,14 +329,17 @@ class VoiceEngine(private val assets: AssetManager) {
 
     fun release() {
         isReady = false
+        speakerReady = false
         try { kwsStream?.release() } catch (_: Exception) {}
         try { kws?.release() } catch (_: Exception) {}
         try { vad?.release() } catch (_: Exception) {}
+        try { speakerExtractor?.release() } catch (_: Exception) {}
         try { asr?.release() } catch (_: Exception) {}
         try { tts?.release() } catch (_: Exception) {}
         kwsStream = null
         kws = null
         vad = null
+        speakerExtractor = null
         asr = null
         tts = null
     }

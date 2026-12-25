@@ -31,7 +31,7 @@ foreach ($sh in @('start-termux.sh', 'stop-termux.sh', 'boot-termux.sh')) {
 
 Write-Host "[1/4] 打包 desk-core ..."
 if (Test-Path $stageTar) { Remove-Item $stageTar -Force }
-tar.exe -cf $stageTar -C $root --exclude=data --exclude=.git --exclude=deploy-to-pad.ps1 --exclude=public/local-theme.css .
+tar.exe -cf $stageTar -C $root --exclude=data --exclude=.git --exclude=android-voice --exclude=deploy-to-pad.ps1 --exclude=public/local-theme.css .
 
 Write-Host "[2/4] 推送到目标平板 ($Target) ..."
 & $Adb connect $Target | Out-Null

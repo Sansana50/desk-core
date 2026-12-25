@@ -11,6 +11,7 @@ android-voice/app/libs/*.aar
 android-voice/app/src/main/assets/models/kws/*.onnx
 android-voice/app/src/main/assets/models/kws/tokens.txt
 android-voice/app/src/main/assets/models/vad/*.onnx
+android-voice/app/src/main/assets/models/speaker/*.onnx
 android-voice/app/src/main/assets/models/asr/*.onnx
 android-voice/app/src/main/assets/models/asr/tokens.txt
 android-voice/app/src/main/assets/models/tts/*.onnx

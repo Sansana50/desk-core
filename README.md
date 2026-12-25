@@ -72,6 +72,21 @@ Open `http://127.0.0.1:8890/`, click the top **Core status pill (`● 独立自�
 
 ---
 
+## Offline Voice Wake, Voiceprint Verification & Dual-Track AI Brain
+
+- **Desk Voice Android Companion (`android-voice/`)**:
+  - 100% offline **Sherpa-ONNX 2.0.4** pipeline running as a 24h foreground microphone service: **KWS** wake word + **Silero VAD** + **3D-Speaker CAM++** 192-dim speaker embedding + **Paraformer** Chinese ASR + **VITS** offline Chinese TTS.
+  - **Low-Power 24h Listening**: Lightweight RMS energy gate with a 512ms pre-roll ring buffer skips KWS decoding in quiet rooms while preserving wake-word onset, keeping 24h listening idle CPU down to ~0.4% total CPU.
+  - **On-Device Voiceprint Enrollment & 3 Security Policies** (all stored locally on device, never uploaded):
+    - `tiered` (*Recommended*): Everyone can ask weather/time/chat, while sensitive PC actions (WOL, Lock PC, Display Off, Spacedesk toggle, Clear Notifications) require verified Owner voiceprint.
+    - `strict`: Silently ignores unrecognized speakers and background audio/TV playback.
+    - `identify`: Identifies enrolled speakers (Owner / Family / Guest) and passes identity to the AI brain without blocking controls.
+- **Dual-Track AI Brain (`assistant.js`)**:
+  - **Track 1 (Local Fast-Track, <50ms)**: Zero-latency offline intent routing for WOL, media controls, volume, display off/lock, Pomodoro, weather, hardware telemetry, and notifications.
+  - **Track 2 (Smart AI Auto-Router)**: Supports **PC Local GPU (Ollama)** -> **OpenCode Go API Key Direct** (auto-matching OpenAI Chat Completions, Anthropic Messages, and OpenAI Responses protocols + live model catalog refresh + connectivity test) -> **Local Termux OpenCode CLI (Free Built-in Models)** -> **Generic OpenAI-Compatible Cloud API**.
+
+---
+
 ## HTTP API Reference
 
 | Endpoint | Method | Description |
@@ -79,7 +94,11 @@ Open `http://127.0.0.1:8890/`, click the top **Core status pill (`● 独立自�
 | `/api/health` | `GET` | Core health check & current mode (`pc-docked` / `autonomous`) |
 | `/api/status` | `GET` | Unified status payload (edge telemetry, PC hot-mount data, weather, sensors, voice HUD) |
 | `/api/wol` | `POST` | Broadcasts 102-byte UDP Magic Packet (`ports 9 & 7`) to wake the configured PC |
-| `/api/core/config` | `GET` / `POST` | Read/update PC Node URL, WOL MAC/broadcast, and AI Compute Router |
+| `/api/core/config` | `GET` / `POST` | Read/update PC Node URL, WOL MAC/broadcast, AI Router (OpenCode Go / CLI / Cloud), and voiceprint policy |
+| `/api/ai/opencode-go/models` | `GET` | Proxies live OpenCode Go chat model catalog with protocol metadata |
+| `/api/ai/test` | `POST` | Tests active AI provider connectivity and measures end-to-end latency |
+| `/api/assistant/command` | `POST` | Dual-track voice command processor with speaker voiceprint guard & action execution |
+| `/api/voice/policy` | `GET` / `POST` | Two-way sync of voiceprint security policy (`tiered` / `strict` / `identify`) |
 | `/api/notify` | `POST` / `GET` | 24h notification intake (SmsForwarder / MacroDroid / Webhooks) with OTP extraction |
 | `/api/sensor/report` | `POST` | ESP32 / IoT sensor telemetry (`{ device, label, tempC, humidity, presence }`) |
 | `/api/voice/state` | `POST` | Push AI voice assistant HUD state (`listening` / `thinking` / `speaking` / `idle`) |

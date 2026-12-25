@@ -781,9 +781,63 @@
           <label for="corePcComputeUrl">主机本地 AI / GPU 算力端口（可选，如 Ollama 11434）</label>
           <input class="city-input" id="corePcComputeUrl" type="text" placeholder="http://192.168.1.100:11434" />
         </div>
+      </div>
+
+      <div class="setting-row" style="flex-direction:column;align-items:stretch;">
+        <div class="setting-title">🚀 AI 语音大脑 & OpenCode Go 直连</div>
+        <div class="setting-desc">API Key 仅保存在平板本地 data/core-config.json，绝不同步至 GitHub；直连模式跳过 CLI 冷启动，语音回复更快</div>
         <div class="set-grid-2" style="margin-top:0.4375rem;">
           <div class="set-field">
-            <label for="coreOcModel">OpenCode 大脑模型（零 Key 免费内置）</label>
+            <label for="coreAiProvider">首选 AI 引擎</label>
+            <select class="night-sel" id="coreAiProvider" style="padding:0.5rem 0.625rem;" onchange="onCoreAiProviderChange()">
+              <option value="opencode-go">🚀 OpenCode Go (API Key 直连)</option>
+              <option value="opencode">🆓 本机 OpenCode (免费内置)</option>
+              <option value="cloud">☁️ 通用 OpenAI 兼容 API</option>
+              <option value="cloud-only">☁️ 仅通用云端 API</option>
+            </select>
+          </div>
+          <div class="set-field">
+            <label for="coreVpPolicy">🛡️ 离线声纹识别策略（与平板语音 App 同步）</label>
+            <select class="night-sel" id="coreVpPolicy" style="padding:0.5rem 0.625rem;">
+              <option value="tiered">🛡️ 分级权限（高危控电脑仅认主人）</option>
+              <option value="strict">🔒 严格模式（仅认主人，忽略旁人/外放）</option>
+              <option value="identify">👥 仅识别身份（区分称呼，不拦截控制）</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="core-go-box" id="coreGoPanel">
+          <div class="set-field">
+            <label for="coreGoKey">OpenCode Go API Key <span id="coreGoKeyBadge" class="key-status-badge">未配置</span></label>
+            <div class="city-form" style="margin-top:0.2rem;">
+              <input class="city-input" id="coreGoKey" type="password" autocomplete="off" placeholder="粘贴你的 OpenCode Go API Key（留空保持已存密钥）" />
+              <button class="mini-btn" type="button" onclick="clearOpenCodeGoKey()">清除</button>
+            </div>
+          </div>
+          <div class="set-field" style="margin-top:0.4375rem;">
+            <label for="coreGoModelSel">OpenCode Go 模型（自动匹配 OpenAI / Anthropic / Responses 协议）</label>
+            <div class="city-form" style="margin-top:0.2rem;">
+              <select class="night-sel" id="coreGoModelSel" style="flex:1;padding:0.5rem 0.625rem;" onchange="onGoModelSelectChange()">
+                <option value="deepseek-v4.1-flash">deepseek-v4.1-flash (DeepSeek V4.1 Flash)</option>
+              </select>
+              <button class="mini-btn" type="button" id="btnRefreshGoModels" onclick="refreshOpenCodeGoModels(true)">🔄 刷新目录</button>
+            </div>
+          </div>
+          <div class="set-grid-2" style="margin-top:0.4375rem;">
+            <div class="set-field">
+              <label for="coreGoModelCustom">当前生效模型 ID（可手填覆盖）</label>
+              <input class="city-input" id="coreGoModelCustom" type="text" placeholder="deepseek-v4.1-flash" />
+            </div>
+            <div class="set-field">
+              <label for="coreGoBaseUrl">自定义 Endpoint（留空自动按官方目录匹配）</label>
+              <input class="city-input" id="coreGoBaseUrl" type="text" placeholder="自动识别" />
+            </div>
+          </div>
+        </div>
+
+        <div class="set-grid-2" style="margin-top:0.4375rem;">
+          <div class="set-field">
+            <label for="coreOcModel">本机 OpenCode 免费兜底模型</label>
             <input class="city-input" id="coreOcModel" type="text" placeholder="opencode/deepseek-v4.1-flash-free" />
           </div>
           <div class="set-field">
@@ -791,33 +845,41 @@
             <input class="city-input" id="corePcAiModel" type="text" placeholder="qwen2.5:7b" />
           </div>
         </div>
-        <div class="set-field" style="margin-top:0.4375rem;">
-          <label for="coreVoiceTestInput">🎙️ 语音大脑快捷指令测试（模拟喊完「小七小七」后的口令）</label>
-          <div class="city-form" style="margin-top:0.2rem;">
-            <input class="city-input" id="coreVoiceTestInput" type="text" placeholder="例如：今天天气怎么样 / 下一首歌 / 开个15分钟番茄钟" />
-            <button class="mini-btn cyan" onclick="sendVoiceTextCommand()">发送测试</button>
-          </div>
-        </div>
+
         <div class="set-grid-2" style="margin-top:0.4375rem;">
           <div class="set-field">
-            <label for="coreCloudBase">离线云端 AI Base URL（可选）</label>
+            <label for="coreCloudBase">通用云端 AI Base URL（可选）</label>
             <input class="city-input" id="coreCloudBase" type="text" placeholder="https://api.deepseek.com/v1" />
           </div>
           <div class="set-field">
-            <label for="coreCloudModel">云端模型名（可选）</label>
+            <label for="coreCloudModel">通用云端模型名（可选）</label>
             <input class="city-input" id="coreCloudModel" type="text" placeholder="deepseek-chat" />
           </div>
         </div>
         <div class="set-field" style="margin-top:0.4375rem;">
-          <label for="coreCloudKey">云端 API Key（仅保存于平板本机，留空不修改）</label>
-          <input class="city-input" id="coreCloudKey" type="password" placeholder="sk-..." />
+          <label for="coreCloudKey">通用云端 API Key <span id="coreCloudKeyBadge" class="key-status-badge">未配置</span></label>
+          <input class="city-input" id="coreCloudKey" type="password" autocomplete="off" placeholder="sk-...（仅保存于平板本机，留空不修改）" />
+        </div>
+
+        <div class="set-field" style="margin-top:0.5rem;">
+          <label for="coreVoiceTestInput">🎙️ 语音大脑快捷指令测试（支持模拟声纹身份验证）</label>
+          <div class="city-form" style="margin-top:0.2rem;">
+            <select class="night-sel" id="coreVoiceTestRole" style="flex:0 0 auto;padding:0.45rem 0.5rem;">
+              <option value="none">直接测试</option>
+              <option value="owner">🛡️ 模拟主人</option>
+              <option value="guest">👤 模拟访客</option>
+            </select>
+            <input class="city-input" id="coreVoiceTestInput" type="text" placeholder="例如：今天天气怎么样 / 把电脑开机 / 开15分钟番茄钟" />
+            <button class="mini-btn cyan" type="button" onclick="sendVoiceTextCommand()">发送测试</button>
+          </div>
         </div>
         <div class="core-api-hint">
           🔔 <b>手机 24h 通知推送地址：</b><code id="cmNotifyEndpoint">--</code><br/>
           🎙️ <b>语音助手 / ESP32 浮窗接口：</b><code id="cmVoiceEndpoint">--</code>
         </div>
-        <div class="set-save-bar">
-          <button class="mini-btn accent" onclick="saveCoreNodeConfig()">💾 保存中枢配置</button>
+        <div class="set-save-bar" style="display:flex;gap:0.5rem;justify-content:flex-end;flex-wrap:wrap;">
+          <button class="mini-btn cyan" type="button" id="btnTestAiConn" onclick="testCoreAiConnection()">⚡ 测试 AI 连通</button>
+          <button class="mini-btn accent" type="button" onclick="saveCoreNodeConfig()">💾 保存中枢配置</button>
         </div>
       </div>
     </div>
@@ -829,6 +891,7 @@
     <div class="voice-body">
       <div class="voice-head">
         <span id="voiceHudState">🎙️ 正在聆听</span>
+        <span class="voice-speaker-tag" id="voiceHudSpeaker" style="display:none;"></span>
         <span class="voice-route-tag" id="voiceHudRoute">算力路由</span>
       </div>
       <div class="voice-transcript" id="voiceHudTranscript"></div>

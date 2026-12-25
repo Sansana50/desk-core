@@ -93,12 +93,16 @@ const DEFAULT_CORE_CONFIG = {
   aiRouter: {
     provider: 'opencode',
     preferPcCompute: true,
+    opencodeGoApiKey: '',
+    opencodeGoModel: 'deepseek-v4.1-flash',
+    opencodeGoBaseUrl: '',
     opencodeModel: 'opencode/deepseek-v4.1-flash-free',
     opencodeServerUrl: '',
     pcAiModel: '',
     cloudApiBase: '',
     cloudModel: '',
-    cloudApiKey: ''
+    cloudApiKey: '',
+    voiceprintPolicy: 'tiered'
   },
   ui: DEFAULT_UI_CONFIG
 };
@@ -178,17 +182,29 @@ function normalizePcNode(raw) {
 
 function normalizeAiRouter(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const validProviders = new Set(['opencode', 'cloud', 'cloud-only']);
+  const validProviders = new Set(['opencode-go', 'opencode', 'cloud', 'cloud-only']);
+  const validPolicies = new Set(['tiered', 'strict', 'identify']);
   return {
     provider: validProviders.has(src.provider) ? src.provider : 'opencode',
     preferPcCompute: src.preferPcCompute !== false,
+    opencodeGoApiKey: String(src.opencodeGoApiKey || '').trim().slice(0, 256),
+    opencodeGoModel: String(src.opencodeGoModel || 'deepseek-v4.1-flash').trim().slice(0, 100),
+    opencodeGoBaseUrl: String(src.opencodeGoBaseUrl || '').trim().replace(/\/+$/, '').slice(0, 240),
     opencodeModel: String(src.opencodeModel || 'opencode/deepseek-v4.1-flash-free').trim().slice(0, 100),
     opencodeServerUrl: String(src.opencodeServerUrl || '').trim().replace(/\/+$/, '').slice(0, 200),
     pcAiModel: String(src.pcAiModel || '').trim().slice(0, 80),
     cloudApiBase: String(src.cloudApiBase || '').trim().replace(/\/+$/, '').slice(0, 240),
     cloudModel: String(src.cloudModel || '').trim().slice(0, 80),
-    cloudApiKey: String(src.cloudApiKey || '').trim().slice(0, 240)
+    cloudApiKey: String(src.cloudApiKey || '').trim().slice(0, 240),
+    voiceprintPolicy: validPolicies.has(src.voiceprintPolicy) ? src.voiceprintPolicy : 'tiered'
   };
+}
+
+function maskSecret(s) {
+  const v = String(s || '').trim();
+  if (!v) return '';
+  if (v.length <= 8) return '****';
+  return v.slice(0, 4) + '••••' + v.slice(-4);
 }
 
 function loadConfig() {
@@ -351,7 +367,8 @@ let voiceState = {
   wakeWord: '',
   transcript: '',
   reply: '',
-  computeSource: 'edge', // pc-gpu | cloud | edge
+  computeSource: 'edge', // pc-gpu | opencode-go | cloud | edge
+  speaker: null,
   updatedAt: 0
 };
 let voiceAutoClearTimer = null;
@@ -359,12 +376,16 @@ let voiceAutoClearTimer = null;
 function updateVoiceState(patch) {
   const validStates = new Set(['idle', 'listening', 'thinking', 'speaking']);
   const nextState = validStates.has(patch.state) ? patch.state : 'idle';
+  const nextSpeaker = patch.speaker !== undefined
+    ? patch.speaker
+    : (nextState === 'idle' ? null : voiceState.speaker);
   voiceState = {
     state: nextState,
     wakeWord: String(patch.wakeWord || voiceState.wakeWord || '').slice(0, 24),
     transcript: String(patch.transcript !== undefined ? patch.transcript : (nextState === 'idle' ? '' : voiceState.transcript)).slice(0, 240),
     reply: String(patch.reply !== undefined ? patch.reply : (nextState === 'idle' ? '' : voiceState.reply)).slice(0, 400),
-    computeSource: String(patch.computeSource || getComputeRouteInfo().activeRoute).slice(0, 24),
+    computeSource: String(patch.computeSource || getComputeRouteInfo().activeRoute).slice(0, 40),
+    speaker: nextSpeaker,
     updatedAt: Date.now()
   };
   clearTimeout(voiceAutoClearTimer);
@@ -372,6 +393,7 @@ function updateVoiceState(patch) {
     const ttl = nextState === 'speaking' ? 12000 : 25000;
     voiceAutoClearTimer = setTimeout(() => {
       voiceState.state = 'idle';
+      voiceState.speaker = null;
       voiceState.updatedAt = Date.now();
     }, ttl);
   }
@@ -646,7 +668,8 @@ function schedulePcPoll() {
 
 function getComputeRouteInfo() {
   const ai = appConfig.aiRouter || {};
-  const cloudConfigured = !!(ai.cloudApiBase && ai.cloudApiKey);
+  const goConfigured = !!String(ai.opencodeGoApiKey || '').trim();
+  const cloudConfigured = goConfigured || !!(ai.cloudApiBase && ai.cloudApiKey);
   const pcGpuName = (pcState.online && pcState.status && pcState.status.host && pcState.status.host.gpu && pcState.status.host.gpu.name)
     ? pcState.status.host.gpu.name : null;
 
@@ -654,12 +677,17 @@ function getComputeRouteInfo() {
   let labelZh = '边缘自治';
   let labelEn = 'Edge Only';
 
-  if (pcState.online && ai.preferPcCompute) {
-    if (pcState.aiServiceOnline) {
-      activeRoute = 'pc-gpu-ai';
-      labelZh = pcGpuName ? `${pcGpuName} AI 在线` : '主机本地 AI';
-      labelEn = pcGpuName ? `${pcGpuName} AI Ready` : 'PC Local AI';
-    } else if (pcGpuName) {
+  if (pcState.online && ai.preferPcCompute && pcState.aiServiceOnline && ai.pcAiModel) {
+    activeRoute = 'pc-gpu-ai';
+    labelZh = pcGpuName ? `${pcGpuName} AI 在线` : '主机本地 AI';
+    labelEn = pcGpuName ? `${pcGpuName} AI Ready` : 'PC Local AI';
+  } else if (ai.provider === 'opencode-go' && goConfigured) {
+    activeRoute = 'opencode-go';
+    const shortGo = (ai.opencodeGoModel || 'deepseek-v4.1-flash').split('/').pop();
+    labelZh = `Go · ${shortGo}`;
+    labelEn = `Go · ${shortGo}`;
+  } else if (pcState.online && ai.preferPcCompute) {
+    if (pcGpuName) {
       activeRoute = 'pc-docked';
       labelZh = `${pcGpuName} 算力坞`;
       labelEn = `${pcGpuName} Docked`;
@@ -668,6 +696,11 @@ function getComputeRouteInfo() {
       labelZh = '主机算力已挂载';
       labelEn = 'PC Docked';
     }
+  } else if (goConfigured && ai.provider !== 'cloud-only') {
+    activeRoute = 'opencode-go';
+    const shortGo = (ai.opencodeGoModel || 'deepseek-v4.1-flash').split('/').pop();
+    labelZh = `Go · ${shortGo}`;
+    labelEn = `Go · ${shortGo}`;
   } else if (ai.provider !== 'cloud-only') {
     activeRoute = 'opencode';
     const shortOc = (ai.opencodeModel || 'opencode').split('/').pop();
@@ -689,7 +722,9 @@ function getComputeRouteInfo() {
     labelEn,
     gpuName: pcGpuName,
     pcAiServiceOnline: pcState.aiServiceOnline,
+    goConfigured,
     cloudConfigured,
+    voiceprintPolicy: ai.voiceprintPolicy || 'tiered',
     preferPcCompute: ai.preferPcCompute !== false
   };
 }
@@ -982,12 +1017,18 @@ const server = http.createServer(async (req, res) => {
       aiRouter: {
         provider: appConfig.aiRouter.provider,
         preferPcCompute: appConfig.aiRouter.preferPcCompute,
+        opencodeGoModel: appConfig.aiRouter.opencodeGoModel,
+        opencodeGoBaseUrl: appConfig.aiRouter.opencodeGoBaseUrl,
+        hasOpencodeGoKey: !!appConfig.aiRouter.opencodeGoApiKey,
+        opencodeGoKeyMask: maskSecret(appConfig.aiRouter.opencodeGoApiKey),
         opencodeModel: appConfig.aiRouter.opencodeModel,
         opencodeServerUrl: appConfig.aiRouter.opencodeServerUrl,
         pcAiModel: appConfig.aiRouter.pcAiModel,
         cloudApiBase: appConfig.aiRouter.cloudApiBase,
         cloudModel: appConfig.aiRouter.cloudModel,
-        hasCloudKey: !!appConfig.aiRouter.cloudApiKey
+        hasCloudKey: !!appConfig.aiRouter.cloudApiKey,
+        cloudKeyMask: maskSecret(appConfig.aiRouter.cloudApiKey),
+        voiceprintPolicy: appConfig.aiRouter.voiceprintPolicy || 'tiered'
       }
     });
   }
@@ -1001,14 +1042,44 @@ const server = http.createServer(async (req, res) => {
     }
     if (body.aiRouter) {
       const mergedAi = { ...appConfig.aiRouter, ...body.aiRouter };
-      if (body.aiRouter.cloudApiKey === '******' || body.aiRouter.cloudApiKey === undefined) {
+      if (body.aiRouter.clearOpencodeGoKey) {
+        mergedAi.opencodeGoApiKey = '';
+      } else if (!body.aiRouter.opencodeGoApiKey || body.aiRouter.opencodeGoApiKey === '******') {
+        mergedAi.opencodeGoApiKey = appConfig.aiRouter.opencodeGoApiKey;
+      }
+      if (body.aiRouter.clearCloudKey) {
+        mergedAi.cloudApiKey = '';
+      } else if (!body.aiRouter.cloudApiKey || body.aiRouter.cloudApiKey === '******') {
         mergedAi.cloudApiKey = appConfig.aiRouter.cloudApiKey;
       }
       appConfig.aiRouter = normalizeAiRouter(mergedAi);
     }
     saveConfig(appConfig);
     pollPcNodeOnce();
-    return sendJson(res, 200, { ok: true, msg: '中枢节点配置已保存并立即生效' });
+    return sendJson(res, 200, { ok: true, msg: '中枢节点与 AI 配置已保存并立即生效' });
+  }
+
+  // 拉取 OpenCode Go 官方实时对话模型目录（由本机中枢代理，无浏览器 CORS 限制）
+  if (urlPath === '/api/ai/opencode-go/models' && req.method === 'GET') {
+    const force = parsedUrl.searchParams.get('refresh') === '1';
+    const data = await assistant.fetchOpenCodeGoModels(force);
+    return sendJson(res, 200, data);
+  }
+
+  // 双向同步声纹策略（Desk Voice APK 与网页设置共用同一份策略）
+  if (urlPath === '/api/voice/policy' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, policy: appConfig.aiRouter.voiceprintPolicy || 'tiered' });
+  }
+  if (urlPath === '/api/voice/policy' && req.method === 'POST') {
+    if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
+    const body = await readJsonBody(req);
+    const p = String(body.policy || '').trim();
+    if (!['tiered', 'strict', 'identify'].includes(p)) {
+      return sendJson(res, 400, { ok: false, msg: '无效的声纹策略（支持 tiered / strict / identify）' });
+    }
+    appConfig.aiRouter.voiceprintPolicy = p;
+    saveConfig(appConfig);
+    return sendJson(res, 200, { ok: true, policy: p, msg: '声纹安全策略已同步更新' });
   }
 
   // 保护写操作
@@ -1061,13 +1132,32 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, voice: vs });
   }
 
-  // 双轨 AI 语音指令处理入口（本地快车道秒控 + OpenCode / PC 算力坞 / 云端 API + 动作执行）
+  // 测试 AI 引擎连通性（支持携带刚填写但尚未保存的临时 Key/模型立即验证）
+  if (urlPath === '/api/ai/test' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const mergedAi = normalizeAiRouter({
+      ...appConfig.aiRouter,
+      ...(body.aiRouter || body || {})
+    });
+    if (!body.opencodeGoApiKey && !(body.aiRouter && body.aiRouter.opencodeGoApiKey)) {
+      mergedAi.opencodeGoApiKey = appConfig.aiRouter.opencodeGoApiKey;
+    }
+    if (!body.cloudApiKey && !(body.aiRouter && body.aiRouter.cloudApiKey)) {
+      mergedAi.cloudApiKey = appConfig.aiRouter.cloudApiKey;
+    }
+    const r = await assistant.testAiConnection(mergedAi);
+    return sendJson(res, r.ok ? 200 : 502, r);
+  }
+
+  // 双轨 AI 语音指令处理入口（声纹校验 + 本地快车道秒控 + OpenCode Go / OpenCode / PC 算力坞 / 云端 API）
   if (urlPath === '/api/assistant/command' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const cmdText = String(body.text || body.transcript || '').trim();
     const wakeWord = String(body.wakeWord || '小七小七').trim().slice(0, 20);
+    const speaker = body.speaker && typeof body.speaker === 'object' ? body.speaker : null;
     const result = await assistant.handleVoiceCommand(cmdText, {
       wakeWord,
+      speaker,
       getStatus: () => buildUnifiedStatus(),
       getNotifications: () => getMergedNotifications(),
       getAiConfig: () => appConfig.aiRouter,

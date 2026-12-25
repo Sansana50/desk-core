@@ -1,17 +1,167 @@
 // =========================================================================
-// Desk Core · 双轨 AI 语音指令大脑 (assistant.js)
+// Desk Core · 双轨 AI 语音指令大脑 + 声纹分级权限 + OpenCode Go 直连 (assistant.js)
 // 架构：
+//   Track 0 · 声纹身份与安全网关（tiered 分级权限 / strict 仅认主人 / identify 仅识别称呼）
 //   Track 1 · 本地快车道 (<50ms, 纯离线零费用)：高频控设备/WOL/音乐/天气/通知/番茄钟秒执行
 //   Track 2 · 智能 AI 车道（自动路由）：
-//       1) OpenCode CLI / Server (原生支持 Termux 免费模型 opencode/deepseek-v4.1-flash-free)
-//       2) 主机本地 Ollama / RTX 5060 算力坞（主机在线且可用时自动优先）
-//       3) 通用 OpenAI 兼容云端 API（DeepSeek / 硅基流动 / 豆包 / Gemini 等）
-//   动作解析器：从 AI 回复中解析 [[ACTION:...]] 标签，自动执行真实控制并返回干净口语文本
+//       1) 主机本地 Ollama / RTX 5060 算力坞（主机在线且可用时自动优先）
+//       2) OpenCode Go API Key 直连（自动匹配 chat-completions / messages / responses 三协议）
+//       3) 本机 Termux OpenCode CLI（免费内置模型 opencode/deepseek-v4.1-flash-free）
+//       4) 通用 OpenAI 兼容云端 API（DeepSeek / 硅基流动 / 豆包 / Gemini 等）
+//   动作解析器：从 AI 回复中解析 [[ACTION:...]] 标签，经声纹安全校验后执行真实控制
 // =========================================================================
 
 'use strict';
 
 const { execFile } = require('child_process');
+
+const OPENCODE_GO_CATALOG_URL = 'https://opencode.ai/inference/go/v1/models';
+const OPENCODE_GO_DEFAULT_OPENAI_BASE = 'https://opencode.ai/inference/go/openai/v1';
+const OPENCODE_GO_DEFAULT_ANTHROPIC_BASE = 'https://opencode.ai/inference/go/anthropic/v1';
+
+// 仅限「主人」声纹执行的高危主机/系统控制动作（在 tiered 分级模式下拦截非主人）
+const OWNER_ONLY_ACTIONS = new Set([
+  'wol',
+  'wol-pc',
+  'display-off',
+  'lock-pc',
+  'spacedesk-toggle',
+  'clear-notify'
+]);
+
+const ACTION_LABELS_ZH = {
+  'wol': '台式机远程开机',
+  'wol-pc': '台式机远程开机',
+  'display-off': '主机息屏',
+  'lock-pc': '主机锁屏',
+  'spacedesk-toggle': '副屏开关',
+  'clear-notify': '清空通知'
+};
+
+// 内置 OpenCode Go 常用对话模型兜底目录（在线拉取失败或尚未拉取时兜底）
+const FALLBACK_GO_MODELS = [
+  { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash（推荐·快）', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
+  { id: 'deepseek-v4.1-flash-fast', name: 'DeepSeek V4.1 Flash Fast', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
+  { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash（极速中文）', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
+  { id: 'kimi-k3.2-flash', name: 'Kimi K3.2 Flash', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
+  { id: 'mimo-v2.6-flash', name: 'MiMo-V2.6-Flash', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
+  { id: 'minimax-m3.1-flash', name: 'MiniMax M3.1 Flash', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
+  { id: 'minimax-m4', name: 'MiniMax M4', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
+  { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
+  { id: 'glm-5.4', name: 'GLM-5.4', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
+  { id: 'kimi-k3.1-pro', name: 'Kimi K3.1 Pro', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
+  { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', recommendedApi: 'messages', baseUrl: OPENCODE_GO_DEFAULT_ANTHROPIC_BASE },
+  { id: 'qwen3.8-flash', name: 'Qwen3.8 Flash', recommendedApi: 'messages', baseUrl: OPENCODE_GO_DEFAULT_ANTHROPIC_BASE },
+  { id: 'qwen4-max', name: 'Qwen4 Max', recommendedApi: 'messages', baseUrl: OPENCODE_GO_DEFAULT_ANTHROPIC_BASE },
+  { id: 'gpt-5.6-luna', name: 'GPT-5.6 Luna', recommendedApi: 'responses', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
+  { id: 'grok-4.7', name: 'Grok 4.7', recommendedApi: 'responses', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE }
+];
+
+let goCatalogCache = { fetchedAt: 0, models: FALLBACK_GO_MODELS };
+
+/**
+ * 拉取并缓存 OpenCode Go 官方实时模型目录（过滤掉 embeddings / systemone 等非对话模型）
+ */
+async function fetchOpenCodeGoModels(force = false) {
+  const now = Date.now();
+  if (!force && goCatalogCache.fetchedAt > 0 && (now - goCatalogCache.fetchedAt) < 15 * 60 * 1000) {
+    return { ok: true, cached: true, models: goCatalogCache.models };
+  }
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), 8000);
+  try {
+    const r = await fetch(OPENCODE_GO_CATALOG_URL, {
+      signal: c.signal,
+      headers: { 'User-Agent': 'DeskCore/1.1' }
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const json = await r.json();
+    const rawList = Array.isArray(json && json.data) ? json.data : [];
+    const supportedApis = new Set(['chat-completions', 'messages', 'responses']);
+    const parsed = [];
+    for (const m of rawList) {
+      if (!m || !m.id) continue;
+      const rec = String(m.recommended_api || '').trim();
+      const apiMap = m.api && typeof m.api === 'object' ? m.api : {};
+      let chosenApi = supportedApis.has(rec) ? rec : '';
+      if (!chosenApi) {
+        if (apiMap['chat-completions']) chosenApi = 'chat-completions';
+        else if (apiMap.messages) chosenApi = 'messages';
+        else if (apiMap.responses) chosenApi = 'responses';
+      }
+      if (!chosenApi) continue;
+      const apiObj = apiMap[chosenApi] || {};
+      const baseUrl = String(apiObj.base_url || (chosenApi === 'messages' ? OPENCODE_GO_DEFAULT_ANTHROPIC_BASE : OPENCODE_GO_DEFAULT_OPENAI_BASE)).replace(/\/+$/, '');
+      parsed.push({
+        id: String(m.id),
+        name: String(m.name || m.id),
+        recommendedApi: chosenApi,
+        baseUrl,
+        featured: !!(m.go && m.go.featured)
+      });
+    }
+    if (parsed.length > 0) {
+      goCatalogCache = { fetchedAt: now, models: parsed };
+      return { ok: true, cached: false, models: parsed };
+    }
+  } catch (_) {
+    // 网络异常时优雅回退内置目录
+  } finally {
+    clearTimeout(t);
+  }
+  return { ok: true, fallback: true, models: goCatalogCache.models };
+}
+
+/**
+ * 规范化说话人声纹上下文（来自 Desk Voice APK 或模拟测试）
+ */
+function normalizeSpeaker(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      provided: false,
+      name: '',
+      role: 'none', // owner | member | guest | none
+      score: 0,
+      verified: false,
+      isOwner: false,
+      enrolledCount: 0
+    };
+  }
+  const enrolledCount = Math.max(0, parseInt(raw.enrolledCount, 10) || 0);
+  const roleRaw = String(raw.role || '').trim().toLowerCase();
+  const role = ['owner', 'member', 'guest'].includes(roleRaw) ? roleRaw : (raw.verified ? 'member' : 'guest');
+  const verified = !!raw.verified;
+  const isOwner = verified && role === 'owner';
+  const name = String(raw.name || (isOwner ? '主人' : (role === 'guest' ? '访客' : ''))).trim().slice(0, 24);
+  const score = Number.isFinite(Number(raw.score)) ? +Number(raw.score).toFixed(3) : 0;
+  return {
+    provided: true,
+    name: name || (isOwner ? '主人' : '访客'),
+    role,
+    score,
+    verified,
+    isOwner,
+    enrolledCount
+  };
+}
+
+/**
+ * 校验某项动作在当前声纹策略下是否允许执行
+ */
+function checkActionPermission(actionName, speaker, policy) {
+  const act = String(actionName || '').trim();
+  if (!OWNER_ONLY_ACTIONS.has(act)) return { allowed: true };
+  // 尚未录入任何声纹、或请求未携带声纹信息（如纯文本 API 调试）、或处于 identify 仅识别模式：全部放行
+  if (!speaker || !speaker.provided || speaker.enrolledCount <= 0 || policy === 'identify') {
+    return { allowed: true };
+  }
+  if (speaker.isOwner) return { allowed: true };
+  const label = ACTION_LABELS_ZH[act] || '主机安全控制';
+  return {
+    allowed: false,
+    reason: `抱歉，${label}属于主机安全控制，仅限主人声纹执行哦。`
+  };
+}
 
 /**
  * 清洗文本以便离线中文 TTS 流畅朗读（去除 Markdown、代码符号、多余换行与动作标签）
@@ -19,6 +169,7 @@ const { execFile } = require('child_process');
 function sanitizeForSpeech(text) {
   return String(text || '')
     .replace(/\[\[ACTION:[^\]]+\]\]/gi, '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/```[\s\S]*?```/g, '代码片段已显示在屏幕上。')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
@@ -58,7 +209,7 @@ function parseMinutesFromText(text) {
  * 轨道 1：本地快车道秒级意图匹配（<50ms，不消耗任何模型请求）
  * 仅对明确、无歧义的单一控制或查询口令直通执行；复杂复合句自动交由 Track 2 AI 大脑处理
  */
-async function tryFastTrack(rawText, ctx) {
+async function tryFastTrack(rawText, ctx, speaker, policy) {
   const text = String(rawText || '').trim();
   const clean = text.replace(/[，。！？、,.!? ]+/g, '');
   if (!clean) return null;
@@ -68,16 +219,36 @@ async function tryFastTrack(rawText, ctx) {
     return null;
   }
 
-  // 1. 远程开机 (WOL)
-  if (/^(帮我|请)?(把)?(电脑|主机|台式机)?(开机|唤醒|打开电脑|启动电脑|叫醒主机)$/.test(clean) ||
-      /(唤醒|打开|启动)(主力)?(电脑|主机|台式机)/.test(clean)) {
-    const r = await ctx.executeAction('wol');
+  // 身份查询（“我是谁 / 认识我的声音吗”）
+  if (/^(我是谁|你认识我吗|听出我是谁|猜猜我是谁|声纹状态)$/.test(clean)) {
+    if (!speaker.provided || speaker.enrolledCount <= 0) {
+      return { handled: true, route: 'fast-local', actions: [], reply: '目前还没有录入声纹哦，可以在平板的小七语音应用里点录入声纹。' };
+    }
+    if (speaker.verified) {
+      const pct = Math.round(speaker.score * 100);
+      return { handled: true, route: 'fast-local', actions: [], reply: `听出来了，你是${speaker.name}，声纹匹配度百分之 ${pct}。` };
+    }
+    return { handled: true, route: 'fast-local', actions: [], reply: '抱歉，当前声音没有匹配到已录入的成员，暂时以访客身份为你服务。' };
+  }
+
+  const runGuarded = async (actName, okReply, failPrefix) => {
+    const perm = checkActionPermission(actName, speaker, policy);
+    if (!perm.allowed) {
+      return { handled: true, route: 'voiceprint-guard', blocked: true, actions: [], reply: perm.reason };
+    }
+    const r = await ctx.executeAction(actName);
     return {
       handled: true,
       route: 'fast-local',
-      actions: ['wol'],
-      reply: r.ok ? '好的，已经给台式机发送开机魔术包，请稍等几秒上线。' : ('远程开机失败：' + (r.msg || '请检查 MAC 配置'))
+      actions: [actName],
+      reply: r.ok ? (typeof okReply === 'function' ? okReply(r) : okReply) : ((failPrefix ? failPrefix : '') + (r.msg || '执行失败'))
     };
+  };
+
+  // 1. 远程开机 (WOL) —— 受声纹分级保护
+  if (/^(帮我|请)?(把)?(电脑|主机|台式机)?(开机|唤醒|打开电脑|启动电脑|叫醒主机)$/.test(clean) ||
+      /(唤醒|打开|启动)(主力)?(电脑|主机|台式机)/.test(clean)) {
+    return await runGuarded('wol', '好的，已经给台式机发送开机魔术包，请稍等几秒上线。', '远程开机失败：');
   }
 
   // 2. 媒体播放控制
@@ -106,18 +277,15 @@ async function tryFastTrack(rawText, ctx) {
     return { handled: true, route: 'fast-local', actions: ['vol-mute'], reply: r.ok ? '已切换静音状态。' : (r.msg || '主机离线。') };
   }
 
-  // 3. 主机息屏 / 锁屏 / 副屏
+  // 3. 主机息屏 / 锁屏 / 副屏 —— 受声纹分级保护
   if (/(电脑|主机|屏幕|显示器)?(息屏|熄屏|关屏|黑屏)/.test(clean) && !/(平板|怎么|为什么)/.test(clean)) {
-    const r = await ctx.executeAction('display-off');
-    return { handled: true, route: 'fast-local', actions: ['display-off'], reply: r.ok ? '好的，主机显示器已息屏。' : (r.msg || '主机当前离线。') };
+    return await runGuarded('display-off', '好的，主机显示器已息屏。', '');
   }
   if (/(锁定|锁屏)(电脑|主机)?|^锁屏$/.test(clean)) {
-    const r = await ctx.executeAction('lock-pc');
-    return { handled: true, route: 'fast-local', actions: ['lock-pc'], reply: r.ok ? '主机已锁定。' : (r.msg || '主机当前离线。') };
+    return await runGuarded('lock-pc', '主机已锁定。', '');
   }
   if (/(打开|开启|关闭|切换)(副屏|spacedesk)/i.test(clean)) {
-    const r = await ctx.executeAction('spacedesk-toggle');
-    return { handled: true, route: 'fast-local', actions: ['spacedesk-toggle'], reply: r.ok ? (r.msg || '已切换副屏服务状态。') : (r.msg || '主机离线。') };
+    return await runGuarded('spacedesk-toggle', (r) => r.msg || '已切换副屏服务状态。', '');
   }
 
   // 4. 番茄钟
@@ -166,10 +334,9 @@ async function tryFastTrack(rawText, ctx) {
     };
   }
 
-  // 8. 读取 / 清空通知
+  // 8. 读取 / 清空通知（清空受声纹分级保护）
   if (/(清空|清除)(所有)?通知/.test(clean)) {
-    await ctx.executeAction('clear-notify');
-    return { handled: true, route: 'fast-local', actions: ['clear-notify'], reply: '通知列表已经全部清空啦。' };
+    return await runGuarded('clear-notify', '通知列表已经全部清空啦。', '');
   }
   if (/(有什么|看看|念一下|读一下|查一下|最新)(新)?通知|未读消息/.test(clean)) {
     const list = ctx.getNotifications();
@@ -184,9 +351,9 @@ async function tryFastTrack(rawText, ctx) {
 }
 
 /**
- * 组装给 AI 大脑的实时桌面上下文与动作协议提示词
+ * 组装给 AI 大脑的实时桌面上下文、说话人身份与动作协议提示词
  */
-function buildAgentPrompt(userText, ctx) {
+function buildAgentPrompt(userText, ctx, speaker, policy) {
   const st = ctx.getStatus();
   const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
   const w = st.weather;
@@ -199,10 +366,27 @@ function buildAgentPrompt(userText, ctx) {
   const sensor = st.core.sensors && st.core.sensors.primary;
   const sensorStr = sensor && sensor.online ? `${sensor.label}: ${sensor.tempC ?? '--'}°C / ${sensor.humidity ?? '--'}%` : '未接入';
 
-  const system = [
+  let speakerLine = '- 当前说话人：未启用声纹或文字输入';
+  let guardLine = '';
+  if (speaker && speaker.provided && speaker.enrolledCount > 0) {
+    const pct = Math.round((speaker.score || 0) * 100);
+    if (speaker.isOwner) {
+      speakerLine = `- 当前说话人：${speaker.name}（已验证主人声纹，匹配度 ${pct}%，拥有全部权限）`;
+    } else if (speaker.verified) {
+      speakerLine = `- 当前说话人：${speaker.name}（已录入家庭成员，匹配度 ${pct}%）`;
+    } else {
+      speakerLine = `- 当前说话人：访客（未匹配到主人声纹，最高相似度 ${pct}%）`;
+    }
+    if (policy === 'tiered' && !speaker.isOwner) {
+      guardLine = '【声纹安全限制】当前说话人非主人，禁止附带 wol/display-off/lock-pc/spacedesk-toggle/clear-notify 等高危主机控制标签；如对方要求开关机/锁屏/息屏/清空通知，请礼貌说明需主人声纹验证。';
+    }
+  }
+
+  const systemLines = [
     '你是运行在用户桌面中枢上的语音助手「小七」。',
     '请直接用自然口语中文回复，控制在 1~3 句以内，适合语音朗读，禁止输出 Markdown 格式符号、列表或代码块。',
     '【当前桌面实时状态】',
+    speakerLine,
     `- 时间：${nowStr}`,
     `- 天气：${wStr}`,
     `- 主力台式机：${pcStr}`,
@@ -211,9 +395,10 @@ function buildAgentPrompt(userText, ctx) {
     `- 最近通知：${notifies}`,
     '【可执行设备控制标签】如用户要求控制设备，请在回复末尾附带对应标签（可多个），系统会自动执行：',
     '[[ACTION:wol]] 唤醒台式机 | [[ACTION:media-next]] 下一首 | [[ACTION:media-prev]] 上一首 | [[ACTION:media-playpause]] 播放/暂停 | [[ACTION:vol-up]] 增大音量 | [[ACTION:vol-down]] 减小音量 | [[ACTION:vol-mute]] 静音 | [[ACTION:display-off]] 主机息屏 | [[ACTION:lock-pc]] 锁定主机 | [[ACTION:spacedesk-toggle]] 开关副屏 | [[ACTION:pomo:25]] 开启番茄钟(数字为分钟) | [[ACTION:clear-notify]] 清空通知'
-  ].join('\n');
+  ];
+  if (guardLine) systemLines.push(guardLine);
 
-  return { system, user: userText };
+  return { system: systemLines.join('\n'), user: userText };
 }
 
 /**
@@ -256,11 +441,11 @@ function callOpenCodeCli(promptObj, aiCfg) {
 }
 
 /**
- * 调用 OpenAI 兼容 HTTP 接口（支持 DeepSeek / 硅基流动 / 豆包 / Gemini / 主机 Ollama /v1）
+ * 调用 OpenAI Chat Completions 兼容 HTTP 接口
  */
 async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag) {
   const endpoint = baseUrl.replace(/\/+$/, '') + (/\/chat\/completions$/i.test(baseUrl) ? '' : '/chat/completions');
-  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.0' };
+  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.1' };
   if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
 
   const c = new AbortController();
@@ -271,9 +456,9 @@ async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag) {
       signal: c.signal,
       headers,
       body: JSON.stringify({
-        model: model || 'deepseek-chat',
+        model: model || 'deepseek-v4.1-flash',
         temperature: 0.6,
-        max_tokens: 240,
+        max_tokens: 400,
         messages: [
           { role: 'system', content: promptObj.system },
           { role: 'user', content: promptObj.user }
@@ -282,10 +467,11 @@ async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag) {
     });
     if (!r.ok) {
       const errBody = await r.text().catch(() => '');
-      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 120)}`);
+      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 140)}`);
     }
     const data = await r.json();
-    const content = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+    const msg = data && data.choices && data.choices[0] && data.choices[0].message;
+    const content = msg && (msg.content || msg.reasoning_content);
     if (!content) throw new Error('模型返回内容为空');
     return { text: String(content).trim(), route: routeTag };
   } finally {
@@ -294,24 +480,198 @@ async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag) {
 }
 
 /**
+ * 调用 Anthropic Messages 兼容 HTTP 接口（如 OpenCode Go 里的 claude-haiku-5-5 / qwen3.8-flash）
+ */
+async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag) {
+  const endpoint = baseUrl.replace(/\/+$/, '') + (/\/messages$/i.test(baseUrl) ? '' : '/messages');
+  const headers = {
+    'Content-Type': 'application/json',
+    'User-Agent': 'DeskCore/1.1',
+    'anthropic-version': '2023-06-01'
+  };
+  if (apiKey) {
+    headers['x-api-key'] = apiKey;
+    headers['Authorization'] = 'Bearer ' + apiKey;
+  }
+
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), 25000);
+  try {
+    const r = await fetch(endpoint, {
+      method: 'POST',
+      signal: c.signal,
+      headers,
+      body: JSON.stringify({
+        model,
+        max_tokens: 400,
+        system: promptObj.system,
+        messages: [{ role: 'user', content: promptObj.user }]
+      })
+    });
+    if (!r.ok) {
+      const errBody = await r.text().catch(() => '');
+      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 140)}`);
+    }
+    const data = await r.json();
+    const blocks = Array.isArray(data && data.content) ? data.content : [];
+    const text = blocks.filter(b => b && b.type === 'text' && b.text).map(b => b.text).join('').trim();
+    if (!text) throw new Error('模型返回内容为空');
+    return { text, route: routeTag };
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+/**
+ * 调用 OpenAI Responses 兼容 HTTP 接口（如 OpenCode Go 里的 gpt-5.6-luna / grok-4.7）
+ */
+async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag) {
+  const endpoint = baseUrl.replace(/\/+$/, '') + (/\/responses$/i.test(baseUrl) ? '' : '/responses');
+  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.1' };
+  if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
+
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), 25000);
+  try {
+    const r = await fetch(endpoint, {
+      method: 'POST',
+      signal: c.signal,
+      headers,
+      body: JSON.stringify({
+        model,
+        instructions: promptObj.system,
+        input: promptObj.user,
+        max_output_tokens: 400
+      })
+    });
+    if (!r.ok) {
+      const errBody = await r.text().catch(() => '');
+      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 140)}`);
+    }
+    const data = await r.json();
+    let text = typeof data.output_text === 'string' ? data.output_text.trim() : '';
+    if (!text && Array.isArray(data.output)) {
+      const chunks = [];
+      for (const item of data.output) {
+        if (item && Array.isArray(item.content)) {
+          for (const cItem of item.content) {
+            if (cItem && typeof cItem.text === 'string') chunks.push(cItem.text);
+          }
+        }
+      }
+      text = chunks.join('').trim();
+    }
+    if (!text) throw new Error('模型返回内容为空');
+    return { text, route: routeTag };
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+/**
+ * OpenCode Go 专属直连调度：自动依据官方模型目录匹配协议（chat-completions / messages / responses）
+ */
+async function callOpenCodeGo(promptObj, aiCfg) {
+  const apiKey = String((aiCfg && aiCfg.opencodeGoApiKey) || '').trim();
+  if (!apiKey) throw new Error('未填写 OpenCode Go API Key');
+  const model = String((aiCfg && aiCfg.opencodeGoModel) || 'deepseek-v4.1-flash').trim().replace(/^opencode-go\//i, '');
+  const customBase = String((aiCfg && aiCfg.opencodeGoBaseUrl) || '').trim().replace(/\/+$/, '');
+
+  const catalog = await fetchOpenCodeGoModels(false);
+  const meta = (catalog.models || []).find(m => m.id === model);
+  const proto = meta ? meta.recommendedApi : (/^(claude|qwen)/i.test(model) ? 'messages' : (/^(gpt|grok|muse|subq)/i.test(model) ? 'responses' : 'chat-completions'));
+  const baseUrl = customBase || (meta && meta.baseUrl) || (proto === 'messages' ? OPENCODE_GO_DEFAULT_ANTHROPIC_BASE : OPENCODE_GO_DEFAULT_OPENAI_BASE);
+  const routeTag = 'opencode-go:' + model;
+
+  if (proto === 'messages') {
+    return await callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag);
+  }
+  if (proto === 'responses') {
+    return await callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag);
+  }
+  return await callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag);
+}
+
+/**
+ * 测试指定 AI 配置连通性（供网页端「⚡ 测试连通」按钮调用）
+ */
+async function testAiConnection(aiCfg, ctx) {
+  const t0 = Date.now();
+  const promptObj = {
+    system: '你是桌面语音助手小七，请用一句简短友好的中文打招呼，不超过20个字。',
+    user: '测试连接，请回复收到。'
+  };
+  const provider = (aiCfg && aiCfg.provider) || 'opencode';
+  try {
+    let res;
+    if (provider === 'opencode-go') {
+      res = await callOpenCodeGo(promptObj, aiCfg);
+    } else if (provider === 'cloud' || provider === 'cloud-only') {
+      if (!aiCfg.cloudApiBase || !aiCfg.cloudApiKey) throw new Error('请先填写云端 Base URL 与 API Key');
+      res = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'));
+    } else {
+      res = await callOpenCodeCli(promptObj, aiCfg);
+    }
+    return {
+      ok: true,
+      route: res.route,
+      latencyMs: Date.now() - t0,
+      reply: sanitizeForSpeech(res.text)
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - t0,
+      error: e && e.message ? e.message : '连接测试失败'
+    };
+  }
+}
+
+/**
  * 统一入口：处理来自 Mi Pad 4 离线唤醒 / 网页输入 / 未来 ESP32-S3 的语音指令
  */
 async function handleVoiceCommand(rawText, ctx) {
   const text = String(rawText || '').trim();
+  const aiCfg = ctx.getAiConfig() || {};
+  const policy = ['tiered', 'strict', 'identify'].includes(aiCfg.voiceprintPolicy) ? aiCfg.voiceprintPolicy : 'tiered';
+  const speaker = normalizeSpeaker(ctx.speaker);
+
   if (!text) {
-    return { ok: false, reply: '我没有听清，请再说一次。', actions: [], route: 'none' };
+    return { ok: false, reply: '我没有听清，请再说一次。', actions: [], route: 'none', speaker };
   }
 
-  // 推送「思考中」到平板语音浮窗
+  // 0) 严格声纹模式拦截：若已录入声纹但当前非主人，直接静默拒绝（不走 AI、不播报）
+  if (policy === 'strict' && speaker.provided && speaker.enrolledCount > 0 && !speaker.isOwner) {
+    ctx.setVoiceState({
+      state: 'idle',
+      wakeWord: ctx.wakeWord || '小七小七',
+      transcript: '',
+      reply: '',
+      speaker
+    });
+    return {
+      ok: true,
+      blocked: true,
+      silent: true,
+      transcript: text,
+      reply: '',
+      actions: [],
+      route: 'voiceprint-strict',
+      speaker
+    };
+  }
+
+  // 推送「思考中」到平板语音浮窗（附带声纹身份角标）
   ctx.setVoiceState({
     state: 'thinking',
     wakeWord: ctx.wakeWord || '小七小七',
     transcript: text,
-    reply: ''
+    reply: '',
+    speaker
   });
 
-  // 1) 优先走本地快车道（<50ms）
-  const fast = await tryFastTrack(text, ctx);
+  // 1) 优先走本地快车道（<50ms，带声纹权限保护）
+  const fast = await tryFastTrack(text, ctx, speaker, policy);
   if (fast && fast.handled) {
     const spoken = sanitizeForSpeech(fast.reply);
     ctx.setVoiceState({
@@ -319,14 +679,22 @@ async function handleVoiceCommand(rawText, ctx) {
       wakeWord: ctx.wakeWord || '小七小七',
       transcript: text,
       reply: spoken,
-      computeSource: fast.route
+      computeSource: fast.route,
+      speaker
     });
-    return { ok: true, transcript: text, reply: spoken, actions: fast.actions, route: fast.route };
+    return {
+      ok: true,
+      blocked: !!fast.blocked,
+      transcript: text,
+      reply: spoken,
+      actions: fast.actions,
+      route: fast.route,
+      speaker
+    };
   }
 
-  // 2) 走智能 AI 车道（按优先级尝试：PC 5060 Ollama -> OpenCode -> 通用云端 API）
-  const promptObj = buildAgentPrompt(text, ctx);
-  const aiCfg = ctx.getAiConfig() || {};
+  // 2) 走智能 AI 车道（按优先级尝试：PC 5060 Ollama -> 首选引擎 (OpenCode Go / Cloud / OpenCode CLI) -> 自动降级兜底）
+  const promptObj = buildAgentPrompt(text, ctx, speaker, policy);
   const pcInfo = ctx.getPcComputeInfo() || {};
   let aiRes = null;
   const errors = [];
@@ -341,9 +709,20 @@ async function handleVoiceCommand(rawText, ctx) {
     }
   }
 
-  // 2b. 若配置了通用云端 API 且 provider 设为 cloud，优先云端；否则默认走 OpenCode（零 Key 可用）
-  const preferCloud = aiCfg.provider === 'cloud' && aiCfg.cloudApiBase && aiCfg.cloudApiKey;
-  if (!aiRes && preferCloud) {
+  const hasGoKey = !!String(aiCfg.opencodeGoApiKey || '').trim();
+  const hasCloudKey = !!(aiCfg.cloudApiBase && aiCfg.cloudApiKey);
+
+  // 2b. 首选 OpenCode Go 直连（当用户选择 opencode-go 且已填 API Key）
+  if (!aiRes && aiCfg.provider === 'opencode-go' && hasGoKey) {
+    try {
+      aiRes = await callOpenCodeGo(promptObj, aiCfg);
+    } catch (e) {
+      errors.push('OpenCode-Go: ' + e.message);
+    }
+  }
+
+  // 2c. 首选通用云端 API（当用户选择 cloud 或 cloud-only）
+  if (!aiRes && (aiCfg.provider === 'cloud' || aiCfg.provider === 'cloud-only') && hasCloudKey) {
     try {
       aiRes = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'));
     } catch (e) {
@@ -351,7 +730,16 @@ async function handleVoiceCommand(rawText, ctx) {
     }
   }
 
-  // 2c. OpenCode 大脑（内置免费模型，24h 运行于本机 Termux）
+  // 2d. 兜底/默认：若填了 OpenCode Go Key 且刚才还没试过，优先直连 Go（比 CLI 快）
+  if (!aiRes && aiCfg.provider !== 'cloud-only' && aiCfg.provider !== 'opencode-go' && hasGoKey) {
+    try {
+      aiRes = await callOpenCodeGo(promptObj, aiCfg);
+    } catch (e) {
+      errors.push('OpenCode-Go: ' + e.message);
+    }
+  }
+
+  // 2e. 本机 Termux OpenCode CLI（免费内置模型，24h 零 Key 兜底）
   if (!aiRes && aiCfg.provider !== 'cloud-only') {
     try {
       aiRes = await callOpenCodeCli(promptObj, aiCfg);
@@ -360,8 +748,8 @@ async function handleVoiceCommand(rawText, ctx) {
     }
   }
 
-  // 2d. 兜底通用云端 API
-  if (!aiRes && !preferCloud && aiCfg.cloudApiBase && aiCfg.cloudApiKey) {
+  // 2f. 最终兜底通用云端 API
+  if (!aiRes && aiCfg.provider !== 'cloud' && aiCfg.provider !== 'cloud-only' && hasCloudKey) {
     try {
       aiRes = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'));
     } catch (e) {
@@ -376,39 +764,58 @@ async function handleVoiceCommand(rawText, ctx) {
       wakeWord: ctx.wakeWord || '小七小七',
       transcript: text,
       reply: errReply,
-      computeSource: 'error'
+      computeSource: 'error',
+      speaker
     });
-    return { ok: false, transcript: text, reply: errReply, actions: [], route: 'error', errors };
+    return { ok: false, transcript: text, reply: errReply, actions: [], route: 'error', errors, speaker };
   }
 
-  // 解析并执行 AI 回复里附带的 [[ACTION:...]] 控制动作
+  // 解析并执行 AI 回复里附带的 [[ACTION:...]] 控制动作（二次硬校验声纹权限）
   const actions = [];
+  const blockedActions = [];
   const re = /\[\[ACTION:([^\]]+)\]\]/gi;
   let m;
   while ((m = re.exec(aiRes.text)) !== null) {
     const act = m[1].trim();
-    if (act) {
-      actions.push(act);
-      try { await ctx.executeAction(act); } catch (_) {}
+    if (!act) continue;
+    const perm = checkActionPermission(act, speaker, policy);
+    if (!perm.allowed) {
+      blockedActions.push(act);
+      continue;
     }
+    actions.push(act);
+    try { await ctx.executeAction(act); } catch (_) {}
   }
 
-  const spoken = sanitizeForSpeech(aiRes.text) || '好的，已经帮你处理完成。';
+  let spoken = sanitizeForSpeech(aiRes.text) || '好的，已经帮你处理完成。';
+  if (blockedActions.length > 0 && !/主人|声纹|权限/.test(spoken)) {
+    spoken = `抱歉，涉及主机安全的操作仅限主人声纹执行。`;
+  }
+
   ctx.setVoiceState({
     state: 'speaking',
     wakeWord: ctx.wakeWord || '小七小七',
     transcript: text,
     reply: spoken,
-    computeSource: aiRes.route
+    computeSource: aiRes.route,
+    speaker
   });
 
   return {
     ok: true,
+    blocked: blockedActions.length > 0,
     transcript: text,
     reply: spoken,
     actions,
-    route: aiRes.route
+    blockedActions,
+    route: aiRes.route,
+    speaker
   };
 }
 
-module.exports = { handleVoiceCommand, sanitizeForSpeech };
+module.exports = {
+  handleVoiceCommand,
+  sanitizeForSpeech,
+  fetchOpenCodeGoModels,
+  testAiConnection
+};

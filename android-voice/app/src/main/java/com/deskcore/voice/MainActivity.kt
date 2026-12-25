@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -21,15 +22,23 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 
 /**
- * 小七语音伴侣控制台：管理 24h 离线唤醒开关、Desk Core 地址、唤醒灵敏度与实时日志
+ * 小七语音伴侣控制台：管理 24h 低功耗离线唤醒、离线声纹录入与分级策略、Desk Core 地址与实时日志
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var tvStatus: TextView
+    private lateinit var tvEnrollHint: TextView
     private lateinit var tvThreshold: TextView
+    private lateinit var tvVpThreshold: TextView
     private lateinit var tvLogs: TextView
     private lateinit var etCoreUrl: EditText
+    private lateinit var etMemberName: EditText
     private lateinit var btnToggle: Button
+    private lateinit var btnCancelEnroll: Button
+    private lateinit var btnPolTiered: Button
+    private lateinit var btnPolStrict: Button
+    private lateinit var btnPolIdentify: Button
+    private lateinit var profileListBox: LinearLayout
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -61,21 +70,25 @@ class MainActivity : AppCompatActivity() {
 
     private fun cardBg(fill: Int, stroke: Int): GradientDrawable = GradientDrawable().apply {
         setColor(fill)
-        cornerRadius = dp(14).toFloat()
+        cornerRadius = dp(12).toFloat()
         setStroke(dp(1), stroke)
     }
 
     private fun buildLayout() {
+        val pageScroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#070c17"))
+            isFillViewport = true
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#070c17"))
-            setPadding(dp(20), dp(18), dp(20), dp(18))
+            setPadding(dp(18), dp(14), dp(18), dp(16))
         }
+        pageScroll.addView(root)
 
         val title = TextView(this).apply {
-            text = "🎙️ 小七语音 · Desk Core 离线唤醒引擎"
+            text = "🎙️ 小七语音 · 离线唤醒 & 声纹识别控制台"
             setTextColor(Color.parseColor("#f0f9ff"))
-            textSize = 20f
+            textSize = 18.5f
             setPadding(0, 0, 0, dp(6))
         }
         root.addView(title)
@@ -83,15 +96,15 @@ class MainActivity : AppCompatActivity() {
         tvStatus = TextView(this).apply {
             text = "初始化中..."
             setTextColor(Color.parseColor("#7dd3fc"))
-            textSize = 15f
+            textSize = 14f
             background = cardBg(Color.parseColor("#111b33"), Color.parseColor("#334e7c"))
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         root.addView(tvStatus, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(12) })
+        ).apply { bottomMargin = dp(10) })
 
-        // 按钮行
+        // 主按钮行
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -114,20 +127,125 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         }
         listOf(btnToggle, btnManual, btnSpeak, btnOpenCore).forEachIndexed { idx, b ->
-            btnRow.addView(b, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+            btnRow.addView(b, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
                 if (idx > 0) leftMargin = dp(8)
             })
         }
         root.addView(btnRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(12) })
+        ).apply { bottomMargin = dp(10) })
 
-        // 设置卡片
         val sp = getSharedPreferences(VoiceWakeService.PREFS_NAME, MODE_PRIVATE)
+
+        // ==================== 声纹识别与安全策略卡片 ====================
+        val vpCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg(Color.parseColor("#0c1829"), Color.parseColor("#1f4d68"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        vpCard.addView(TextView(this).apply {
+            text = "🛡️ 离线声纹识别 (3D-Speaker CAM++ · 本地加密档案)"
+            setTextColor(Color.parseColor("#6ee7b7"))
+            textSize = 14f
+            setPadding(0, 0, 0, dp(6))
+        })
+
+        tvEnrollHint = TextView(this).apply {
+            setTextColor(Color.parseColor("#fde68a"))
+            textSize = 13.5f
+            background = cardBg(Color.parseColor("#2a220c"), Color.parseColor("#855b12"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            visibility = View.GONE
+        }
+        vpCard.addView(tvEnrollHint, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        // 已录入成员列表容器
+        profileListBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        vpCard.addView(profileListBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        // 录入操作行
+        val enrollRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        etMemberName = EditText(this).apply {
+            hint = "成员名（默认主人）"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748b"))
+            textSize = 13.5f
+        }
+        val btnEnrollOwner = makeBtn("👑 录入主人声纹", "#059669") {
+            val nm = etMemberName.text.toString().trim().ifEmpty { "主人" }
+            startEnroll(nm, "owner")
+        }
+        val btnEnrollMember = makeBtn("➕ 录入成员", "#0284c7") {
+            val nm = etMemberName.text.toString().trim().ifEmpty { "家人" }
+            startEnroll(nm, "member")
+        }
+        btnCancelEnroll = makeBtn("⏹ 取消录入", "#dc2626") {
+            startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_ENROLL_CANCEL })
+        }.apply { visibility = View.GONE }
+
+        enrollRow.addView(etMemberName, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f))
+        enrollRow.addView(btnEnrollOwner, LinearLayout.LayoutParams(0, dp(38), 1f).apply { leftMargin = dp(6) })
+        enrollRow.addView(btnEnrollMember, LinearLayout.LayoutParams(0, dp(38), 0.85f).apply { leftMargin = dp(6) })
+        enrollRow.addView(btnCancelEnroll, LinearLayout.LayoutParams(0, dp(38), 0.85f).apply { leftMargin = dp(6) })
+        vpCard.addView(enrollRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        // 三种策略切换行（与 Desk Core 网页双向同步）
+        val polRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        btnPolTiered = makeBtn("🛡️ 分级权限（推荐）", "#1e293b") { selectPolicy("tiered") }
+        btnPolStrict = makeBtn("🔒 严格仅认主人", "#1e293b") { selectPolicy("strict") }
+        btnPolIdentify = makeBtn("👥 仅识别称呼", "#1e293b") { selectPolicy("identify") }
+        listOf(btnPolTiered, btnPolStrict, btnPolIdentify).forEachIndexed { idx, b ->
+            polRow.addView(b, LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+                if (idx > 0) leftMargin = dp(6)
+            })
+        }
+        vpCard.addView(polRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(6) })
+
+        val initVpThresh = sp.getFloat(VoiceWakeService.KEY_VP_THRESHOLD, VoiceWakeService.DEFAULT_VP_THRESHOLD)
+        tvVpThreshold = TextView(this).apply {
+            text = "声纹相似度阈值：${"%.2f".format(initVpThresh)}（越高越严格，建议 0.48~0.62；即时生效）"
+            setTextColor(Color.parseColor("#94a3b8"))
+            textSize = 12f
+        }
+        vpCard.addView(tvVpThreshold)
+
+        val seekVp = SeekBar(this).apply {
+            max = 43 // 0.35 ~ 0.78
+            progress = ((initVpThresh - 0.35f) * 100f).toInt().coerceIn(0, 43)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = 0.35f + p / 100f
+                    tvVpThreshold.text = "声纹相似度阈值：${"%.2f".format(v)}（越高越严格，建议 0.48~0.62；即时生效）"
+                    sp.edit().putFloat(VoiceWakeService.KEY_VP_THRESHOLD, v).apply()
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        vpCard.addView(seekVp)
+        root.addView(vpCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        // ==================== 中枢地址与唤醒灵敏度卡片 ====================
         val cfgCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg(Color.parseColor("#0d1528"), Color.parseColor("#243656"))
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         val urlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         etCoreUrl = EditText(this).apply {
@@ -135,7 +253,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748b"))
             hint = "http://127.0.0.1:8890"
-            textSize = 14f
+            textSize = 13.5f
         }
         val btnSave = makeBtn("保存地址", "#0284c7") {
             sp.edit().putString(VoiceWakeService.KEY_CORE_URL, etCoreUrl.text.toString().trim()).apply()
@@ -143,15 +261,15 @@ class MainActivity : AppCompatActivity() {
             refreshUi()
         }
         urlRow.addView(etCoreUrl, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        urlRow.addView(btnSave, LinearLayout.LayoutParams(dp(96), dp(38)).apply { leftMargin = dp(8) })
+        urlRow.addView(btnSave, LinearLayout.LayoutParams(dp(92), dp(36)).apply { leftMargin = dp(8) })
         cfgCard.addView(urlRow)
 
         val initThresh = sp.getFloat(VoiceWakeService.KEY_THRESHOLD, 0.25f)
         tvThreshold = TextView(this).apply {
             text = "唤醒词阈值：${"%.2f".format(initThresh)}（越小越灵敏，建议 0.20~0.35；改后重启监听生效）"
             setTextColor(Color.parseColor("#94a3b8"))
-            textSize = 12.5f
-            setPadding(0, dp(8), 0, dp(4))
+            textSize = 12f
+            setPadding(0, dp(6), 0, dp(2))
         }
         cfgCard.addView(tvThreshold)
 
@@ -171,31 +289,53 @@ class MainActivity : AppCompatActivity() {
         cfgCard.addView(seek)
         root.addView(cfgCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(12) })
+        ).apply { bottomMargin = dp(10) })
 
         // 实时日志窗口
-        val logScroll = ScrollView(this).apply {
+        val logBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             background = cardBg(Color.parseColor("#090f1d"), Color.parseColor("#1e293b"))
             setPadding(dp(12), dp(10), dp(12), dp(10))
+            minimumHeight = dp(150)
         }
         tvLogs = TextView(this).apply {
             setTextColor(Color.parseColor("#cbd5e1"))
-            textSize = 13f
+            textSize = 12.5f
             setLineSpacing(dp(3).toFloat(), 1f)
         }
-        logScroll.addView(tvLogs)
-        root.addView(logScroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        logBox.addView(tvLogs)
+        root.addView(logBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
 
-        setContentView(root)
+        setContentView(pageScroll)
+    }
+
+    private fun startEnroll(name: String, role: String) {
+        val i = Intent(this, VoiceWakeService::class.java).apply {
+            action = VoiceWakeService.ACTION_ENROLL_START
+            putExtra(VoiceWakeService.EXTRA_SPEAKER_NAME, name)
+            putExtra(VoiceWakeService.EXTRA_SPEAKER_ROLE, role)
+        }
+        startService(i)
+        etMemberName.setText("")
+    }
+
+    private fun selectPolicy(policy: String) {
+        val sp = getSharedPreferences(VoiceWakeService.PREFS_NAME, MODE_PRIVATE)
+        sp.edit().putString(VoiceWakeService.KEY_VP_POLICY, policy).apply()
+        startService(Intent(this, VoiceWakeService::class.java).apply {
+            action = VoiceWakeService.ACTION_SYNC_POLICY
+            putExtra(VoiceWakeService.EXTRA_POLICY, policy)
+        })
+        refreshUi()
     }
 
     private fun makeBtn(label: String, colorHex: String, onClick: () -> Unit): Button {
         return Button(this).apply {
             text = label
             setTextColor(Color.WHITE)
-            textSize = 13f
+            textSize = 12.5f
             isAllCaps = false
             background = cardBg(Color.parseColor(colorHex), Color.parseColor("#44ffffff"))
             setOnClickListener { onClick() }
@@ -221,9 +361,74 @@ class MainActivity : AppCompatActivity() {
         refreshUi()
     }
 
+    private fun refreshProfiles() {
+        profileListBox.removeAllViews()
+        val list = VoiceprintStore.loadAll(this)
+        if (list.isEmpty()) {
+            profileListBox.addView(TextView(this).apply {
+                text = "尚未录入声纹（录入后可自动识别主人/家人，保护主机远程开关机与锁屏安全）"
+                setTextColor(Color.parseColor("#94a3b8"))
+                textSize = 12.5f
+            })
+            return
+        }
+        for (p in list) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = cardBg(Color.parseColor("#11223a"), Color.parseColor("#2a4a6e"))
+                setPadding(dp(10), dp(6), dp(8), dp(6))
+            }
+            val icon = if (p.role == "owner") "👑" else "👤"
+            val roleTxt = if (p.role == "owner") "主人（全部权限）" else "成员"
+            val tv = TextView(this).apply {
+                text = "$icon ${p.name} · $roleTxt · 已采集 ${p.samplesCount} 句声纹"
+                setTextColor(Color.parseColor("#e2e8f0"))
+                textSize = 13f
+            }
+            val btnDel = makeBtn("删除", "#7f1d1d") {
+                VoiceprintStore.removeProfile(this, p.name)
+                VoiceWakeService.addLog("🗑️ 已删除声纹档案：${p.name}")
+                refreshUi()
+            }
+            row.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(btnDel, LinearLayout.LayoutParams(dp(64), dp(30)))
+            profileListBox.addView(row, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(5) })
+        }
+    }
+
+    private fun refreshPolicyButtons() {
+        val sp = getSharedPreferences(VoiceWakeService.PREFS_NAME, MODE_PRIVATE)
+        val cur = sp.getString(VoiceWakeService.KEY_VP_POLICY, VoiceWakeService.DEFAULT_VP_POLICY)
+        val pairs = listOf(
+            btnPolTiered to "tiered",
+            btnPolStrict to "strict",
+            btnPolIdentify to "identify"
+        )
+        for ((btn, key) in pairs) {
+            val active = cur == key
+            btn.background = cardBg(
+                Color.parseColor(if (active) "#0284c7" else "#1e293b"),
+                Color.parseColor(if (active) "#7dd3fc" else "#334155")
+            )
+        }
+    }
+
     private fun refreshUi() {
         tvStatus.text = "当前状态：${VoiceWakeService.currentStateText}  |  唤醒词：小七小七 / 你好小七"
         btnToggle.text = if (VoiceWakeService.running) "停止监听" else "启动监听"
+        btnCancelEnroll.visibility = if (VoiceWakeService.enrolling) View.VISIBLE else View.GONE
+        val hint = VoiceWakeService.enrollHintText
+        if (hint.isNotBlank()) {
+            tvEnrollHint.text = hint
+            tvEnrollHint.visibility = View.VISIBLE
+        } else {
+            tvEnrollHint.visibility = View.GONE
+        }
+        refreshProfiles()
+        refreshPolicyButtons()
         tvLogs.text = if (VoiceWakeService.logs.isEmpty()) "等待语音事件..." else VoiceWakeService.logs.joinToString("\n")
     }
 }

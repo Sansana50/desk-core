@@ -268,6 +268,57 @@ body.core-autonomous .pc-only-btn {
   border: 1px solid rgba(56, 189, 248, 0.3);
   color: #bae6fd;
 }
+.voice-speaker-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 700;
+}
+.voice-speaker-tag.owner {
+  background: rgba(52, 211, 153, 0.2);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  color: #a7f3d0;
+}
+.voice-speaker-tag.member {
+  background: rgba(56, 189, 248, 0.2);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  color: #bae6fd;
+}
+.voice-speaker-tag.guest {
+  background: rgba(251, 191, 36, 0.18);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  color: #fde68a;
+}
+.core-go-box {
+  margin-top: 0.4375rem;
+  padding: 0.625rem 0.75rem;
+  border-radius: 0.75rem;
+  background: rgba(14, 28, 56, 0.66);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  transition: border-color .2s ease, box-shadow .2s ease;
+}
+.core-go-box.active-go {
+  border-color: rgba(52, 211, 153, 0.52);
+  box-shadow: 0 0 0.85rem rgba(52, 211, 153, 0.14);
+}
+.key-status-badge {
+  display: inline-block;
+  margin-left: 0.35rem;
+  padding: 0.04rem 0.42rem;
+  border-radius: 999px;
+  font-size: 0.65rem;
+  font-weight: 700;
+  color: #94a3b8;
+  background: rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+}
+.key-status-badge.ok {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(52, 211, 153, 0.45);
+}
 .voice-transcript {
   font-size: 0.875rem;
   font-weight: 700;
