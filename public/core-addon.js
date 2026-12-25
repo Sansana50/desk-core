@@ -8,6 +8,7 @@
 (function () {
   let latestCore = null;
   let prevPcOnline = null;
+  let lastHandledUiCmdId = 0;
 
   function el(id) { return document.getElementById(id); }
 
@@ -195,9 +196,18 @@
       restorePcTileLabels();
     }
 
-    // 语音浮窗 + 中枢弹窗同步
+    // 语音浮窗 + 中枢弹窗同步 + 语音触发的本机 UI 指令（如启动番茄钟）
     renderVoiceHud(core.voice, core.compute);
     renderCoreModal(core);
+    if (core.uiCommand && core.uiCommand.id && core.uiCommand.id !== lastHandledUiCmdId) {
+      if (lastHandledUiCmdId !== 0 && Date.now() - (core.uiCommand.ts || 0) < 30000) {
+        if (core.uiCommand.cmd === 'start-pomo' && typeof setPomoPreset === 'function' && typeof togglePomo === 'function') {
+          setPomoPreset(Number(core.uiCommand.arg) || 25);
+          togglePomo();
+        }
+      }
+      lastHandledUiCmdId = core.uiCommand.id;
+    }
   };
 
   // 打开中枢节点管理弹窗并加载可编辑配置
@@ -214,6 +224,8 @@
         if (el('corePcMac')) el('corePcMac').value = (d.pcNode && d.pcNode.mac) || '';
         if (el('corePcBcast')) el('corePcBcast').value = (d.pcNode && d.pcNode.broadcast) || '';
         if (el('corePcComputeUrl')) el('corePcComputeUrl').value = (d.pcNode && d.pcNode.computeUrl) || '';
+        if (el('coreOcModel')) el('coreOcModel').value = (d.aiRouter && d.aiRouter.opencodeModel) || 'opencode/deepseek-v4.1-flash-free';
+        if (el('corePcAiModel')) el('corePcAiModel').value = (d.aiRouter && d.aiRouter.pcAiModel) || '';
         if (el('coreCloudBase')) el('coreCloudBase').value = (d.aiRouter && d.aiRouter.cloudApiBase) || '';
         if (el('coreCloudModel')) el('coreCloudModel').value = (d.aiRouter && d.aiRouter.cloudModel) || '';
       }
@@ -230,7 +242,10 @@
         computeUrl: el('corePcComputeUrl') ? el('corePcComputeUrl').value.trim() : ''
       },
       aiRouter: {
+        provider: 'opencode',
         preferPcCompute: true,
+        opencodeModel: el('coreOcModel') ? el('coreOcModel').value.trim() : 'opencode/deepseek-v4.1-flash-free',
+        pcAiModel: el('corePcAiModel') ? el('corePcAiModel').value.trim() : '',
         cloudApiBase: el('coreCloudBase') ? el('coreCloudBase').value.trim() : '',
         cloudModel: el('coreCloudModel') ? el('coreCloudModel').value.trim() : ''
       }
@@ -272,5 +287,29 @@
   window.triggerVoiceHudDemo = async function () {
     if (el('modalCore')) el('modalCore').classList.remove('open');
     if (typeof doAction === 'function') await doAction('demo-voice');
+  };
+
+  window.sendVoiceTextCommand = async function () {
+    const inp = el('coreVoiceTestInput');
+    const txt = inp ? inp.value.trim() : '';
+    if (!txt) {
+      if (typeof showToast === 'function') showToast('请输入一条语音指令进行测试');
+      return;
+    }
+    if (el('modalCore')) el('modalCore').classList.remove('open');
+    try {
+      const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
+      const res = await fetcher('./api/assistant/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: txt, wakeWord: '小七小七' })
+      });
+      const d = await res.json();
+      if (inp) inp.value = '';
+      if (typeof pollStatus === 'function') setTimeout(pollStatus, 250);
+      if (typeof showToast === 'function') showToast(d.reply || (d.ok ? '已执行' : '执行失败'));
+    } catch (_) {
+      if (typeof showToast === 'function') showToast('指令发送失败');
+    }
   };
 })();

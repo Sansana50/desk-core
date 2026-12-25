@@ -17,6 +17,7 @@ const path = require('path');
 const os = require('os');
 const qr = require('./qr');
 const wol = require('./wol');
+const assistant = require('./assistant');
 
 const CORE_VERSION = '1.0.0';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
@@ -90,7 +91,11 @@ const DEFAULT_CORE_CONFIG = {
     computeUrl: ''
   },
   aiRouter: {
+    provider: 'opencode',
     preferPcCompute: true,
+    opencodeModel: 'opencode/deepseek-v4.1-flash-free',
+    opencodeServerUrl: '',
+    pcAiModel: '',
     cloudApiBase: '',
     cloudModel: '',
     cloudApiKey: ''
@@ -173,8 +178,13 @@ function normalizePcNode(raw) {
 
 function normalizeAiRouter(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
+  const validProviders = new Set(['opencode', 'cloud', 'cloud-only']);
   return {
+    provider: validProviders.has(src.provider) ? src.provider : 'opencode',
     preferPcCompute: src.preferPcCompute !== false,
+    opencodeModel: String(src.opencodeModel || 'opencode/deepseek-v4.1-flash-free').trim().slice(0, 100),
+    opencodeServerUrl: String(src.opencodeServerUrl || '').trim().replace(/\/+$/, '').slice(0, 200),
+    pcAiModel: String(src.pcAiModel || '').trim().slice(0, 80),
     cloudApiBase: String(src.cloudApiBase || '').trim().replace(/\/+$/, '').slice(0, 240),
     cloudModel: String(src.cloudModel || '').trim().slice(0, 80),
     cloudApiKey: String(src.cloudApiKey || '').trim().slice(0, 240)
@@ -330,7 +340,12 @@ function getSensorsSummary() {
   return { primary, list };
 }
 
-// ==================== AI 语音交互浮窗状态总线 ====================
+// ==================== AI 语音交互浮窗状态总线 & 前端指令队列 ====================
+let latestUiCommand = { id: 0, cmd: '', arg: null, ts: 0 };
+function dispatchUiCommand(cmd, arg) {
+  latestUiCommand = { id: Date.now(), cmd, arg, ts: Date.now() };
+}
+
 let voiceState = {
   state: 'idle', // idle | listening | thinking | speaking
   wakeWord: '',
@@ -653,6 +668,11 @@ function getComputeRouteInfo() {
       labelZh = '主机算力已挂载';
       labelEn = 'PC Docked';
     }
+  } else if (ai.provider !== 'cloud-only') {
+    activeRoute = 'opencode';
+    const shortOc = (ai.opencodeModel || 'opencode').split('/').pop();
+    labelZh = `OpenCode · ${shortOc}`;
+    labelEn = `OpenCode · ${shortOc}`;
   } else if (cloudConfigured) {
     activeRoute = 'cloud';
     labelZh = ai.cloudModel ? `云端 · ${ai.cloudModel}` : '云端 AI 待命';
@@ -758,7 +778,8 @@ function buildUnifiedStatus() {
       },
       compute,
       sensors,
-      voice: voiceState
+      voice: voiceState,
+      uiCommand: latestUiCommand
     },
     updatedAt: Date.now()
   };
@@ -959,7 +980,11 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       pcNode: { ...appConfig.pcNode, token: appConfig.pcNode.token ? '******' : '' },
       aiRouter: {
+        provider: appConfig.aiRouter.provider,
         preferPcCompute: appConfig.aiRouter.preferPcCompute,
+        opencodeModel: appConfig.aiRouter.opencodeModel,
+        opencodeServerUrl: appConfig.aiRouter.opencodeServerUrl,
+        pcAiModel: appConfig.aiRouter.pcAiModel,
         cloudApiBase: appConfig.aiRouter.cloudApiBase,
         cloudModel: appConfig.aiRouter.cloudModel,
         hasCloudKey: !!appConfig.aiRouter.cloudApiKey
@@ -1026,7 +1051,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, ...getSensorsSummary() });
   }
 
-  // AI 语音助手状态总线（供 ESP32 小智 / 本地语音唤醒脚本推送实时聆听与回复状态）
+  // AI 语音助手状态总线（供 Desk Voice 离线唤醒 APK / ESP32 小智推送实时聆听与回复状态）
   if (urlPath === '/api/voice/state' && req.method === 'GET') {
     return sendJson(res, 200, { ok: true, voice: voiceState, compute: getComputeRouteInfo() });
   }
@@ -1034,6 +1059,54 @@ const server = http.createServer(async (req, res) => {
     const body = await readJsonBody(req);
     const vs = updateVoiceState(body);
     return sendJson(res, 200, { ok: true, voice: vs });
+  }
+
+  // 双轨 AI 语音指令处理入口（本地快车道秒控 + OpenCode / PC 算力坞 / 云端 API + 动作执行）
+  if (urlPath === '/api/assistant/command' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const cmdText = String(body.text || body.transcript || '').trim();
+    const wakeWord = String(body.wakeWord || '小七小七').trim().slice(0, 20);
+    const result = await assistant.handleVoiceCommand(cmdText, {
+      wakeWord,
+      getStatus: () => buildUnifiedStatus(),
+      getNotifications: () => getMergedNotifications(),
+      getAiConfig: () => appConfig.aiRouter,
+      getPcComputeInfo: () => ({
+        pcOnline: pcState.online,
+        pcAiServiceOnline: pcState.aiServiceOnline,
+        computeUrl: appConfig.pcNode.computeUrl
+      }),
+      setVoiceState: (patch) => updateVoiceState(patch),
+      executeAction: async (act) => {
+        const a = String(act || '').trim();
+        if (a === 'wol' || a === 'wol-pc') {
+          if (!appConfig.pcNode.mac) return { ok: false, msg: '未配置主机 MAC 地址' };
+          try {
+            await wol.sendWakeOnLan(appConfig.pcNode.mac, { broadcast: appConfig.pcNode.broadcast });
+            pcState.wakingUntil = Date.now() + 90000;
+            schedulePcPoll();
+            return { ok: true, msg: '已发送 WOL 魔术包' };
+          } catch (e) {
+            return { ok: false, msg: e.message };
+          }
+        }
+        if (a.startsWith('pomo:')) {
+          const mins = Math.max(1, Math.min(180, parseInt(a.slice(5), 10) || 25));
+          dispatchUiCommand('start-pomo', mins);
+          return { ok: true, msg: `已启动 ${mins} 分钟番茄钟` };
+        }
+        if (a === 'clear-notify') {
+          notifyStore.clearedBefore = Date.now();
+          notifyStore.custom = [];
+          pcNotifications = [];
+          saveNotifyStore();
+          if (pcState.online) proxyPcJson('/api/notifications/clear', 'POST', {}).catch(() => {});
+          return { ok: true, msg: '通知已清空' };
+        }
+        return await proxyPcJson('/api/action', 'POST', { action: a });
+      }
+    });
+    return sendJson(res, 200, result);
   }
 
   // 独立天气城市切换

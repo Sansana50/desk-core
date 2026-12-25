@@ -783,6 +783,23 @@
         </div>
         <div class="set-grid-2" style="margin-top:0.4375rem;">
           <div class="set-field">
+            <label for="coreOcModel">OpenCode 大脑模型（零 Key 免费内置）</label>
+            <input class="city-input" id="coreOcModel" type="text" placeholder="opencode/deepseek-v4.1-flash-free" />
+          </div>
+          <div class="set-field">
+            <label for="corePcAiModel">主机 Ollama 本地模型（可选）</label>
+            <input class="city-input" id="corePcAiModel" type="text" placeholder="qwen2.5:7b" />
+          </div>
+        </div>
+        <div class="set-field" style="margin-top:0.4375rem;">
+          <label for="coreVoiceTestInput">🎙️ 语音大脑快捷指令测试（模拟喊完「小七小七」后的口令）</label>
+          <div class="city-form" style="margin-top:0.2rem;">
+            <input class="city-input" id="coreVoiceTestInput" type="text" placeholder="例如：今天天气怎么样 / 下一首歌 / 开个15分钟番茄钟" />
+            <button class="mini-btn cyan" onclick="sendVoiceTextCommand()">发送测试</button>
+          </div>
+        </div>
+        <div class="set-grid-2" style="margin-top:0.4375rem;">
+          <div class="set-field">
             <label for="coreCloudBase">离线云端 AI Base URL（可选）</label>
             <input class="city-input" id="coreCloudBase" type="text" placeholder="https://api.deepseek.com/v1" />
           </div>

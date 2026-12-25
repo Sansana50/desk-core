@@ -3,3 +3,16 @@ node_modules/
 *.log
 .DS_Store
 public/local-theme.css
+android-voice/local.properties
+android-voice/.gradle/
+android-voice/build/
+android-voice/app/build/
+android-voice/app/libs/*.aar
+android-voice/app/src/main/assets/models/kws/*.onnx
+android-voice/app/src/main/assets/models/kws/tokens.txt
+android-voice/app/src/main/assets/models/vad/*.onnx
+android-voice/app/src/main/assets/models/asr/*.onnx
+android-voice/app/src/main/assets/models/asr/tokens.txt
+android-voice/app/src/main/assets/models/tts/*.onnx
+android-voice/app/src/main/assets/models/tts/*.txt
+android-voice/app/src/main/assets/models/tts/*.fst
