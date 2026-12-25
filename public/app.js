@@ -943,7 +943,6 @@ function refreshUnreadUI() {
   btn.classList.toggle('has-unread', unreadCount > 0);
   badge.textContent = unreadCount > 99 ? '99+' : String(unreadCount);
   if (standbyActive) updateStandbyPill();
-  if (typeof window.onCoreStatusUpdate === 'function') window.onCoreStatusUpdate(d);
 }
 
 function markAllNotifiesRead() {
@@ -1361,7 +1360,6 @@ function renderPomo() {
   liveTag.textContent = txt;
   liveTag.classList.toggle('show', !!pomoTimer || (pomoSec > 0 && pomoSec < pomoTotal));
   if (standbyActive) updateStandbyPill();
-  if (typeof window.onCoreStatusUpdate === 'function') window.onCoreStatusUpdate(d);
 }
 
 function setPomoPreset(mins) {
