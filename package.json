@@ -1,0 +1,30 @@
+{
+  "name": "desk-core",
+  "version": "1.0.0",
+  "description": "Standalone 24/7 Edge Hub Shell for repurposed tablets & Linux SBCs — autonomous dashboard, Wake-on-LAN, ESP32 sensor/voice bus, and seamless Desk Hub PC Compute Dock hot-mounting.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Sansana50/desk-core.git"
+  },
+  "homepage": "https://github.com/Sansana50/desk-core#readme",
+  "keywords": [
+    "desk-core",
+    "desk-hub",
+    "edge-hub",
+    "termux",
+    "wake-on-lan",
+    "esp32",
+    "dashboard",
+    "tablet",
+    "zero-dependency",
+    "smart-home"
+  ],
+  "license": "MIT"
+}
