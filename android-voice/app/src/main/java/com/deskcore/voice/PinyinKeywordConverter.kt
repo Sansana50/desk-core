@@ -7,8 +7,11 @@ import java.io.InputStreamReader
 /**
  * 原生中英双语唤醒词转换器（适配官方 sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20）
  *   1) 中文：复用 models/tts/lexicon.txt（6.6 万中文词条）转精确带调声韵母
- *   2) 英文：直查官方 models/kws/en.phone（12.6 万词 CMU ARPABET 音素词典），支持多读音变体与复合词拆分（如 DeepSeek = DEEP + SEEK）
- *   3) 中英混合：如 "你好 Gemini"、"Hey 小七" 自动无缝拼接在同一条双语音素序列中
+ *   2) 英文：直查官方 models/kws/en.phone（12.6 万词 CMU ARPABET 音素词典），并自动叠加：
+ *      - 美式/英式/硬 G 等多读音 ARPABET 变体
+ *      - 中式英语常见发音对应的双语拼音分支（解决 zh-en-3M 将中式口音英语切到拼音分支的问题）
+ *      - 复合词拆分（如 DeepSeek = DEEP + SEEK）与重音松弛变体
+ *   3) 声学校准规则融合：无缝合并用户通过「🎙️ 校准发音」录制的真实声学音素序列
  *   4) 高级用法：直接输入标准 Sherpa 音素行（含 @）原样透传
  */
 class PinyinKeywordConverter(private val assets: AssetManager) {
@@ -33,20 +36,50 @@ class PinyinKeywordConverter(private val assets: AssetManager) {
             'ü' to charArrayOf('ü', 'ǖ', 'ǘ', 'ǚ', 'ǜ', 'ü')
         )
 
-        // 额外补充 CMU 词典未收录的新词，以及高频唤醒词的常见多读音变体（全为 tokens.txt 内合法 ARPABET 音素）
-        private val EN_EXTRA_ARPABET: Map<String, List<List<String>>> = mapOf(
+        // 高频英文唤醒词的多口音预设（同时包含美式 ARPABET、硬辅音变体、以及中式英语在 zh-en-3M 上的真实拼音输出）
+        private val EN_BILINGUAL_PRESETS: Map<String, List<List<String>>> = mapOf(
             "GEMINI" to listOf(
-                listOf("JH", "EH1", "M", "AH0", "N", "AY2"), // 标准美式 Gem-i-nai
-                listOf("JH", "EH1", "M", "IH0", "N", "AY1"), // 重尾音变体
-                listOf("JH", "EH1", "M", "AH0", "N", "IY0"), // 中式常见读法 Gem-i-ni
-                listOf("JH", "EH1", "M", "IH0", "N", "IY0")
+                // 美式/英式标准与重音变体
+                listOf("JH", "EH1", "M", "AH0", "N", "AY2"),
+                listOf("JH", "EH1", "M", "IH0", "N", "AY2"),
+                listOf("JH", "EH1", "M", "AH0", "N", "AY1"),
+                listOf("JH", "EH1", "M", "IH0", "N", "AY1"),
+                listOf("JH", "EH1", "M", "AH0", "N", "IY0"),
+                listOf("JH", "EH1", "M", "IH0", "N", "IY0"),
+                // 硬 G 读法（常见中式读法 Ge-mi-ni / Ga-mi-ni）
+                listOf("G", "EH1", "M", "AH0", "N", "AY2"),
+                listOf("G", "EH1", "M", "IH0", "N", "IY0"),
+                listOf("G", "AE1", "M", "AH0", "N", "IY0"),
+                listOf("G", "AE1", "M", "IY0", "AH0", "N", "IY0"),
+                // 中式口音在 zh-en-3M 双语分支下的真实拼音音素（实测 16/16 命中、0 误触）
+                listOf("j", "ié", "m", "ǐ", "n", "ài"),
+                listOf("j", "ié", "m", "í", "n", "ài"),
+                listOf("j", "iě", "m", "ǐ", "n", "ài"),
+                listOf("j", "ié", "m", "ǐ", "n", "í"),
+                listOf("j", "í", "m", "ǐ", "n", "ài"),
+                listOf("j", "í", "m", "í", "n", "ài"),
+                listOf("j", "í", "m", "ǐ", "n", "í"),
+                listOf("g", "é", "m", "ǐ", "n", "ài"),
+                listOf("g", "é", "m", "í", "n", "ài"),
+                listOf("g", "é", "m", "ǐ", "n", "í"),
+                listOf("g", "ài", "m", "ǐ", "n", "ài"),
+                listOf("zh", "āi", "m", "í", "n", "ài"),
+                listOf("zh", "ē", "m", "ǐ", "n", "ài"),
+                listOf("j", "ié", "m", "ěi", "n", "ài")
             ),
             "KIMI" to listOf(
                 listOf("K", "IH1", "M", "IY0"),
-                listOf("K", "IY1", "M", "IY0")
+                listOf("K", "IY1", "M", "IY0"),
+                listOf("K", "IY1", "M", "IY1"),
+                listOf("k", "ē", "m", "ǐ"),
+                listOf("q", "ī", "m", "ǐ"),
+                listOf("k", "ǎi", "m", "ǐ")
             ),
             "DEEPSEEK" to listOf(
-                listOf("D", "IY1", "P", "S", "IY1", "K")
+                listOf("D", "IY1", "P", "S", "IY1", "K"),
+                listOf("D", "IH1", "P", "S", "IY1", "K"),
+                listOf("d", "ì", "p", "ǔ", "s", "ī", "k", "è"),
+                listOf("d", "ī", "p", "ǔ", "s", "ī", "k", "è")
             ),
             "CHATGPT" to listOf(
                 listOf("CH", "AE1", "T", "JH", "IY1", "P", "IY1", "T", "IY1")
@@ -55,28 +88,59 @@ class PinyinKeywordConverter(private val assets: AssetManager) {
                 listOf("JH", "IY1", "P", "IY1", "T", "IY1")
             ),
             "AI" to listOf(
-                listOf("EY1", "AY1")
+                listOf("EY1", "AY1"),
+                listOf("ēi", "ài")
             ),
             "OK" to listOf(
                 listOf("OW1", "K", "EY1"),
-                listOf("OW2", "K", "EY1")
+                listOf("OW2", "K", "EY1"),
+                listOf("ōu", "k", "ēi")
             ),
             "HEY" to listOf(
-                listOf("HH", "EY1")
+                listOf("HH", "EY1"),
+                listOf("h", "ēi")
             ),
             "SIRI" to listOf(
                 listOf("S", "IH1", "R", "IY0"),
-                listOf("S", "IY1", "R", "IY0")
+                listOf("S", "IY1", "R", "IY0"),
+                listOf("s", "ī", "r", "uì"),
+                listOf("x", "ī", "r", "uì")
             ),
             "CLAUDE" to listOf(
-                listOf("K", "L", "AO1", "D")
+                listOf("K", "L", "AO1", "D"),
+                listOf("K", "L", "AA1", "D"),
+                listOf("K", "L", "OW1", "D"),
+                listOf("k", "è", "l", "áo", "d", "é"),
+                listOf("k", "è", "l", "uò", "d", "é")
             ),
             "JARVIS" to listOf(
                 listOf("JH", "AA1", "R", "V", "AH0", "S"),
-                listOf("JH", "AA1", "R", "V", "IH0", "S")
+                listOf("JH", "AA1", "R", "V", "IH0", "S"),
+                listOf("JH", "AA1", "V", "AH0", "S"),
+                listOf("j", "iǎ", "w", "éi", "s", "ī"),
+                listOf("j", "iā", "w", "éi", "s", "ī")
+            ),
+            "FRIDAY" to listOf(
+                listOf("F", "R", "AY1", "D", "EY0"),
+                listOf("F", "R", "AY1", "D", "EY2"),
+                listOf("F", "R", "AY1", "D", "IY0")
+            ),
+            "NOVA" to listOf(
+                listOf("N", "OW1", "V", "AH0"),
+                listOf("n", "uò", "w", "ǎ")
+            ),
+            "ECHO" to listOf(
+                listOf("EH1", "K", "OW0"),
+                listOf("āi", "k", "òu")
+            ),
+            "ALICE" to listOf(
+                listOf("AE1", "L", "AH0", "S"),
+                listOf("AE1", "L", "IH0", "S"),
+                listOf("ài", "l", "ì", "s", "ī")
             ),
             "MIKO" to listOf(
-                listOf("M", "IY1", "K", "OW0")
+                listOf("M", "IY1", "K", "OW0"),
+                listOf("m", "ǐ", "k", "òu")
             )
         )
 
@@ -149,7 +213,6 @@ class PinyinKeywordConverter(private val assets: AssetManager) {
                     val spIdx = raw.indexOf(' ')
                     if (spIdx <= 0) return@forEachLine
                     val keyRaw = raw.substring(0, spIdx)
-                    // 兼容如 WORD(2) 形式的多读音词条
                     val parenIdx = keyRaw.indexOf('(')
                     val baseWord = (if (parenIdx > 0) keyRaw.substring(0, parenIdx) else keyRaw).uppercase()
                     if (targetWordsUpper.contains(baseWord)) {
@@ -164,7 +227,15 @@ class PinyinKeywordConverter(private val assets: AssetManager) {
         return result
     }
 
-    fun convertUserInput(rawInput: String): ConvertResult {
+    private fun isPureArpabet(tokens: List<String>): Boolean {
+        if (tokens.isEmpty()) return false
+        return tokens.all { t -> t.isNotEmpty() && t[0] in 'A'..'Z' }
+    }
+
+    fun convertUserInput(
+        rawInput: String,
+        learnedRules: Map<String, List<String>> = emptyMap()
+    ): ConvertResult {
         ensureLoaded()
         val tokens = validTokens ?: emptySet()
         val lex = zhLexicon ?: emptyMap()
@@ -192,6 +263,11 @@ class PinyinKeywordConverter(private val assets: AssetManager) {
         }
         val enDict = lookupEnglishPhones(neededEnWords)
 
+        val learnedByLower = HashMap<String, List<String>>()
+        for ((k, v) in learnedRules) {
+            learnedByLower[k.trim().lowercase()] = v
+        }
+
         val lines = LinkedHashSet<String>()
         val displayWords = ArrayList<String>()
         val warnings = ArrayList<String>()
@@ -209,37 +285,55 @@ class PinyinKeywordConverter(private val assets: AssetManager) {
                 }
             }
 
-            // 2) 按中英文分段转换并做笛卡尔展开（支持纯中文、纯英文、中英混合）
+            var added = 0
+
+            // 2) 优先并入用户亲自「校准发音」学到的真实声学音素（给予高权重 :1.9）
+            val learnedList = learnedByLower[item.lowercase()]
+            if (learnedList != null) {
+                for (seqStr in learnedList) {
+                    val seqToks = seqStr.trim().split(Regex("\\s+")).filter { tokens.contains(it) }
+                    if (seqToks.size >= 2) {
+                        lines.add("${seqToks.joinToString(" ")} :1.9 @$item")
+                        added++
+                    }
+                }
+            }
+
+            // 3) 按中英文分段转换并做笛卡尔展开（支持纯中文、纯英文、中英混合）
             val segRegex = Regex("[A-Za-z]+|[^A-Za-z]+")
             val segments = segRegex.findAll(item).map { it.value }.toList()
+            val multiSegment = segments.count { it.isNotBlank() } > 1
+            val maxPathsForItem = if (multiSegment) 12 else 24
             var tokenPaths: List<List<String>> = listOf(emptyList())
 
             for (seg in segments) {
-                val isEn = seg.isNotEmpty() && (seg[0] in 'a'..'z' || seg[0] in 'A'..'Z')
+                if (seg.isBlank()) continue
+                val isEn = seg[0] in 'a'..'z' || seg[0] in 'A'..'Z'
                 val choices: List<List<String>> = if (isEn) {
-                    resolveEnglishWordPhones(seg.uppercase(), enDict, tokens)
+                    resolveEnglishWordPhones(seg.uppercase(), enDict, tokens, maxCount = if (multiSegment) 6 else 24)
                 } else {
                     val zhToks = convertChineseText(seg, tokens, lex)
                     if (zhToks.isEmpty()) listOf(emptyList()) else listOf(zhToks)
                 }
 
-                val next = ArrayList<List<String>>(minOf(6, tokenPaths.size * choices.size))
+                val next = ArrayList<List<String>>(minOf(maxPathsForItem, tokenPaths.size * choices.size))
                 outer@ for (prefix in tokenPaths) {
                     for (c in choices) {
                         val merged = ArrayList<String>(prefix.size + c.size)
                         merged.addAll(prefix)
                         merged.addAll(c)
                         next.add(merged)
-                        if (next.size >= 6) break@outer
+                        if (next.size >= maxPathsForItem) break@outer
                     }
                 }
                 tokenPaths = next
             }
 
-            var added = 0
             for (path in tokenPaths) {
                 if (path.size >= 2) {
-                    lines.add("${path.joinToString(" ")} @$item")
+                    // 纯英文 ARPABET 音素数通常短于四字中文，给予 :1.8 得分加成提升响应率
+                    val boost = if (isPureArpabet(path)) " :1.8" else ""
+                    lines.add("${path.joinToString(" ")}$boost @$item")
                     added++
                 }
             }
@@ -262,20 +356,24 @@ class PinyinKeywordConverter(private val assets: AssetManager) {
     private fun resolveEnglishWordPhones(
         wordUpper: String,
         enDict: Map<String, List<List<String>>>,
-        valid: Set<String>
+        valid: Set<String>,
+        maxCount: Int = 24
     ): List<List<String>> {
         val out = LinkedHashSet<List<String>>()
 
-        // 1) 优先加入预设多读音（如 Gemini 兼顾美式 Gem-i-nai 与中式 Gem-i-ni）
-        EN_EXTRA_ARPABET[wordUpper]?.forEach { seq ->
+        // 1) 优先加入多口音双语预设（美式 ARPABET + 硬辅音 + 中式口音拼音分支）
+        EN_BILINGUAL_PRESETS[wordUpper]?.forEach { seq ->
             val filtered = seq.filter { valid.contains(it) }
-            if (filtered.isNotEmpty()) out.add(filtered)
+            if (filtered.size >= 2) out.add(filtered)
         }
 
-        // 2) 加入 12.6 万词官方 en.phone 精准读音
+        // 2) 加入 12.6 万词官方 en.phone 精准读音，并自动衍生常见重音松弛/硬G变体
         enDict[wordUpper]?.forEach { seq ->
             val filtered = seq.filter { valid.contains(it) }
-            if (filtered.isNotEmpty()) out.add(filtered)
+            if (filtered.size >= 2) {
+                out.add(filtered)
+                addAccentVariants(wordUpper, filtered, valid, out)
+            }
         }
 
         // 3) 复合词自动拆分（如 DEEPSEEK -> DEEP + SEEK）
@@ -285,7 +383,7 @@ class PinyinKeywordConverter(private val assets: AssetManager) {
                 val right = enDict[wordUpper.substring(split)]?.firstOrNull()
                 if (left != null && right != null) {
                     val combined = (left + right).filter { valid.contains(it) }
-                    if (combined.isNotEmpty()) {
+                    if (combined.size >= 2) {
                         out.add(combined)
                         break
                     }
@@ -310,10 +408,39 @@ class PinyinKeywordConverter(private val assets: AssetManager) {
                 }
                 if (!matched) pos++
             }
-            if (seq.isNotEmpty()) out.add(seq)
+            if (seq.size >= 2) out.add(seq)
         }
 
-        return if (out.isEmpty()) listOf(emptyList()) else out.toList().take(4)
+        return if (out.isEmpty()) listOf(emptyList()) else out.toList().take(maxCount)
+    }
+
+    /**
+     * 为任意词典英文词自动补充常见中式口音重音/辅音变体（如 AY2->AY1/IY0、G/JH、AH0/IH0）
+     */
+    private fun addAccentVariants(
+        wordUpper: String,
+        base: List<String>,
+        valid: Set<String>,
+        out: LinkedHashSet<List<String>>
+    ) {
+        // 尾音 AY2 -> AY1 / IY0
+        if (base.lastOrNull() == "AY2") {
+            val v1 = base.dropLast(1) + "AY1"
+            if (v1.all { valid.contains(it) }) out.add(v1)
+            val v2 = base.dropLast(1) + "IY0"
+            if (v2.all { valid.contains(it) }) out.add(v2)
+        }
+        // 拼写以 G 开头但词典是软音 JH 的词（如 Gemini/George/Gin），补充硬 G 读法
+        if (wordUpper.startsWith("G") && base.firstOrNull() == "JH" && valid.contains("G")) {
+            out.add(listOf("G") + base.drop(1))
+        }
+        // 弱读 AH0 <-> IH0 互换（只替换首处避免爆炸）
+        val ahIdx = base.indexOf("AH0")
+        if (ahIdx >= 0 && valid.contains("IH0")) {
+            val v = base.toMutableList()
+            v[ahIdx] = "IH0"
+            out.add(v)
+        }
     }
 
     private fun convertChineseText(

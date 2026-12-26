@@ -373,6 +373,7 @@ let voiceState = {
 };
 let voiceAutoClearTimer = null;
 let voiceCancelSeq = 0;
+let lastUiSeenAt = 0;
 const voiceSseClients = new Set();
 
 function broadcastVoiceSse(vs) {
@@ -995,12 +996,14 @@ const server = http.createServer(async (req, res) => {
   const urlPath = parsedUrl.pathname;
 
   if (urlPath === '/api/health' && req.method === 'GET') {
+    const now = Date.now();
     return sendJson(res, 200, {
       ok: true,
       isCore: true,
       version: CORE_VERSION,
       mode: pcState.online ? 'pc-docked' : 'autonomous',
       pcOnline: pcState.online,
+      lastUiSeenAgoSec: lastUiSeenAt > 0 ? Math.max(0, Math.floor((now - lastUiSeenAt) / 1000)) : -1,
       uptimeSec: Math.floor(process.uptime())
     });
   }
@@ -1016,6 +1019,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (urlPath === '/api/status' && req.method === 'GET') {
+    const ua = String((req.headers && req.headers['user-agent']) || '');
+    if (/Mozilla|Chrome|Safari|WebKit/i.test(ua)) lastUiSeenAt = Date.now();
     return sendJson(res, 200, buildUnifiedStatus());
   }
 
@@ -1154,6 +1159,7 @@ const server = http.createServer(async (req, res) => {
 
   // AI 语音助手毫秒级 SSE 实时状态流（唤醒后 <50ms 触发前端流光与浮窗，待机零轮询开销）
   if (urlPath === '/api/voice/stream' && req.method === 'GET') {
+    if (parsedUrl.searchParams.get('role') === 'ui') lastUiSeenAt = Date.now();
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',

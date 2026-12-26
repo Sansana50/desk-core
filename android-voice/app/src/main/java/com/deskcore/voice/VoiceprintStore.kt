@@ -130,16 +130,29 @@ object VoiceprintStore {
     @Synchronized
     fun match(context: Context, candidate: FloatArray?, threshold: Float): MatchResult {
         val list = loadAll(context)
-        if (list.isEmpty()) {
+        return matchAgainst(list, candidate, threshold)
+    }
+
+    /**
+     * 无磁盘 I/O 内存级声纹比对（供滑动窗口实时声纹提纯高频调用）
+     */
+    fun matchAgainst(
+        profiles: List<VoiceProfile>,
+        candidate: FloatArray?,
+        threshold: Float,
+        ownerOnly: Boolean = false
+    ): MatchResult {
+        if (profiles.isEmpty()) {
             return MatchResult(name = "", role = "none", score = 0f, verified = false, enrolledCount = 0)
         }
+        val pool = if (ownerOnly) profiles.filter { it.role == "owner" }.ifEmpty { profiles } else profiles
         if (candidate == null || candidate.isEmpty()) {
-            return MatchResult(name = "访客", role = "guest", score = 0f, verified = false, enrolledCount = list.size)
+            return MatchResult(name = "访客", role = "guest", score = 0f, verified = false, enrolledCount = profiles.size)
         }
         val norm = l2Normalize(candidate)
         var bestProfile: VoiceProfile? = null
         var bestScore = -1f
-        for (p in list) {
+        for (p in pool) {
             if (p.embedding.size != norm.size) continue
             val s = cosineSimilarity(norm, p.embedding)
             if (s > bestScore) {
@@ -154,7 +167,7 @@ object VoiceprintStore {
                 role = bestProfile.role,
                 score = clamped,
                 verified = true,
-                enrolledCount = list.size
+                enrolledCount = profiles.size
             )
         } else {
             MatchResult(
@@ -162,7 +175,7 @@ object VoiceprintStore {
                 role = "guest",
                 score = clamped,
                 verified = false,
-                enrolledCount = list.size
+                enrolledCount = profiles.size
             )
         }
     }

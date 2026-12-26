@@ -17,6 +17,8 @@ import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
@@ -257,6 +259,86 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
             val spotter = kws ?: return
             val stream = kwsStream ?: return
             spotter.reset(stream)
+        }
+    }
+
+    /**
+     * 声学校准：直接复用当前 KWS 双语 Zipformer 模型对用户亲口念出的唤醒词做贪心解码，
+     * 精确还原神经网络实际听到的音素序列（0 额外模型体积、用完立即释放内存）
+     */
+    fun extractKwsTokens(samples: FloatArray): List<String> {
+        if (samples.size < SAMPLE_RATE / 4) return emptyList()
+        val kwsDir = ensureKwsDir()
+        val cfg = OnlineRecognizerConfig(
+            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+            modelConfig = OnlineModelConfig(
+                transducer = OnlineTransducerModelConfig(
+                    encoder = File(kwsDir, "encoder.onnx").absolutePath,
+                    decoder = File(kwsDir, "decoder.onnx").absolutePath,
+                    joiner = File(kwsDir, "joiner.onnx").absolutePath
+                ),
+                tokens = File(kwsDir, "tokens.txt").absolutePath,
+                numThreads = 2,
+                debug = false,
+                provider = "cpu"
+            ),
+            decodingMethod = "greedy_search"
+        )
+        var rec: OnlineRecognizer? = null
+        var stream: OnlineStream? = null
+        return try {
+            rec = OnlineRecognizer(assetManager = null, config = cfg)
+            stream = rec.createStream()
+            // 前后补齐静音确保 chunk-16 右上下文吐出最后一个音素
+            val leadPad = FloatArray((SAMPLE_RATE * 0.35f).toInt())
+            val trailPad = FloatArray((SAMPLE_RATE * 0.90f).toInt())
+            val padded = FloatArray(leadPad.size + samples.size + trailPad.size)
+            System.arraycopy(samples, 0, padded, leadPad.size, samples.size)
+            stream.acceptWaveform(padded, SAMPLE_RATE)
+            stream.inputFinished()
+            while (rec.isReady(stream)) {
+                rec.decode(stream)
+            }
+            rec.getResult(stream).tokens.map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("<") }
+        } catch (e: Exception) {
+            Log.e(TAG, "extractKwsTokens failed: ${e.message}", e)
+            emptyList()
+        } finally {
+            try { stream?.release() } catch (_: Exception) {}
+            try { rec?.release() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * 用当前已加载的 KWS 对一段录制的音频做离线回放自测（校准完成后立即验证能否命中）
+     */
+    fun verifyKwsHitsSamples(samples: FloatArray): String? {
+        synchronized(kwsLock) {
+            val spotter = kws ?: return null
+            val tmp = spotter.createStream()
+            return try {
+                val leadPad = FloatArray((SAMPLE_RATE * 0.35f).toInt())
+                val trailPad = FloatArray((SAMPLE_RATE * 0.95f).toInt())
+                val padded = FloatArray(leadPad.size + samples.size + trailPad.size)
+                System.arraycopy(samples, 0, padded, leadPad.size, samples.size)
+                var pos = 0
+                val step = 2048
+                while (pos < padded.size) {
+                    val end = minOf(padded.size, pos + step)
+                    tmp.acceptWaveform(padded.copyOfRange(pos, end), SAMPLE_RATE)
+                    while (spotter.isReady(tmp)) {
+                        spotter.decode(tmp)
+                    }
+                    val hit = spotter.getResult(tmp).keyword.trim()
+                    if (hit.isNotEmpty()) return hit
+                    pos = end
+                }
+                null
+            } catch (_: Exception) {
+                null
+            } finally {
+                try { tmp.release() } catch (_: Exception) {}
+            }
         }
     }
 

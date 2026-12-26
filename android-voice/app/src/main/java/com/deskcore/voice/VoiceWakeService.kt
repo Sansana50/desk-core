@@ -13,12 +13,14 @@ import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -32,12 +34,14 @@ import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * 24 小时后台离线唤醒 + 离线声纹鉴权 + 自定义中文唤醒词热更新前台服务（foregroundServiceType = microphone）
+ * 24 小时后台离线唤醒 + 离线声纹纯净听写 + 中英双语唤醒词热更新与声学校准前台服务
  * 低功耗设计：安静环境下仅做极轻量 RMS 能量门限监测 + 环形预缓冲；检测到声音才唤醒单线程 KWS
- * 状态机：LOW_POWER_LISTEN -> KWS_WAKE (毫秒级 SSE 动画 + 可选亮屏) -> RECORD_COMMAND (Silero VAD) -> CAM++ 声纹 -> Paraformer ASR -> Desk Core -> VITS TTS -> 平滑退场
+ * 抗干扰设计：开启「仅听已录入声纹」后，聆听阶段使用实时 CAM++ 早停 + 滑动窗口声纹提纯，自动剔除旁人说话与外放视频人声
  */
 class VoiceWakeService : Service() {
 
@@ -55,6 +59,8 @@ class VoiceWakeService : Service() {
         const val ACTION_ENROLL_CANCEL = "com.deskcore.voice.ENROLL_CANCEL"
         const val ACTION_SYNC_POLICY = "com.deskcore.voice.SYNC_POLICY"
         const val ACTION_UPDATE_KEYWORDS = "com.deskcore.voice.UPDATE_KEYWORDS"
+        const val ACTION_CALIBRATE_WAKE_WORD = "com.deskcore.voice.CALIBRATE_WAKE_WORD"
+        const val ACTION_CLEAR_LEARNED_KW = "com.deskcore.voice.CLEAR_LEARNED_KW"
         const val ACTION_INTERRUPT = "com.deskcore.voice.INTERRUPT"
 
         const val EXTRA_TEXT = "text"
@@ -62,6 +68,7 @@ class VoiceWakeService : Service() {
         const val EXTRA_SPEAKER_ROLE = "speaker_role"
         const val EXTRA_POLICY = "policy"
         const val EXTRA_KEYWORDS = "keywords"
+        const val EXTRA_CALIBRATE_WORD = "calibrate_word"
 
         const val PREFS_NAME = "desk_voice_prefs"
         const val KEY_CORE_URL = "core_url"
@@ -69,8 +76,10 @@ class VoiceWakeService : Service() {
         const val KEY_SPEAKER_ID = "tts_speaker_id"
         const val KEY_VP_THRESHOLD = "vp_threshold"
         const val KEY_VP_POLICY = "vp_policy"
+        const val KEY_VP_PURE_LISTEN = "vp_pure_listen"
         const val KEY_WAKE_WORDS = "wake_words_raw"
         const val KEY_WAKE_SCREEN = "wake_screen_on_kws"
+        const val KEY_LEARNED_KW_RULES = "learned_kw_rules_json"
         const val DEFAULT_CORE_URL = "http://127.0.0.1:8890"
         const val DEFAULT_VP_THRESHOLD = 0.55f
         const val DEFAULT_VP_POLICY = "tiered"
@@ -113,15 +122,70 @@ class VoiceWakeService : Service() {
             currentStateText = txt
             onStatusChanged?.invoke()
         }
+
+        fun loadLearnedRules(context: Context): MutableMap<String, MutableList<String>> {
+            val sp = context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            val raw = sp.getString(KEY_LEARNED_KW_RULES, "") ?: ""
+            val map = LinkedHashMap<String, MutableList<String>>()
+            if (raw.isBlank()) return map
+            try {
+                val obj = JSONObject(raw)
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val arr = obj.optJSONArray(k) ?: continue
+                    val list = mutableListOf<String>()
+                    for (i in 0 until arr.length()) {
+                        val seq = arr.optString(i, "").trim()
+                        if (seq.isNotEmpty()) list.add(seq)
+                    }
+                    if (list.isNotEmpty()) map[k] = list
+                }
+            } catch (_: Exception) {}
+            return map
+        }
+
+        fun saveLearnedRule(context: Context, wakeWord: String, tokenSeq: String) {
+            val key = wakeWord.trim()
+            val seq = tokenSeq.trim()
+            if (key.isEmpty() || seq.isEmpty()) return
+            val map = loadLearnedRules(context)
+            val existingKey = map.keys.firstOrNull { it.equals(key, ignoreCase = true) } ?: key
+            val list = map.getOrPut(existingKey) { mutableListOf() }
+            list.removeAll { it == seq }
+            list.add(0, seq)
+            while (list.size > 3) list.removeAt(list.size - 1)
+            val obj = JSONObject()
+            for ((k, v) in map) {
+                val arr = JSONArray()
+                for (item in v) arr.put(item)
+                obj.put(k, arr)
+            }
+            context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit().putString(KEY_LEARNED_KW_RULES, obj.toString()).apply()
+        }
+
+        fun clearLearnedRules(context: Context) {
+            context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit().remove(KEY_LEARNED_KW_RULES).apply()
+        }
     }
 
     private data class EnrollRequest(val name: String, val role: String)
+    private data class PurifyResult(
+        val audio: FloatArray,
+        val match: VoiceprintStore.MatchResult?,
+        val origSec: Float,
+        val keptSec: Float,
+        val filtered: Boolean
+    )
 
     private val loopActive = AtomicBoolean(false)
     private val manualTrigger = AtomicBoolean(false)
     private val enrollCancel = AtomicBoolean(false)
     private val interruptRequested = AtomicBoolean(false)
     private val pendingEnroll = AtomicReference<EnrollRequest?>(null)
+    private val pendingCalibrateWord = AtomicReference<String?>(null)
     private var workerThread: Thread? = null
     private var cancelSseThread: Thread? = null
     @Volatile
@@ -200,7 +264,8 @@ class VoiceWakeService : Service() {
             ACTION_ENROLL_CANCEL -> {
                 enrollCancel.set(true)
                 pendingEnroll.set(null)
-                addLog("⏹ 已请求取消声纹录入")
+                pendingCalibrateWord.set(null)
+                addLog("⏹ 已请求取消当前录入/校准")
                 return START_STICKY
             }
             ACTION_SYNC_POLICY -> {
@@ -220,6 +285,27 @@ class VoiceWakeService : Service() {
                 }.start()
                 return START_STICKY
             }
+            ACTION_CALIBRATE_WAKE_WORD -> {
+                val rawAll = (intent.getStringExtra(EXTRA_KEYWORDS) ?: getRawWakeWords()).trim()
+                    .ifEmpty { DEFAULT_WAKE_WORDS }
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(KEY_WAKE_WORDS, rawAll).apply()
+                val explicitWord = (intent.getStringExtra(EXTRA_CALIBRATE_WORD) ?: "").trim()
+                val target = explicitWord.ifEmpty { pickTargetWordForCalibration(rawAll) }
+                if (!running) {
+                    addLog("⚠️ 请先启动监听服务后再校准唤醒词发音")
+                    return START_STICKY
+                }
+                enrollCancel.set(false)
+                pendingCalibrateWord.set(target)
+                addLog("🎯 准备声学校准唤醒词：「$target」")
+                return START_STICKY
+            }
+            ACTION_CLEAR_LEARNED_KW -> {
+                clearLearnedRules(this)
+                addLog("🧹 已清除自定义声学校准记录")
+                Thread { applyKeywordsHotReload(getRawWakeWords()) }.start()
+                return START_STICKY
+            }
         }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -236,12 +322,22 @@ class VoiceWakeService : Service() {
         return START_STICKY
     }
 
+    private fun pickTargetWordForCalibration(rawInput: String): String {
+        val items = rawInput.split(Regex("[\r\n,，;；/]+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.contains("@") }
+        // 优先挑出包含英文字母的最后一个唤醒词（如 Gemini），否则取最后一个词
+        val enItem = items.lastOrNull { it.any { c -> c in 'a'..'z' || c in 'A'..'Z' } }
+        return enItem ?: items.lastOrNull() ?: "小七小七"
+    }
+
     private fun applyKeywordsHotReload(raw: String) {
         val conv = keywordConverter ?: PinyinKeywordConverter(assets).also { keywordConverter = it }
         try {
-            val res = conv.convertUserInput(raw)
+            val learned = loadLearnedRules(this)
+            val res = conv.convertUserInput(raw, learned)
             if (res.keywordsFileContent.isBlank()) {
-                addLog("❌ 未解析出有效唤醒词，请至少输入 2 个汉字（如：小七小七）")
+                addLog("❌ 未解析出有效唤醒词，请至少输入 2 个汉字或英文词")
                 return
             }
             activeWakeWordsDisplay = res.activeDisplayWords.joinToString(" / ")
@@ -252,9 +348,8 @@ class VoiceWakeService : Service() {
                 val cnt = VoiceprintStore.loadAll(this).size
                 updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
                 updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
-                addLog("🎯 唤醒词已热更新生效：$activeWakeWordsDisplay（共 ${res.totalRulesCount} 组音素规则）")
-                val preview = res.keywordsFileContent.lines().joinToString(" | ")
-                Log.i(TAG, "Active KWS tokens: $preview")
+                addLog("🎯 唤醒词已热更新生效：$activeWakeWordsDisplay（共 ${res.totalRulesCount} 组双语音素规则）")
+                Log.i(TAG, "Active KWS rules (${res.totalRulesCount}): ${res.keywordsFileContent.lines().joinToString(" | ")}")
             } else {
                 addLog("💾 唤醒词已保存：$activeWakeWordsDisplay（启动监听时自动生效）")
             }
@@ -277,6 +372,11 @@ class VoiceWakeService : Service() {
     private fun getWakeScreenEnabled(): Boolean {
         val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         return sp.getBoolean(KEY_WAKE_SCREEN, true)
+    }
+
+    private fun getPureListenEnabled(): Boolean {
+        val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        return sp.getBoolean(KEY_VP_PURE_LISTEN, true)
     }
 
     @Suppress("DEPRECATION")
@@ -327,7 +427,7 @@ class VoiceWakeService : Service() {
                     conn = (URL("${getCoreUrl()}/api/voice/stream").openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 4000
-                        readTimeout = 0 // 阻塞等待 SSE 推送，空闲 0 CPU
+                        readTimeout = 0
                         setRequestProperty("Accept", "text/event-stream")
                     }
                     activeSseConn = conn
@@ -395,7 +495,7 @@ class VoiceWakeService : Service() {
     private fun createNotificationChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ch = NotificationChannel(CHANNEL_ID, "小七离线语音监听", NotificationManager.IMPORTANCE_LOW).apply {
-            description = "24 小时低功耗离线监听自定义中文唤醒词并校验声纹"
+            description = "24 小时低功耗离线监听中英双语唤醒词并校验声纹"
             setSound(null, null)
         }
         nm.createNotificationChannel(ch)
@@ -408,7 +508,7 @@ class VoiceWakeService : Service() {
 
     private fun getKwsThreshold(): Float {
         val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        return sp.getFloat(KEY_THRESHOLD, 0.25f)
+        return sp.getFloat(KEY_THRESHOLD, 0.22f)
     }
 
     private fun getVpThreshold(): Float {
@@ -427,7 +527,7 @@ class VoiceWakeService : Service() {
         return sp.getInt(KEY_SPEAKER_ID, 10)
     }
 
-    private fun calcRms(buf: FloatArray, len: Int): Float {
+    private fun calcRms(buf: FloatArray, len: Int = buf.size): Float {
         if (len <= 0) return 0f
         var sum = 0.0
         for (i in 0 until len) {
@@ -453,7 +553,7 @@ class VoiceWakeService : Service() {
             engine = eng
             try {
                 val conv = keywordConverter ?: PinyinKeywordConverter(assets).also { keywordConverter = it }
-                val kwRes = conv.convertUserInput(getRawWakeWords())
+                val kwRes = conv.convertUserInput(getRawWakeWords(), loadLearnedRules(this))
                 if (kwRes.activeDisplayWords.isNotEmpty()) {
                     activeWakeWordsDisplay = kwRes.activeDisplayWords.joinToString(" / ")
                 }
@@ -516,9 +616,24 @@ class VoiceWakeService : Service() {
 
             try {
                 while (loopActive.get()) {
+                    // 优先处理声纹录入请求
                     val req = pendingEnroll.getAndSet(null)
                     if (req != null) {
                         runEnrollmentFlow(recorder, eng, req, chunkSamples)
+                        ringFrames.clear()
+                        kwsBatch.clear()
+                        kwsActive = false
+                        eng.resetKws()
+                        val cnt = VoiceprintStore.loadAll(this).size
+                        updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
+                        updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
+                        continue
+                    }
+
+                    // 优先处理唤醒词声学校准请求
+                    val calWord = pendingCalibrateWord.getAndSet(null)
+                    if (calWord != null) {
+                        runWakeCalibrateFlow(recorder, eng, calWord, chunkSamples)
                         ringFrames.clear()
                         kwsBatch.clear()
                         kwsActive = false
@@ -582,20 +697,52 @@ class VoiceWakeService : Service() {
                         interruptRequested.set(false)
                         eng.resetSpeechCancel()
 
+                        val policy = syncPolicyFromCore()
+                        val enrolledList = VoiceprintStore.loadAll(this)
+                        val vpThreshold = getVpThreshold()
+                        val pureListen = getPureListenEnabled() && eng.speakerReady && enrolledList.isNotEmpty()
+                        val ownerOnlyFilter = (policy == "strict") && enrolledList.any { it.role == "owner" }
+
                         // 瞬间触发点亮屏幕 + SSE 四边流光聆听动画
                         wakeScreenBriefly()
-                        addLog("✨ 唤醒命中：「$detectedKw」")
-                        updateState("🎙️ 正在聆听指令...")
+                        addLog("✨ 唤醒命中：「$detectedKw」${if (pureListen) "（声纹纯净听写中）" else ""}")
+                        updateState(if (pureListen) "🎙️ 正在聆听（仅收已录入声纹）..." else "🎙️ 正在聆听指令...")
                         updateNotification("已唤醒，正在聆听你的指令...")
-                        postVoiceState("listening", detectedKw, "正在聆听指令…", "", null)
+                        postVoiceState("listening", detectedKw, if (pureListen) "正在聆听（仅识别已录入声纹）…" else "正在聆听指令…", "", null)
 
                         recorder.stop()
                         eng.playChime(true)
                         eng.resetVad()
                         eng.resetKws()
-                        recorder.startRecording()
 
-                        val recorded = recordCommandWithVad(recorder, eng, chunkSamples, 4500L, 8500L)
+                        // 聆听指令期间按硬件能力尝试开启降噪，减少空调/音箱底噪
+                        var nsEffect: NoiseSuppressor? = null
+                        try {
+                            if (NoiseSuppressor.isAvailable()) {
+                                nsEffect = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+                            }
+                        } catch (_: Exception) {}
+
+                        recorder.startRecording()
+                        val recorded = try {
+                            if (pureListen) {
+                                recordCommandWithVoiceprintGuard(
+                                    recorder = recorder,
+                                    eng = eng,
+                                    chunkSamples = chunkSamples,
+                                    noSpeechTimeoutMs = 4800L,
+                                    maxTotalMs = 8000L,
+                                    profiles = enrolledList,
+                                    vpThreshold = vpThreshold,
+                                    ownerOnly = ownerOnlyFilter
+                                )
+                            } else {
+                                recordCommandWithVad(recorder, eng, chunkSamples, 4500L, 8500L)
+                            }
+                        } finally {
+                            try { nsEffect?.enabled = false; nsEffect?.release() } catch (_: Exception) {}
+                        }
+
                         if (interruptRequested.get()) {
                             addLog("⏹ 聆听已手动中止")
                             postVoiceState("idle", detectedKw, "", "", null)
@@ -603,27 +750,59 @@ class VoiceWakeService : Service() {
                             recorder.stop()
                             eng.playChime(false)
 
-                            val policy = syncPolicyFromCore()
-                            val enrolledList = VoiceprintStore.loadAll(this)
+                            var audioForAsr = recorded
                             var matchResult: VoiceprintStore.MatchResult? = null
+                            var blockedByPureFilter = false
+
                             if (eng.speakerReady && enrolledList.isNotEmpty() && !interruptRequested.get()) {
-                                updateState("🛡️ 正在比对离线声纹...")
+                                updateState(if (pureListen) "🛡️ 正在声纹提纯过滤背景声..." else "🛡️ 正在比对离线声纹...")
                                 val tSpk = System.currentTimeMillis()
-                                val combinedForVp = buildVoiceprintAudio(wakeSnippet, recorded)
-                                val emb = eng.extractSpeakerEmbedding(combinedForVp)
-                                matchResult = VoiceprintStore.match(this, emb, getVpThreshold())
-                                val spkMs = System.currentTimeMillis() - tSpk
-                                val pct = (matchResult.score * 100).toInt()
-                                val badge = when {
-                                    matchResult.isOwner -> "👑 主人"
-                                    matchResult.verified -> "👤 ${matchResult.name}"
-                                    else -> "🫧 访客"
+                                if (pureListen) {
+                                    val pr = purifyAudioByVoiceprints(
+                                        audio = recorded,
+                                        wakeSnippet = wakeSnippet,
+                                        eng = eng,
+                                        profiles = enrolledList,
+                                        vpThreshold = vpThreshold,
+                                        ownerOnly = ownerOnlyFilter
+                                    )
+                                    val spkMs = System.currentTimeMillis() - tSpk
+                                    matchResult = pr.match
+                                    if (pr.audio.size < sr / 4 || matchResult == null || !matchResult.verified) {
+                                        blockedByPureFilter = true
+                                        val topPct = ((matchResult?.score ?: 0f) * 100).toInt()
+                                        addLog("🔒 声纹纯净过滤(${spkMs}ms)：未检测到已录入声纹（最高 ${topPct}% < ${(vpThreshold * 100).toInt()}%），已忽略旁人/视频声音")
+                                    } else {
+                                        audioForAsr = pr.audio
+                                        val pct = (matchResult.score * 100).toInt()
+                                        val badge = if (matchResult.isOwner) "👑 ${matchResult.name}" else "👤 ${matchResult.name}"
+                                        if (pr.filtered) {
+                                            addLog("🛡️ 声纹提纯(${spkMs}ms)：${"%.1f".format(pr.origSec)}s → ${"%.1f".format(pr.keptSec)}s · $badge ($pct%，已滤除旁人/外放声)")
+                                        } else {
+                                            addLog("🛡️ 声纹(${spkMs}ms)：$badge ($pct%, 策略=$policy)")
+                                        }
+                                    }
+                                } else {
+                                    val combinedForVp = buildVoiceprintAudio(wakeSnippet, recorded)
+                                    val emb = eng.extractSpeakerEmbedding(combinedForVp)
+                                    matchResult = VoiceprintStore.matchAgainst(enrolledList, emb, vpThreshold, ownerOnly = false)
+                                    val spkMs = System.currentTimeMillis() - tSpk
+                                    val pct = (matchResult.score * 100).toInt()
+                                    val badge = when {
+                                        matchResult.isOwner -> "👑 ${matchResult.name}"
+                                        matchResult.verified -> "👤 ${matchResult.name}"
+                                        else -> "🫧 访客"
+                                    }
+                                    addLog("🛡️ 声纹(${spkMs}ms)：$badge ($pct%, 策略=$policy)")
                                 }
-                                addLog("🛡️ 声纹(${spkMs}ms)：$badge (${pct}%, 策略=$policy)")
                             }
 
                             if (interruptRequested.get()) {
                                 postVoiceState("idle", detectedKw, "", "", null)
+                                eng.resetKws()
+                                recorder.startRecording()
+                            } else if (blockedByPureFilter) {
+                                postVoiceState("idle", detectedKw, "", "", matchResult)
                                 eng.resetKws()
                                 recorder.startRecording()
                             } else if (policy == "strict" && matchResult != null && matchResult.enrolledCount > 0 && !matchResult.isOwner) {
@@ -634,7 +813,7 @@ class VoiceWakeService : Service() {
                             } else {
                                 updateState("🧠 离线识别与思考中...")
                                 val t0 = System.currentTimeMillis()
-                                val transcript = eng.transcribeOffline(recorded)
+                                val transcript = eng.transcribeOffline(audioForAsr)
                                 val asrMs = System.currentTimeMillis() - t0
                                 addLog("📝 识别(${asrMs}ms)：$transcript")
 
@@ -648,7 +827,7 @@ class VoiceWakeService : Service() {
                                 recorder.startRecording()
                             }
                         } else {
-                            addLog("⏳ 超时未检测到说话")
+                            addLog(if (pureListen) "🫧 超时未检测到已录入声纹说话" else "⏳ 超时未检测到说话")
                             postVoiceState("idle", detectedKw, "", "", null)
                         }
 
@@ -672,6 +851,289 @@ class VoiceWakeService : Service() {
             }
         }, "DeskVoiceLoop")
         workerThread?.start()
+    }
+
+    /**
+     * 唤醒词声学校准流程：录制用户亲口念一遍的目标唤醒词（如 Gemini），用同一套 KWS 模型反推出真实音素并热加载
+     */
+    private fun runWakeCalibrateFlow(
+        recorder: AudioRecord,
+        eng: VoiceEngine,
+        targetWord: String,
+        chunkSamples: Int
+    ) {
+        enrolling = true
+        interruptRequested.set(false)
+        eng.resetSpeechCancel()
+        try {
+            recorder.stop()
+            val hasAscii = targetWord.any { it in 'a'..'z' || it in 'A'..'Z' }
+            enrollHintText = "🎯 唤醒词发音校准：听到提示音后，请清晰自然地念一遍「$targetWord」"
+            updateState("🎯 校准唤醒词发音：「$targetWord」")
+            addLog("🎙️ [发音校准] 听到提示音后请自然念一遍：「$targetWord」")
+            val speakPrompt = if (hasAscii) {
+                "准备校准英文唤醒词发音，听到提示音后，请按你平时习惯清晰念一遍。"
+            } else {
+                "准备校准唤醒词，听到提示音后，请清晰念一遍${targetWord}。"
+            }
+            eng.speakBlocking(speakPrompt, getSpeakerId())
+
+            if (enrollCancel.get()) return
+            eng.playChime(true)
+            eng.resetVad()
+            recorder.startRecording()
+            val seg = recordCommandWithVad(recorder, eng, chunkSamples, 6500L, 3800L)
+            recorder.stop()
+            if (enrollCancel.get()) return
+
+            if (seg == null || seg.size < VoiceEngine.SAMPLE_RATE / 4) {
+                addLog("⚠️ 未检测到清晰人声，唤醒词校准已取消")
+                eng.speakBlocking("没有听清你的声音，请安静一点再试一次。", getSpeakerId())
+                return
+            }
+
+            eng.playChime(false)
+            updateState("🧠 正在提取「$targetWord」真实声学音素...")
+            val tokens = eng.extractKwsTokens(seg)
+            if (tokens.size < 2) {
+                addLog("⚠️ 提取音素过短（${tokens.joinToString(" ")}），请稍微拉长清晰再念一次")
+                eng.speakBlocking("音素有点短，请稍微清晰一点再试一次。", getSpeakerId())
+                return
+            }
+
+            val seqStr = tokens.joinToString(" ")
+            saveLearnedRule(this, targetWord, seqStr)
+            applyKeywordsHotReload(getRawWakeWords())
+            val selfHit = eng.verifyKwsHitsSamples(seg)
+            addLog("🎉 已学会你的「$targetWord」发音：$seqStr（回放自测：${if (selfHit != null) "秒命中「$selfHit」✅" else "已载入规则"}）")
+            eng.speakBlocking("发音校准成功，现在直接喊就行啦。", getSpeakerId())
+        } catch (e: Exception) {
+            addLog("❌ 唤醒词校准异常：${e.message}")
+        } finally {
+            enrolling = false
+            enrollHintText = ""
+            try { recorder.startRecording() } catch (_: Exception) {}
+            onStatusChanged?.invoke()
+        }
+    }
+
+    /**
+     * 带实时 CAM++ 声纹门控的指令录制：
+     *   - 若已录声纹说话后紧接着出现视频/旁人说话（无静音停顿），实时 CAM++ 窗口在 1.1s 内发现说话人切换，立即截断不再傻等 8 秒；
+     *   - 若刚唤醒时先撞上一段纯视频/旁人语音，自动丢弃该非录入段，继续等待真正已录入成员开口。
+     */
+    private fun recordCommandWithVoiceprintGuard(
+        recorder: AudioRecord,
+        eng: VoiceEngine,
+        chunkSamples: Int,
+        noSpeechTimeoutMs: Long,
+        maxTotalMs: Long,
+        profiles: List<VoiceprintStore.VoiceProfile>,
+        vpThreshold: Float,
+        ownerOnly: Boolean
+    ): FloatArray? {
+        val sr = VoiceEngine.SAMPLE_RATE
+        val sBuf = ShortArray(chunkSamples)
+        val fBuf = FloatArray(chunkSamples)
+        val rawAll = ArrayList<Float>(sr * 4)
+        val startMs = System.currentTimeMillis()
+
+        var speechStarted = false
+        var speechStartMs = startMs
+        var lastSpeechMs = startMs
+
+        var enrolledDetected = false
+        var lastEnrolledMs = startMs
+        var lastCheckSamples = 0
+        val winSamples = sr // 1.0s 实时声纹滑窗
+        val checkStepSamples = (sr * 0.45f).toInt()
+        val realtimeThresh = (vpThreshold - 0.06f).coerceIn(0.42f, 0.72f)
+
+        while (loopActive.get() && !enrollCancel.get() && !interruptRequested.get()) {
+            val now = System.currentTimeMillis()
+            val elapsed = now - startMs
+            if (!speechStarted && elapsed > noSpeechTimeoutMs) return null
+            if (!enrolledDetected && elapsed > noSpeechTimeoutMs + 1600L) break
+            if (speechStarted && (now - speechStartMs) > maxTotalMs) break
+
+            val read = recorder.read(sBuf, 0, chunkSamples)
+            if (read != chunkSamples) continue
+            for (i in 0 until chunkSamples) {
+                val v = sBuf[i] / 32768.0f
+                fBuf[i] = v
+                rawAll.add(v)
+            }
+
+            val speaking = eng.acceptVadChunk(fBuf)
+            if (speaking) {
+                if (!speechStarted) speechStartMs = now
+                speechStarted = true
+                lastSpeechMs = now
+            }
+
+            // 实时 CAM++ 声纹监测：每 0.45s 校验最近 1.0s 音频是否为已录入声纹
+            if (rawAll.size >= winSamples && rawAll.size - lastCheckSamples >= checkStepSamples) {
+                lastCheckSamples = rawAll.size
+                val startIdx = rawAll.size - winSamples
+                val tail = FloatArray(winSamples) { rawAll[startIdx + it] }
+                if (calcRms(tail) >= 0.007f) {
+                    val emb = eng.extractSpeakerEmbedding(tail)
+                    val m = VoiceprintStore.matchAgainst(profiles, emb, realtimeThresh, ownerOnly = ownerOnly)
+                    if (m.verified) {
+                        enrolledDetected = true
+                        lastEnrolledMs = now
+                    } else if (enrolledDetected && (now - lastEnrolledMs) >= 1150L) {
+                        // 主人/已录入成员已经说完，后续全是视频或旁人声音 -> 立刻截断停止录音！
+                        break
+                    }
+                }
+            }
+
+            // 若 VAD 切出独立语句：校验是否属于已录入声纹；若只是背景视频抢话，丢弃后继续等主人说
+            val seg = eng.popVadSegment()
+            if (seg != null && seg.size >= sr / 4) {
+                if (seg.size >= (sr * 6) / 10) {
+                    val emb = eng.extractSpeakerEmbedding(seg)
+                    val m = VoiceprintStore.matchAgainst(profiles, emb, realtimeThresh, ownerOnly = ownerOnly)
+                    if (m.verified || enrolledDetected) {
+                        return seg
+                    } else {
+                        // 丢弃抢话的非录入语音段，清空缓存继续等待已录入成员开口
+                        rawAll.clear()
+                        lastCheckSamples = 0
+                        speechStarted = false
+                        eng.resetVad()
+                        continue
+                    }
+                } else {
+                    return seg
+                }
+            }
+
+            if (speechStarted && (now - lastSpeechMs) > 950L) {
+                break
+            }
+        }
+
+        if (rawAll.size >= sr / 4) {
+            return FloatArray(rawAll.size) { rawAll[it] }
+        }
+        val flushed = eng.flushVad()
+        if (flushed != null && flushed.size >= sr / 4) return flushed
+        return null
+    }
+
+    /**
+     * 录音后滑动窗口 CAM++ 声纹精细提纯：
+     *   - 短句（<= 1.35s）整体校验（必要时拼唤醒词辅助）避免切伤短口令（如“下一首”、“静音”）；
+     *   - 较长或混入旁人/视频尾音的片段，用 1.0s 窗口 + 0.32s 步长 + 自适应峰值门槛精准剔除非录入声纹片段。
+     */
+    private fun purifyAudioByVoiceprints(
+        audio: FloatArray,
+        wakeSnippet: FloatArray,
+        eng: VoiceEngine,
+        profiles: List<VoiceprintStore.VoiceProfile>,
+        vpThreshold: Float,
+        ownerOnly: Boolean
+    ): PurifyResult {
+        val sr = VoiceEngine.SAMPLE_RATE
+        val n = audio.size
+        val origSec = n.toFloat() / sr
+
+        // 短指令（<= 1.35s）不做切片裁剪，直接整段校验（太短时借助刚喊出的唤醒词声纹联合判定）
+        if (n <= (sr * 135) / 100) {
+            val probe = buildVoiceprintAudio(wakeSnippet, audio)
+            val emb = eng.extractSpeakerEmbedding(probe)
+            val m = VoiceprintStore.matchAgainst(profiles, emb, vpThreshold, ownerOnly = ownerOnly)
+            return if (m.verified) {
+                PurifyResult(audio, m, origSec, origSec, filtered = false)
+            } else {
+                PurifyResult(FloatArray(0), m, origSec, 0f, filtered = true)
+            }
+        }
+
+        val win = sr // 1.0s
+        val hop = (sr * 0.32f).toInt()
+        data class WinScore(val pos: Int, val end: Int, val score: Float)
+        val windows = ArrayList<WinScore>()
+        var pos = 0
+        while (pos < n) {
+            var end = min(n, pos + win)
+            var start = pos
+            if (end - start < (sr * 55) / 100 && start > 0) {
+                start = max(0, n - win)
+                end = n
+            }
+            val seg = audio.copyOfRange(start, end)
+            val sc = if (calcRms(seg) >= 0.006f) {
+                val emb = eng.extractSpeakerEmbedding(seg)
+                VoiceprintStore.matchAgainst(profiles, emb, vpThreshold, ownerOnly = ownerOnly).score
+            } else {
+                0f
+            }
+            windows.add(WinScore(start, end, sc))
+            if (end >= n) break
+            pos += hop
+        }
+
+        val peak = windows.maxOfOrNull { it.score } ?: 0f
+        if (peak < vpThreshold) {
+            // 整段兜底复核一次，防止极短有效语音跨窗被稀释
+            val wholeEmb = eng.extractSpeakerEmbedding(audio)
+            val wholeMatch = VoiceprintStore.matchAgainst(profiles, wholeEmb, vpThreshold, ownerOnly = ownerOnly)
+            if (wholeMatch.verified) {
+                return PurifyResult(audio, wholeMatch, origSec, origSec, filtered = false)
+            }
+            val bestScore = max(peak, wholeMatch.score)
+            val rejected = wholeMatch.copy(score = bestScore, verified = false)
+            return PurifyResult(FloatArray(0), rejected, origSec, 0f, filtered = true)
+        }
+
+        // 自适应门槛：保底 >= vpThreshold，同时若有高置信度峰值则收紧尾部过渡窗，防止视频声粘连
+        val effThresh = max(vpThreshold, min(0.68f, peak - 0.18f))
+        val mask = BooleanArray(n)
+        for (w in windows) {
+            if (w.score >= effThresh) {
+                val trim = ((w.end - w.pos) * 0.12f).toInt()
+                val c0 = if (w.pos == 0) 0 else w.pos + trim
+                val c1 = if (w.end == n) n else w.end - trim
+                for (k in c0 until c1) mask[k] = true
+            }
+        }
+
+        val kept = ArrayList<Float>(n)
+        val minSpan = (sr * 0.28f).toInt()
+        val gapSamples = (sr * 0.12f).toInt()
+        var i = 0
+        while (i < n) {
+            if (mask[i]) {
+                var j = i
+                while (j < n && mask[j]) j++
+                if (j - i >= minSpan) {
+                    if (kept.isNotEmpty()) {
+                        for (g in 0 until gapSamples) kept.add(0f)
+                    }
+                    for (k in i until j) kept.add(audio[k])
+                }
+                i = j
+            } else {
+                i++
+            }
+        }
+
+        if (kept.size < sr / 4) {
+            val wholeEmb = eng.extractSpeakerEmbedding(audio)
+            val fallbackMatch = VoiceprintStore.matchAgainst(profiles, wholeEmb, vpThreshold, ownerOnly = ownerOnly)
+            return PurifyResult(FloatArray(0), fallbackMatch.copy(verified = false), origSec, 0f, filtered = true)
+        }
+
+        val outArr = FloatArray(kept.size) { kept[it] }
+        val keptSec = outArr.size.toFloat() / sr
+        val finalEmb = eng.extractSpeakerEmbedding(if (outArr.size >= (sr * 5) / 10) outArr else buildVoiceprintAudio(wakeSnippet, outArr))
+        val finalMatch = VoiceprintStore.matchAgainst(profiles, finalEmb, vpThreshold, ownerOnly = ownerOnly)
+        val effectiveMatch = if (finalMatch.verified) finalMatch else finalMatch.copy(score = max(finalMatch.score, peak), verified = true)
+        val actuallyFiltered = (origSec - keptSec) >= 0.45f
+        return PurifyResult(outArr, effectiveMatch, origSec, keptSec, filtered = actuallyFiltered)
     }
 
     private fun buildVoiceprintAudio(wakeSnippet: FloatArray, cmdAudio: FloatArray): FloatArray {
@@ -715,9 +1177,9 @@ class VoiceWakeService : Service() {
         try {
             recorder.stop()
             val roleZh = if (req.role == "owner") "主人" else "成员"
-            enrollHintText = "正在为「${req.name}」录入声纹，请跟着念 3 句话..."
+            enrollHintText = "正在为「${req.name}」录入声纹，请先保持环境安静（暂停视频/音箱），跟着念 3 句话..."
             updateState("🛡️ 声纹录入中：${req.name} (0/3)")
-            eng.speakBlocking("开始为${req.name}录入声纹，一共三句话，听到提示音后自然朗读即可。", getSpeakerId())
+            eng.speakBlocking("开始为${req.name}录入声纹，建议先暂停周围视频，一共三句话，听到提示音后自然朗读。", getSpeakerId())
 
             var step = 0
             var retries = 0
@@ -730,7 +1192,7 @@ class VoiceWakeService : Service() {
                 eng.playChime(true)
                 eng.resetVad()
                 recorder.startRecording()
-                val seg = recordCommandWithVad(recorder, eng, chunkSamples, 9000L, 6500L)
+                val seg = recordCommandWithVad(recorder, eng, chunkSamples, 9000L, 5500L)
                 recorder.stop()
 
                 if (enrollCancel.get()) break
@@ -772,9 +1234,15 @@ class VoiceWakeService : Service() {
                 val s12 = VoiceprintStore.cosineSimilarity(collected[1], collected[2])
                 val s02 = VoiceprintStore.cosineSimilarity(collected[0], collected[2])
                 val avgConsistency = (s01 + s12 + s02) / 3f
+                val pct = (avgConsistency * 100).toInt()
                 VoiceprintStore.upsertProfile(this, req.name, req.role, collected)
-                addLog("🎉 声纹录入完成：「${req.name}」($roleZh)，3 句一致性 ${(avgConsistency * 100).toInt()}%")
-                eng.speakBlocking("${req.name}的声纹已经录入完成，以后我就能听出你的声音啦。", getSpeakerId())
+                if (avgConsistency < 0.48f) {
+                    addLog("⚠️ 声纹已录入：「${req.name}」($roleZh)，但 3 句一致性偏低 ($pct%)，建议暂停视频/音箱后重录以获得最佳纯净过滤效果！")
+                    eng.speakBlocking("${req.name}的声纹已录入，但周围环境声偏大，一致性只有百分之 $pct，建议暂停视频后重新录入一次效果会更精准。", getSpeakerId())
+                } else {
+                    addLog("🎉 声纹录入完成：「${req.name}」($roleZh)，3 句一致性 $pct%（优质）")
+                    eng.speakBlocking("${req.name}的声纹已经录入完成，以后听指令时我会自动只认你的声音啦。", getSpeakerId())
+                }
             }
         } catch (e: Exception) {
             addLog("❌ 声纹录入异常：${e.message}")
@@ -866,7 +1334,6 @@ class VoiceWakeService : Service() {
             addLog("🤖 [$route] $reply")
             updateState("🔊 播报中：$reply")
             eng?.speakBlocking(reply, getSpeakerId())
-            // 若未被中途打断，留 1.4 秒给用户扫一眼字幕再优雅收起四边流光与语音浮窗
             if (!interruptRequested.get()) {
                 val endWait = System.currentTimeMillis() + 1400L
                 while (System.currentTimeMillis() < endWait && !interruptRequested.get()) {

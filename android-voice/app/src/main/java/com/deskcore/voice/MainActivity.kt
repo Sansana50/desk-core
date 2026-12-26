@@ -8,6 +8,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Browser
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -17,17 +18,24 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
- * 小七语音伴侣控制台：管理 24h 低功耗离线唤醒、自定义中文唤醒词热更新、离线声纹录入与策略、Desk Core 地址与实时日志
+ * 小七语音伴侣控制台：管理 24h 低功耗离线双语唤醒、声学校准发音、离线声纹纯净听写、Desk Core 防黑屏跳转与实时日志
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var tvStatus: TextView
     private lateinit var tvEnrollHint: TextView
+    private lateinit var tvLearnedHint: TextView
     private lateinit var tvThreshold: TextView
     private lateinit var tvVpThreshold: TextView
     private lateinit var tvLogs: TextView
@@ -36,6 +44,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etMemberName: EditText
     private lateinit var btnToggle: Button
     private lateinit var btnWakeScreen: Button
+    private lateinit var btnPureListen: Button
     private lateinit var btnCancelEnroll: Button
     private lateinit var btnPolTiered: Button
     private lateinit var btnPolStrict: Button
@@ -74,6 +83,74 @@ class MainActivity : AppCompatActivity() {
         setColor(fill)
         cornerRadius = dp(12).toFloat()
         setStroke(dp(1), stroke)
+    }
+
+    /**
+     * 智能防黑屏跳转中枢：
+     *   - 若检测到浏览器近期已打开 Desk Core（如 Via 全屏常驻），直接用 LAUNCHER Intent 把浏览器任务切回前台，
+     *     彻底绕开 Via Trampoline 在全屏状态下新建重复标签触发的黑色遮罩 Bug；
+     *   - 若尚未打开中枢（或用户长按强制打开），使用独立 NEW_TASK + EXTRA_APPLICATION_ID 打开地址。
+     */
+    private fun openDeskCoreSmart(forceReloadUrl: Boolean) {
+        val url = etCoreUrl.text.toString().trim().ifEmpty { VoiceWakeService.DEFAULT_CORE_URL }.trimEnd('/')
+        if (forceReloadUrl) {
+            launchBrowserUrl(url)
+            return
+        }
+        Thread {
+            var recentlyOpenInBrowser = false
+            try {
+                val conn = (URL("$url/api/health").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 500
+                    readTimeout = 500
+                }
+                try {
+                    if (conn.responseCode in 200..299) {
+                        val txt = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                        val ago = JSONObject(txt).optInt("lastUiSeenAgoSec", -1)
+                        recentlyOpenInBrowser = (ago in 0..900)
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {}
+
+            runOnUiThread {
+                if (recentlyOpenInBrowser && bringExistingBrowserToFront(url)) {
+                    return@runOnUiThread
+                }
+                launchBrowserUrl(url)
+            }
+        }.start()
+    }
+
+    private fun bringExistingBrowserToFront(url: String): Boolean {
+        return try {
+            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse("$url/"))
+            val resolved = packageManager.resolveActivity(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            val pkg = resolved?.activityInfo?.packageName
+                ?.takeIf { it != "android" && it != packageName }
+                ?: "mark.via"
+            val launch = packageManager.getLaunchIntentForPackage(pkg) ?: return false
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            startActivity(launch)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun launchBrowserUrl(url: String) {
+        try {
+            val i = Intent(Intent.ACTION_VIEW, Uri.parse("$url/")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(Browser.EXTRA_APPLICATION_ID, packageName)
+            }
+            startActivity(i)
+        } catch (e: Exception) {
+            Toast.makeText(this, "未找到可用浏览器：${e.message}", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun buildLayout() {
@@ -128,8 +205,13 @@ class MainActivity : AppCompatActivity() {
             startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_SPEAK_TEST })
         }
         val btnOpenCore = makeBtn("🖥️ 打开中枢", "#334155") {
-            val url = etCoreUrl.text.toString().trim().ifEmpty { VoiceWakeService.DEFAULT_CORE_URL }
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            openDeskCoreSmart(forceReloadUrl = false)
+        }.apply {
+            setOnLongClickListener {
+                Toast.makeText(this@MainActivity, "正在强制重新加载中枢页面…", Toast.LENGTH_SHORT).show()
+                openDeskCoreSmart(forceReloadUrl = true)
+                true
+            }
         }
         listOf(btnToggle, btnManual, btnInterrupt, btnSpeak, btnOpenCore).forEachIndexed { idx, b ->
             btnRow.addView(b, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
@@ -149,7 +231,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         kwCard.addView(TextView(this).apply {
-            text = "🎯 自定义离线唤醒词（支持中文与 Gemini/Jarvis/Claude 等英文名，保存后 1 秒热生效）"
+            text = "🎯 自定义双语离线唤醒词（原生支持中文与 Gemini/Jarvis/Claude 等英文名；口音不准时点「校准发音」）"
             setTextColor(Color.parseColor("#7dd3fc"))
             textSize = 13.5f
             setPadding(0, 0, 0, dp(4))
@@ -160,7 +242,7 @@ class MainActivity : AppCompatActivity() {
         }
         etWakeWords = EditText(this).apply {
             setText(sp.getString(VoiceWakeService.KEY_WAKE_WORDS, VoiceWakeService.DEFAULT_WAKE_WORDS))
-            hint = "如：小七小七, 你好小七, 贾维斯（建议 3~4 字防误触）"
+            hint = "如：小七小七, 你好小七, Gemini"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748b"))
             textSize = 13.5f
@@ -173,19 +255,39 @@ class MainActivity : AppCompatActivity() {
                 putExtra(VoiceWakeService.EXTRA_KEYWORDS, raw)
             })
         }
+        val btnCalibrateKw = makeBtn("🎙️ 校准发音", "#7c3aed") {
+            val raw = etWakeWords.text.toString().trim().ifEmpty { VoiceWakeService.DEFAULT_WAKE_WORDS }
+            etWakeWords.setText(raw)
+            startService(Intent(this, VoiceWakeService::class.java).apply {
+                action = VoiceWakeService.ACTION_CALIBRATE_WAKE_WORD
+                putExtra(VoiceWakeService.EXTRA_KEYWORDS, raw)
+            })
+        }
         val btnResetKw = makeBtn("默认", "#334155") {
             etWakeWords.setText(VoiceWakeService.DEFAULT_WAKE_WORDS)
+            startService(Intent(this, VoiceWakeService::class.java).apply {
+                action = VoiceWakeService.ACTION_CLEAR_LEARNED_KW
+            })
             startService(Intent(this, VoiceWakeService::class.java).apply {
                 action = VoiceWakeService.ACTION_UPDATE_KEYWORDS
                 putExtra(VoiceWakeService.EXTRA_KEYWORDS, VoiceWakeService.DEFAULT_WAKE_WORDS)
             })
         }
         kwRow.addView(etWakeWords, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        kwRow.addView(btnSaveKw, LinearLayout.LayoutParams(dp(86), dp(36)).apply { leftMargin = dp(6) })
-        kwRow.addView(btnResetKw, LinearLayout.LayoutParams(dp(58), dp(36)).apply { leftMargin = dp(6) })
+        kwRow.addView(btnSaveKw, LinearLayout.LayoutParams(dp(84), dp(36)).apply { leftMargin = dp(6) })
+        kwRow.addView(btnCalibrateKw, LinearLayout.LayoutParams(dp(98), dp(36)).apply { leftMargin = dp(6) })
+        kwRow.addView(btnResetKw, LinearLayout.LayoutParams(dp(56), dp(36)).apply { leftMargin = dp(6) })
         kwCard.addView(kwRow)
 
-        val initThresh = sp.getFloat(VoiceWakeService.KEY_THRESHOLD, 0.25f)
+        tvLearnedHint = TextView(this).apply {
+            setTextColor(Color.parseColor("#c4b5fd"))
+            textSize = 12f
+            setPadding(0, dp(3), 0, 0)
+            visibility = View.GONE
+        }
+        kwCard.addView(tvLearnedHint)
+
+        val initThresh = sp.getFloat(VoiceWakeService.KEY_THRESHOLD, 0.22f)
         val threshRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -224,14 +326,14 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
 
-        // ==================== 声纹识别与安全策略卡片 ====================
+        // ==================== 声纹识别与纯净听写卡片 ====================
         val vpCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg(Color.parseColor("#0c1829"), Color.parseColor("#1f4d68"))
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         vpCard.addView(TextView(this).apply {
-            text = "🛡️ 离线声纹识别 (3D-Speaker CAM++ · 本地加密档案)"
+            text = "🛡️ 离线声纹识别 & 纯净听写 (3D-Speaker CAM++ · 自动过滤视频与旁人声音)"
             setTextColor(Color.parseColor("#6ee7b7"))
             textSize = 14f
             setPadding(0, 0, 0, dp(6))
@@ -271,14 +373,14 @@ class MainActivity : AppCompatActivity() {
             val nm = etMemberName.text.toString().trim().ifEmpty { "家人" }
             startEnroll(nm, "member")
         }
-        btnCancelEnroll = makeBtn("⏹ 取消录入", "#dc2626") {
+        btnCancelEnroll = makeBtn("⏹ 取消", "#dc2626") {
             startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_ENROLL_CANCEL })
         }.apply { visibility = View.GONE }
 
         enrollRow.addView(etMemberName, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f))
         enrollRow.addView(btnEnrollOwner, LinearLayout.LayoutParams(0, dp(38), 1f).apply { leftMargin = dp(6) })
         enrollRow.addView(btnEnrollMember, LinearLayout.LayoutParams(0, dp(38), 0.85f).apply { leftMargin = dp(6) })
-        enrollRow.addView(btnCancelEnroll, LinearLayout.LayoutParams(0, dp(38), 0.85f).apply { leftMargin = dp(6) })
+        enrollRow.addView(btnCancelEnroll, LinearLayout.LayoutParams(0, dp(38), 0.7f).apply { leftMargin = dp(6) })
         vpCard.addView(enrollRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
@@ -300,12 +402,25 @@ class MainActivity : AppCompatActivity() {
         ).apply { bottomMargin = dp(6) })
 
         val initVpThresh = sp.getFloat(VoiceWakeService.KEY_VP_THRESHOLD, VoiceWakeService.DEFAULT_VP_THRESHOLD)
+        val vpThreshRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(2))
+        }
         tvVpThreshold = TextView(this).apply {
             text = "声纹相似度阈值：${"%.2f".format(initVpThresh)}（越高越严格，建议 0.48~0.62；即时生效）"
             setTextColor(Color.parseColor("#94a3b8"))
             textSize = 12f
         }
-        vpCard.addView(tvVpThreshold)
+        btnPureListen = makeBtn("🎙️ 仅听已录入声纹：开", "#047857") {
+            val cur = sp.getBoolean(VoiceWakeService.KEY_VP_PURE_LISTEN, true)
+            sp.edit().putBoolean(VoiceWakeService.KEY_VP_PURE_LISTEN, !cur).apply()
+            VoiceWakeService.addLog("🛡️ 听指令声纹纯净过滤已${if (!cur) "开启（仅保留已录入声纹）" else "关闭（允许所有人声输入）"}")
+            refreshUi()
+        }
+        vpThreshRow.addView(tvVpThreshold, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        vpThreshRow.addView(btnPureListen, LinearLayout.LayoutParams(dp(168), dp(34)).apply { leftMargin = dp(8) })
+        vpCard.addView(vpThreshRow)
 
         val seekVp = SeekBar(this).apply {
             max = 43
@@ -428,7 +543,7 @@ class MainActivity : AppCompatActivity() {
         val list = VoiceprintStore.loadAll(this)
         if (list.isEmpty()) {
             profileListBox.addView(TextView(this).apply {
-                text = "尚未录入声纹（录入后可自动识别主人/家人，保护主机远程开关机与锁屏安全）"
+                text = "尚未录入声纹（录入后可自动只听已录入声纹、过滤外放视频/旁人干扰并保护主机安全）"
                 setTextColor(Color.parseColor("#94a3b8"))
                 textSize = 12.5f
             })
@@ -482,6 +597,12 @@ class MainActivity : AppCompatActivity() {
             Color.parseColor(if (wakeScr) "#0369a1" else "#1e293b"),
             Color.parseColor(if (wakeScr) "#7dd3fc" else "#334155")
         )
+        val pureOn = sp.getBoolean(VoiceWakeService.KEY_VP_PURE_LISTEN, true)
+        btnPureListen.text = if (pureOn) "🎙️ 仅听已录入声纹：开" else "🎙️ 仅听已录入声纹：关"
+        btnPureListen.background = cardBg(
+            Color.parseColor(if (pureOn) "#047857" else "#1e293b"),
+            Color.parseColor(if (pureOn) "#6ee7b7" else "#334155")
+        )
     }
 
     private fun refreshUi() {
@@ -494,6 +615,13 @@ class MainActivity : AppCompatActivity() {
             tvEnrollHint.visibility = View.VISIBLE
         } else {
             tvEnrollHint.visibility = View.GONE
+        }
+        val learned = VoiceWakeService.loadLearnedRules(this)
+        if (learned.isNotEmpty()) {
+            tvLearnedHint.text = "✅ 已声学校准专属发音：${learned.keys.joinToString("、")}"
+            tvLearnedHint.visibility = View.VISIBLE
+        } else {
+            tvLearnedHint.visibility = View.GONE
         }
         refreshProfiles()
         refreshPolicyButtons()

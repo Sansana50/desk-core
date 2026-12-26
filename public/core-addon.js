@@ -540,7 +540,7 @@
     if (document.visibilityState === 'hidden') return;
     stopVoiceSse();
     try {
-      const es = new EventSource('./api/voice/stream');
+      const es = new EventSource('./api/voice/stream?role=ui');
       voiceSse = es;
       es.addEventListener('voice', function (ev) {
         try {
