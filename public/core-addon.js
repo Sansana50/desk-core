@@ -14,14 +14,20 @@
 
   function renderVoiceHud(voice, compute) {
     const hud = el('voiceHud');
+    const aura = el('voiceAura');
     if (!hud) return;
     const st = (voice && voice.state) || 'idle';
     if (st === 'idle') {
       hud.classList.remove('show', 'state-listening', 'state-thinking', 'state-speaking');
+      if (aura) aura.classList.remove('show', 'state-listening', 'state-thinking', 'state-speaking');
       return;
     }
     hud.classList.remove('state-listening', 'state-thinking', 'state-speaking');
     hud.classList.add('show', 'state-' + st);
+    if (aura) {
+      aura.classList.remove('state-listening', 'state-thinking', 'state-speaking');
+      aura.classList.add('show', 'state-' + st);
+    }
 
     const stateLabels = {
       listening: '🎙️ 正在聆听',
@@ -493,4 +499,47 @@
       if (typeof showToast === 'function') showToast('指令发送失败');
     }
   };
+  // ==================== 毫秒级 SSE 语音状态实时订阅（替代轮询等待） ====================
+  let voiceSse = null;
+  let voiceSseRetryTimer = null;
+
+  function stopVoiceSse() {
+    clearTimeout(voiceSseRetryTimer);
+    voiceSseRetryTimer = null;
+    if (voiceSse) {
+      try { voiceSse.close(); } catch (_) {}
+      voiceSse = null;
+    }
+  }
+
+  function startVoiceSse() {
+    if (typeof EventSource === 'undefined') return;
+    if (typeof IS_DEMO !== 'undefined' && IS_DEMO) return;
+    if (document.visibilityState === 'hidden') return;
+    stopVoiceSse();
+    try {
+      const es = new EventSource('./api/voice/stream');
+      voiceSse = es;
+      es.addEventListener('voice', function (ev) {
+        try {
+          const data = JSON.parse(ev.data || '{}');
+          if (data && data.voice) {
+            renderVoiceHud(data.voice, data.compute || (latestCore && latestCore.compute));
+          }
+        } catch (_) {}
+      });
+      es.onerror = function () {
+        stopVoiceSse();
+        if (document.visibilityState !== 'hidden') {
+          voiceSseRetryTimer = setTimeout(startVoiceSse, 4000);
+        }
+      };
+    } catch (_) {}
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden') stopVoiceSse();
+    else startVoiceSse();
+  });
+  startVoiceSse();
 })();

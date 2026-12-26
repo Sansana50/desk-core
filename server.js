@@ -372,6 +372,19 @@ let voiceState = {
   updatedAt: 0
 };
 let voiceAutoClearTimer = null;
+const voiceSseClients = new Set();
+
+function broadcastVoiceSse(vs) {
+  if (!voiceSseClients.size) return;
+  const payload = `event: voice\ndata: ${JSON.stringify({ voice: vs, compute: getComputeRouteInfo() })}\n\n`;
+  for (const clientRes of Array.from(voiceSseClients)) {
+    try {
+      clientRes.write(payload);
+    } catch (_) {
+      voiceSseClients.delete(clientRes);
+    }
+  }
+}
 
 function updateVoiceState(patch) {
   const validStates = new Set(['idle', 'listening', 'thinking', 'speaking']);
@@ -388,13 +401,15 @@ function updateVoiceState(patch) {
     speaker: nextSpeaker,
     updatedAt: Date.now()
   };
+  broadcastVoiceSse(voiceState);
   clearTimeout(voiceAutoClearTimer);
   if (nextState !== 'idle') {
-    const ttl = nextState === 'speaking' ? 12000 : 25000;
+    const ttl = nextState === 'speaking' ? 14000 : 25000;
     voiceAutoClearTimer = setTimeout(() => {
       voiceState.state = 'idle';
       voiceState.speaker = null;
       voiceState.updatedAt = Date.now();
+      broadcastVoiceSse(voiceState);
     }, ttl);
   }
   return voiceState;
@@ -1122,6 +1137,26 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, ...getSensorsSummary() });
   }
 
+  // AI 语音助手毫秒级 SSE 实时状态流（唤醒后 <50ms 触发前端流光与浮窗，待机零轮询开销）
+  if (urlPath === '/api/voice/stream' && req.method === 'GET') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    });
+    res.write(`event: voice\ndata: ${JSON.stringify({ voice: voiceState, compute: getComputeRouteInfo() })}\n\n`);
+    voiceSseClients.add(res);
+    const keepAlive = setInterval(() => {
+      try { res.write(': ping\n\n'); } catch (_) {}
+    }, 25000);
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      voiceSseClients.delete(res);
+    });
+    return;
+  }
+
   // AI 语音助手状态总线（供 Desk Voice 离线唤醒 APK / ESP32 小智推送实时聆听与回复状态）
   if (urlPath === '/api/voice/state' && req.method === 'GET') {
     return sendJson(res, 200, { ok: true, voice: voiceState, compute: getComputeRouteInfo() });
@@ -1355,32 +1390,38 @@ const server = http.createServer(async (req, res) => {
       const route = getComputeRouteInfo();
       updateVoiceState({
         state: 'listening',
-        wakeWord: '你好小桌',
+        wakeWord: '小七小七',
         transcript: '正在聆听指令…',
         reply: '',
-        computeSource: route.activeRoute
+        computeSource: route.activeRoute,
+        speaker: null
       });
       setTimeout(() => {
         updateVoiceState({
           state: 'thinking',
-          wakeWord: '你好小桌',
+          wakeWord: '小七小七',
           transcript: '帮我看一下今天天气和主机算力状态',
           reply: '',
-          computeSource: route.activeRoute
+          computeSource: route.activeRoute,
+          speaker: { provided: true, name: '主人', role: 'owner', score: 0.93, verified: true, isOwner: true, enrolledCount: 1 }
         });
-      }, 1800);
+      }, 2000);
       setTimeout(() => {
         const wTxt = localWeather ? `${localWeather.city} ${localWeather.tempC}°C ${localWeather.text}` : '天气就绪';
         const pcTxt = pcState.online ? `主力主机算力坞已挂载（${route.labelZh}）` : '主机当前休眠，需要时一句话即可 WOL 唤醒';
         updateVoiceState({
           state: 'speaking',
-          wakeWord: '你好小桌',
+          wakeWord: '小七小七',
           transcript: '帮我看一下今天天气和主机算力状态',
           reply: `${wTxt}；${pcTxt}。`,
-          computeSource: route.activeRoute
+          computeSource: route.activeRoute,
+          speaker: { provided: true, name: '主人', role: 'owner', score: 0.93, verified: true, isOwner: true, enrolledCount: 1 }
         });
-      }, 3400);
-      return sendJson(res, 200, { ok: true, msg: '已触发 AI 语音浮窗链路演示' });
+      }, 3800);
+      setTimeout(() => {
+        updateVoiceState({ state: 'idle', wakeWord: '', transcript: '', reply: '', speaker: null });
+      }, 8200);
+      return sendJson(res, 200, { ok: true, msg: '已触发 AI 语音四边流光与浮窗演示' });
     }
     const pr = await proxyPcJson('/api/action', 'POST', { action: act });
     return sendJson(res, pr.ok ? 200 : (pr.offline ? 503 : 400), pr);

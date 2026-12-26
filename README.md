@@ -76,6 +76,8 @@ Open `http://127.0.0.1:8890/`, click the top **Core status pill (`● 独立自�
 
 - **Desk Voice Android Companion (`android-voice/`)**:
   - 100% offline **Sherpa-ONNX 2.0.4** pipeline running as a 24h foreground microphone service: **KWS** wake word + **Silero VAD** + **3D-Speaker CAM++** 192-dim speaker embedding + **Paraformer** Chinese ASR + **VITS** offline Chinese TTS.
+  - **Custom Chinese Wake-Word Hot-Reload**: Built-in offline lexicon-to-token converter (`PinyinKeywordConverter.kt`) lets you type any Chinese wake words directly inside the Android app and hot-reload KWS in ~0.4s without rebuilding the APK.
+  - **Millisecond SSE + 4-Edge GPU Voice Aura**: `/api/voice/stream` pushes wake/thinking/speaking events to the tablet dashboard in `<50ms` (even during low-power StandBy), triggering pure-GPU 4-edge neon breathing glow + 7-bar audio waveform HUD with zero idle drain.
   - **Low-Power 24h Listening**: Lightweight RMS energy gate with a 512ms pre-roll ring buffer skips KWS decoding in quiet rooms while preserving wake-word onset, keeping 24h listening idle CPU down to ~0.4% total CPU.
   - **On-Device Voiceprint Enrollment & 3 Security Policies** (all stored locally on device, never uploaded):
     - `tiered` (*Recommended*): Everyone can ask weather/time/chat, while sensitive PC actions (WOL, Lock PC, Display Off, Spacedesk toggle, Clear Notifications) require verified Owner voiceprint.

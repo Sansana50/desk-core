@@ -22,7 +22,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 
 /**
- * 小七语音伴侣控制台：管理 24h 低功耗离线唤醒、离线声纹录入与分级策略、Desk Core 地址与实时日志
+ * 小七语音伴侣控制台：管理 24h 低功耗离线唤醒、自定义中文唤醒词热更新、离线声纹录入与策略、Desk Core 地址与实时日志
  */
 class MainActivity : AppCompatActivity() {
 
@@ -32,8 +32,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvVpThreshold: TextView
     private lateinit var tvLogs: TextView
     private lateinit var etCoreUrl: EditText
+    private lateinit var etWakeWords: EditText
     private lateinit var etMemberName: EditText
     private lateinit var btnToggle: Button
+    private lateinit var btnWakeScreen: Button
     private lateinit var btnCancelEnroll: Button
     private lateinit var btnPolTiered: Button
     private lateinit var btnPolStrict: Button
@@ -137,6 +139,88 @@ class MainActivity : AppCompatActivity() {
 
         val sp = getSharedPreferences(VoiceWakeService.PREFS_NAME, MODE_PRIVATE)
 
+        // ==================== 自定义唤醒词卡片 ====================
+        val kwCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg(Color.parseColor("#0d172c"), Color.parseColor("#2a4a78"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        kwCard.addView(TextView(this).apply {
+            text = "🎯 自定义离线唤醒词（直接输入汉字，逗号分隔，保存后 1 秒热生效）"
+            setTextColor(Color.parseColor("#7dd3fc"))
+            textSize = 13.5f
+            setPadding(0, 0, 0, dp(4))
+        })
+        val kwRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        etWakeWords = EditText(this).apply {
+            setText(sp.getString(VoiceWakeService.KEY_WAKE_WORDS, VoiceWakeService.DEFAULT_WAKE_WORDS))
+            hint = "如：小七小七, 你好小七, 贾维斯（建议 3~4 字防误触）"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748b"))
+            textSize = 13.5f
+        }
+        val btnSaveKw = makeBtn("💾 热生效", "#0284c7") {
+            val raw = etWakeWords.text.toString().trim().ifEmpty { VoiceWakeService.DEFAULT_WAKE_WORDS }
+            etWakeWords.setText(raw)
+            startService(Intent(this, VoiceWakeService::class.java).apply {
+                action = VoiceWakeService.ACTION_UPDATE_KEYWORDS
+                putExtra(VoiceWakeService.EXTRA_KEYWORDS, raw)
+            })
+        }
+        val btnResetKw = makeBtn("默认", "#334155") {
+            etWakeWords.setText(VoiceWakeService.DEFAULT_WAKE_WORDS)
+            startService(Intent(this, VoiceWakeService::class.java).apply {
+                action = VoiceWakeService.ACTION_UPDATE_KEYWORDS
+                putExtra(VoiceWakeService.EXTRA_KEYWORDS, VoiceWakeService.DEFAULT_WAKE_WORDS)
+            })
+        }
+        kwRow.addView(etWakeWords, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        kwRow.addView(btnSaveKw, LinearLayout.LayoutParams(dp(86), dp(36)).apply { leftMargin = dp(6) })
+        kwRow.addView(btnResetKw, LinearLayout.LayoutParams(dp(58), dp(36)).apply { leftMargin = dp(6) })
+        kwCard.addView(kwRow)
+
+        val initThresh = sp.getFloat(VoiceWakeService.KEY_THRESHOLD, 0.25f)
+        val threshRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(2))
+        }
+        tvThreshold = TextView(this).apply {
+            text = "唤醒词阈值：${"%.2f".format(initThresh)}（越小越灵敏，点「热生效」即时应用）"
+            setTextColor(Color.parseColor("#94a3b8"))
+            textSize = 12f
+        }
+        btnWakeScreen = makeBtn("💡 唤醒亮屏：开", "#1e3a5f") {
+            val cur = sp.getBoolean(VoiceWakeService.KEY_WAKE_SCREEN, true)
+            sp.edit().putBoolean(VoiceWakeService.KEY_WAKE_SCREEN, !cur).apply()
+            VoiceWakeService.addLog("💡 唤醒自动亮屏已${if (!cur) "开启" else "关闭"}")
+            refreshUi()
+        }
+        threshRow.addView(tvThreshold, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        threshRow.addView(btnWakeScreen, LinearLayout.LayoutParams(dp(122), dp(30)).apply { leftMargin = dp(8) })
+        kwCard.addView(threshRow)
+
+        val seek = SeekBar(this).apply {
+            max = 50
+            progress = ((initThresh - 0.10f) * 100f).toInt().coerceIn(0, 50)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = 0.10f + p / 100f
+                    tvThreshold.text = "唤醒词阈值：${"%.2f".format(v)}（越小越灵敏，点「热生效」即时应用）"
+                    sp.edit().putFloat(VoiceWakeService.KEY_THRESHOLD, v).apply()
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        kwCard.addView(seek)
+        root.addView(kwCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
         // ==================== 声纹识别与安全策略卡片 ====================
         val vpCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -161,13 +245,11 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
 
-        // 已录入成员列表容器
         profileListBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         vpCard.addView(profileListBox, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
 
-        // 录入操作行
         val enrollRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -198,7 +280,6 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
 
-        // 三种策略切换行（与 Desk Core 网页双向同步）
         val polRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -224,7 +305,7 @@ class MainActivity : AppCompatActivity() {
         vpCard.addView(tvVpThreshold)
 
         val seekVp = SeekBar(this).apply {
-            max = 43 // 0.35 ~ 0.78
+            max = 43
             progress = ((initVpThresh - 0.35f) * 100f).toInt().coerceIn(0, 43)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
@@ -241,13 +322,13 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
 
-        // ==================== 中枢地址与唤醒灵敏度卡片 ====================
+        // ==================== 中枢地址卡片 ====================
         val cfgCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = cardBg(Color.parseColor("#0d1528"), Color.parseColor("#243656"))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
         }
-        val urlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         etCoreUrl = EditText(this).apply {
             setText(sp.getString(VoiceWakeService.KEY_CORE_URL, VoiceWakeService.DEFAULT_CORE_URL))
             setTextColor(Color.WHITE)
@@ -255,38 +336,13 @@ class MainActivity : AppCompatActivity() {
             hint = "http://127.0.0.1:8890"
             textSize = 13.5f
         }
-        val btnSave = makeBtn("保存地址", "#0284c7") {
+        val btnSave = makeBtn("保存中枢地址", "#0284c7") {
             sp.edit().putString(VoiceWakeService.KEY_CORE_URL, etCoreUrl.text.toString().trim()).apply()
             VoiceWakeService.addLog("💾 已保存 Desk Core 地址：${etCoreUrl.text}")
             refreshUi()
         }
-        urlRow.addView(etCoreUrl, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        urlRow.addView(btnSave, LinearLayout.LayoutParams(dp(92), dp(36)).apply { leftMargin = dp(8) })
-        cfgCard.addView(urlRow)
-
-        val initThresh = sp.getFloat(VoiceWakeService.KEY_THRESHOLD, 0.25f)
-        tvThreshold = TextView(this).apply {
-            text = "唤醒词阈值：${"%.2f".format(initThresh)}（越小越灵敏，建议 0.20~0.35；改后重启监听生效）"
-            setTextColor(Color.parseColor("#94a3b8"))
-            textSize = 12f
-            setPadding(0, dp(6), 0, dp(2))
-        }
-        cfgCard.addView(tvThreshold)
-
-        val seek = SeekBar(this).apply {
-            max = 50
-            progress = ((initThresh - 0.10f) * 100f).toInt().coerceIn(0, 50)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                    val v = 0.10f + p / 100f
-                    tvThreshold.text = "唤醒词阈值：${"%.2f".format(v)}（越小越灵敏，建议 0.20~0.35；改后重启监听生效）"
-                    sp.edit().putFloat(VoiceWakeService.KEY_THRESHOLD, v).apply()
-                }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
-            })
-        }
-        cfgCard.addView(seek)
+        cfgCard.addView(etCoreUrl, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        cfgCard.addView(btnSave, LinearLayout.LayoutParams(dp(106), dp(36)).apply { leftMargin = dp(8) })
         root.addView(cfgCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
@@ -414,10 +470,16 @@ class MainActivity : AppCompatActivity() {
                 Color.parseColor(if (active) "#7dd3fc" else "#334155")
             )
         }
+        val wakeScr = sp.getBoolean(VoiceWakeService.KEY_WAKE_SCREEN, true)
+        btnWakeScreen.text = if (wakeScr) "💡 唤醒亮屏：开" else "🌙 唤醒亮屏：关"
+        btnWakeScreen.background = cardBg(
+            Color.parseColor(if (wakeScr) "#0369a1" else "#1e293b"),
+            Color.parseColor(if (wakeScr) "#7dd3fc" else "#334155")
+        )
     }
 
     private fun refreshUi() {
-        tvStatus.text = "当前状态：${VoiceWakeService.currentStateText}  |  唤醒词：小七小七 / 你好小七"
+        tvStatus.text = "当前状态：${VoiceWakeService.currentStateText}  |  唤醒词：${VoiceWakeService.activeWakeWordsDisplay}"
         btnToggle.text = if (VoiceWakeService.running) "停止监听" else "启动监听"
         btnCancelEnroll.visibility = if (VoiceWakeService.enrolling) View.VISIBLE else View.GONE
         val hint = VoiceWakeService.enrollHintText

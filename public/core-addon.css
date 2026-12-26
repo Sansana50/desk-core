@@ -184,65 +184,192 @@ body.core-autonomous .pc-only-btn {
   white-space: nowrap;
 }
 
+/* AI 语音唤醒全屏四边 GPU 流光呼吸罩（Siri / 苍蓝极光风，待机彻底卸载 0 耗电） */
+.voice-aura {
+  --va-c1: rgba(56, 189, 248, 0.72);
+  --va-c2: rgba(129, 140, 248, 0.42);
+  --va-rim: rgba(125, 211, 252, 0.92);
+  position: fixed;
+  inset: 0;
+  z-index: 975;
+  pointer-events: none;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden;
+  contain: layout paint style;
+  transition: opacity .32s cubic-bezier(.22, 1, .36, 1), visibility 0s linear .32s;
+}
+.voice-aura.show {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity .26s cubic-bezier(.22, 1, .36, 1), visibility 0s;
+}
+.voice-aura.state-thinking {
+  --va-c1: rgba(192, 132, 252, 0.74);
+  --va-c2: rgba(251, 191, 36, 0.42);
+  --va-rim: rgba(233, 213, 255, 0.92);
+}
+.voice-aura.state-speaking {
+  --va-c1: rgba(52, 211, 153, 0.72);
+  --va-c2: rgba(56, 189, 248, 0.44);
+  --va-rim: rgba(167, 243, 208, 0.92);
+}
+.va-edge {
+  position: absolute;
+  opacity: 0.78;
+}
+.va-top {
+  left: 0; right: 0; top: 0; height: 2.6rem;
+  border-top: 2px solid var(--va-rim);
+  background: linear-gradient(180deg, var(--va-c1) 0%, var(--va-c2) 32%, transparent 100%);
+  transform-origin: top center;
+}
+.va-bottom {
+  left: 0; right: 0; bottom: 0; height: 3.4rem;
+  border-bottom: 2px solid var(--va-rim);
+  background: linear-gradient(0deg, var(--va-c1) 0%, var(--va-c2) 38%, transparent 100%);
+  transform-origin: bottom center;
+}
+.va-left {
+  top: 0; bottom: 0; left: 0; width: 2.4rem;
+  border-left: 2px solid var(--va-rim);
+  background: linear-gradient(90deg, var(--va-c1) 0%, var(--va-c2) 34%, transparent 100%);
+  transform-origin: left center;
+}
+.va-right {
+  top: 0; bottom: 0; right: 0; width: 2.4rem;
+  border-right: 2px solid var(--va-rim);
+  background: linear-gradient(270deg, var(--va-c1) 0%, var(--va-c2) 34%, transparent 100%);
+  transform-origin: right center;
+}
+.va-orb {
+  position: absolute;
+  left: 50%;
+  bottom: -6.5rem;
+  width: 66vw;
+  height: 15rem;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at center, var(--va-c1) 0%, var(--va-c2) 45%, transparent 74%);
+  transform: translate3d(-50%, 0, 0) scale(0.92);
+  opacity: 0.65;
+}
+.va-scan {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 34vw;
+  height: 3px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, #fde68a, #e9d5ff, transparent);
+  opacity: 0;
+  transform: translate3d(-40vw, 0, 0);
+}
+.voice-aura.show .va-edge {
+  will-change: opacity;
+  animation: auraEdgeBreath 1.9s ease-in-out infinite;
+}
+.voice-aura.show .va-left,
+.voice-aura.show .va-right {
+  animation-delay: 0.45s;
+}
+.voice-aura.show .va-orb {
+  will-change: transform, opacity;
+  animation: auraOrbPulse 1.8s ease-in-out infinite;
+}
+.voice-aura.show.state-speaking .va-orb {
+  animation-duration: 1.15s;
+}
+.voice-aura.show.state-thinking .va-scan {
+  opacity: 1;
+  will-change: transform;
+  animation: auraThinkScan 1.35s cubic-bezier(.4, 0, .2, 1) infinite;
+}
+@keyframes auraEdgeBreath {
+  0%, 100% { opacity: 0.52; }
+  50% { opacity: 0.96; }
+}
+@keyframes auraOrbPulse {
+  0%, 100% { transform: translate3d(-50%, 0, 0) scale(0.92); opacity: 0.56; }
+  50% { transform: translate3d(-50%, -0.45rem, 0) scale(1.08); opacity: 0.92; }
+}
+@keyframes auraThinkScan {
+  0% { transform: translate3d(-38vw, 0, 0); }
+  100% { transform: translate3d(104vw, 0, 0); }
+}
+
 /* AI 语音助手实时悬浮 HUD */
 .voice-hud {
   position: fixed;
   left: 50%;
-  bottom: 6.25rem;
-  transform: translateX(-50%) translateY(1.25rem);
-  min-width: min(24rem, 90vw);
-  max-width: min(38rem, 94vw);
-  padding: 0.75rem 1rem;
-  border-radius: 1.125rem;
-  background: linear-gradient(155deg, rgba(20, 34, 66, 0.94), rgba(10, 18, 36, 0.97));
-  border: 1px solid rgba(125, 211, 252, 0.48);
-  box-shadow: 0 1rem 2.5rem rgba(0, 0, 0, 0.65), 0 0 1.5rem rgba(56, 189, 248, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  bottom: 5.5rem;
+  transform: translate3d(-50%, 1.4rem, 0) scale(0.96);
+  min-width: min(25rem, 90vw);
+  max-width: min(40rem, 94vw);
+  padding: 0.8125rem 1.0625rem;
+  border-radius: 1.25rem;
+  background: linear-gradient(155deg, rgba(16, 30, 62, 0.94), rgba(8, 15, 32, 0.97));
+  border: 1px solid rgba(125, 211, 252, 0.54);
+  box-shadow: 0 1rem 2.75rem rgba(0, 0, 0, 0.72), 0 0 1.85rem rgba(56, 189, 248, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.24);
   display: flex;
   align-items: center;
-  gap: 0.875rem;
+  gap: 0.9375rem;
   z-index: 980;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
-  transition: opacity .24s ease, transform .26s cubic-bezier(.22, 1, .36, 1), visibility 0s linear .26s;
+  contain: layout style;
+  transition: opacity .24s ease, transform .28s cubic-bezier(.22, 1, .36, 1), border-color .25s ease, visibility 0s linear .28s;
 }
 .voice-hud.show {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
-  transform: translateX(-50%) translateY(0);
-  transition: opacity .24s ease, transform .26s cubic-bezier(.22, 1, .36, 1), visibility 0s;
+  transform: translate3d(-50%, 0, 0) scale(1);
+  transition: opacity .24s ease, transform .28s cubic-bezier(.22, 1, .36, 1), border-color .25s ease, visibility 0s;
+}
+.voice-hud.state-thinking {
+  border-color: rgba(192, 132, 252, 0.62);
+  box-shadow: 0 1rem 2.75rem rgba(0, 0, 0, 0.72), 0 0 1.85rem rgba(192, 132, 252, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+.voice-hud.state-speaking {
+  border-color: rgba(52, 211, 153, 0.62);
+  box-shadow: 0 1rem 2.75rem rgba(0, 0, 0, 0.72), 0 0 1.85rem rgba(52, 211, 153, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.24);
 }
 .voice-bars {
   display: flex;
   align-items: center;
-  gap: 0.22rem;
-  height: 1.75rem;
+  gap: 0.2rem;
+  height: 1.9rem;
   flex: 0 0 auto;
 }
 .voice-bars span {
   width: 0.22rem;
-  height: 1.55rem;
+  height: 1.68rem;
   border-radius: 999px;
-  background: linear-gradient(180deg, #38bdf8, #818cf8);
-  transform: scaleY(0.28);
+  background: linear-gradient(180deg, #7dd3fc, #38bdf8, #818cf8);
+  transform: scaleY(0.24);
   transform-origin: center;
 }
 .voice-hud.show .voice-bars span {
   will-change: transform, opacity;
-  animation: voiceWave 0.9s ease-in-out infinite;
+  animation: voiceWave 0.82s ease-in-out infinite;
 }
-.voice-hud.show .voice-bars span:nth-child(2) { animation-delay: 0.14s; }
-.voice-hud.show .voice-bars span:nth-child(3) { animation-delay: 0.28s; }
-.voice-hud.show .voice-bars span:nth-child(4) { animation-delay: 0.42s; }
+.voice-hud.show .voice-bars span:nth-child(2) { animation-delay: 0.10s; }
+.voice-hud.show .voice-bars span:nth-child(3) { animation-delay: 0.22s; }
+.voice-hud.show .voice-bars span:nth-child(4) { animation-delay: 0.34s; }
+.voice-hud.show .voice-bars span:nth-child(5) { animation-delay: 0.20s; }
+.voice-hud.show .voice-bars span:nth-child(6) { animation-delay: 0.12s; }
+.voice-hud.show .voice-bars span:nth-child(7) { animation-delay: 0.28s; }
 .voice-hud.state-speaking .voice-bars span {
-  background: linear-gradient(180deg, #34d399, #38bdf8);
+  background: linear-gradient(180deg, #6ee7b7, #34d399, #38bdf8);
+  animation-duration: 0.68s;
 }
 .voice-hud.state-thinking .voice-bars span {
-  background: linear-gradient(180deg, #fbbf24, #c084fc);
+  background: linear-gradient(180deg, #fde68a, #fbbf24, #c084fc);
+  animation-duration: 1.05s;
 }
 @keyframes voiceWave {
-  0%, 100% { transform: scaleY(0.28); opacity: 0.65; }
+  0%, 100% { transform: scaleY(0.24); opacity: 0.6; }
   50% { transform: scaleY(1); opacity: 1; }
 }
 .voice-body {

@@ -24,24 +24,27 @@ import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
+import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.PI
 import kotlin.math.min
 import kotlin.math.sin
 
 /**
  * 全离线中文语音引擎：
- *   1) KWS 唤醒词（小七小七 / 你好小七，单线程低功耗）
+ *   1) KWS 自定义中文唤醒词（支持运行时热更新 keywords.txt，单线程低功耗）
  *   2) Silero VAD 静音断句
  *   3) 3D-Speaker CAM++ 离线中文声纹（192 维说话人向量提取）
  *   4) Paraformer int8 离线中文识别
  *   5) VITS 离线中文女声播报
  */
-class VoiceEngine(private val assets: AssetManager) {
+class VoiceEngine(private val assets: AssetManager, private val filesDir: File) {
     companion object {
         private const val TAG = "DeskVoiceEngine"
         const val SAMPLE_RATE = 16000
     }
 
+    private val kwsLock = Any()
     private var kws: KeywordSpotter? = null
     private var kwsStream: OnlineStream? = null
     private var vad: Vad? = null
@@ -57,30 +60,71 @@ class VoiceEngine(private val assets: AssetManager) {
     var speakerReady = false
         private set
 
-    fun initAll(keywordsThreshold: Float = 0.25f, onProgress: (String) -> Unit = {}) {
-        release()
-        onProgress("正在加载离线唤醒模型（小七小七 · 低功耗）...")
+    private fun ensureKwsDir(): File {
+        val kwsDir = File(filesDir, "kws")
+        if (!kwsDir.exists()) kwsDir.mkdirs()
+        val files = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt")
+        for (name in files) {
+            val dst = File(kwsDir, name)
+            if (!dst.exists() || dst.length() < 100) {
+                assets.open("models/kws/$name").use { inp ->
+                    FileOutputStream(dst).use { out -> inp.copyTo(out) }
+                }
+            }
+        }
+        return kwsDir
+    }
+
+    /**
+     * 热重载 KWS 唤醒词（0.4s 完成，无需重新加载 VAD / 声纹 / ASR / TTS）
+     */
+    fun reloadKeywords(keywordsFileContent: String, keywordsThreshold: Float) {
+        val kwsDir = ensureKwsDir()
+        val kwFile = File(kwsDir, "keywords.txt")
+        val content = keywordsFileContent.trim().ifEmpty {
+            assets.open("models/kws/keywords.txt").bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+        }
+        kwFile.writeText(content + "\n", Charsets.UTF_8)
+
         val kwsCfg = KeywordSpotterConfig(
             featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
             modelConfig = OnlineModelConfig(
                 transducer = OnlineTransducerModelConfig(
-                    encoder = "models/kws/encoder.onnx",
-                    decoder = "models/kws/decoder.onnx",
-                    joiner = "models/kws/joiner.onnx"
+                    encoder = File(kwsDir, "encoder.onnx").absolutePath,
+                    decoder = File(kwsDir, "decoder.onnx").absolutePath,
+                    joiner = File(kwsDir, "joiner.onnx").absolutePath
                 ),
-                tokens = "models/kws/tokens.txt",
-                numThreads = 1, // 单线程低功耗，配合能量门限大幅降低 24h 待机 CPU
+                tokens = File(kwsDir, "tokens.txt").absolutePath,
+                numThreads = 1,
                 debug = false,
                 provider = "cpu"
             ),
             maxActivePaths = 4,
-            keywordsFile = "models/kws/keywords.txt",
+            keywordsFile = kwFile.absolutePath,
             keywordsScore = 1.6f,
             keywordsThreshold = keywordsThreshold.coerceIn(0.10f, 0.70f),
             numTrailingBlanks = 1
         )
-        kws = KeywordSpotter(assetManager = assets, config = kwsCfg)
-        kwsStream = kws!!.createStream()
+
+        val nextKws = KeywordSpotter(assetManager = null, config = kwsCfg)
+        val nextStream = nextKws.createStream()
+        synchronized(kwsLock) {
+            try { kwsStream?.release() } catch (_: Exception) {}
+            try { kws?.release() } catch (_: Exception) {}
+            kws = nextKws
+            kwsStream = nextStream
+        }
+        Log.i(TAG, "KWS hot-reloaded with ${content.lines().size} keyword(s), threshold=$keywordsThreshold")
+    }
+
+    fun initAll(
+        keywordsFileContent: String,
+        keywordsThreshold: Float = 0.25f,
+        onProgress: (String) -> Unit = {}
+    ) {
+        release()
+        onProgress("正在加载离线唤醒模型（支持自定义中文唤醒词）...")
+        reloadKeywords(keywordsFileContent, keywordsThreshold)
 
         onProgress("正在加载静音检测模型 (Silero VAD)...")
         val vadCfg = VadModelConfig(
@@ -158,24 +202,28 @@ class VoiceEngine(private val assets: AssetManager) {
      * 送入 16kHz 音频帧检测唤醒词，命中则返回唤醒词文本（如 "小七小七"）
      */
     fun feedKws(samples: FloatArray): String? {
-        val spotter = kws ?: return null
-        val stream = kwsStream ?: return null
-        stream.acceptWaveform(samples, SAMPLE_RATE)
-        while (spotter.isReady(stream)) {
-            spotter.decode(stream)
+        synchronized(kwsLock) {
+            val spotter = kws ?: return null
+            val stream = kwsStream ?: return null
+            stream.acceptWaveform(samples, SAMPLE_RATE)
+            while (spotter.isReady(stream)) {
+                spotter.decode(stream)
+            }
+            val kw = spotter.getResult(stream).keyword.trim()
+            if (kw.isNotEmpty()) {
+                spotter.reset(stream)
+                return kw
+            }
+            return null
         }
-        val kw = spotter.getResult(stream).keyword.trim()
-        if (kw.isNotEmpty()) {
-            spotter.reset(stream)
-            return kw
-        }
-        return null
     }
 
     fun resetKws() {
-        val spotter = kws ?: return
-        val stream = kwsStream ?: return
-        spotter.reset(stream)
+        synchronized(kwsLock) {
+            val spotter = kws ?: return
+            val stream = kwsStream ?: return
+            spotter.reset(stream)
+        }
     }
 
     fun resetVad() {
@@ -216,7 +264,6 @@ class VoiceEngine(private val assets: AssetManager) {
      */
     fun extractSpeakerEmbedding(samples: FloatArray): FloatArray? {
         val ext = speakerExtractor ?: return null
-        // 至少 0.45 秒音频以保证声纹区分度
         if (samples.size < (SAMPLE_RATE * 45) / 100) return null
         val stream = ext.createStream()
         return try {
@@ -330,14 +377,16 @@ class VoiceEngine(private val assets: AssetManager) {
     fun release() {
         isReady = false
         speakerReady = false
-        try { kwsStream?.release() } catch (_: Exception) {}
-        try { kws?.release() } catch (_: Exception) {}
+        synchronized(kwsLock) {
+            try { kwsStream?.release() } catch (_: Exception) {}
+            try { kws?.release() } catch (_: Exception) {}
+            kwsStream = null
+            kws = null
+        }
         try { vad?.release() } catch (_: Exception) {}
         try { speakerExtractor?.release() } catch (_: Exception) {}
         try { asr?.release() } catch (_: Exception) {}
         try { tts?.release() } catch (_: Exception) {}
-        kwsStream = null
-        kws = null
         vad = null
         speakerExtractor = null
         asr = null

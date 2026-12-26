@@ -35,9 +35,9 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.sqrt
 
 /**
- * 24 小时后台离线唤醒 + 离线声纹鉴权前台服务（foregroundServiceType = microphone）
+ * 24 小时后台离线唤醒 + 离线声纹鉴权 + 自定义中文唤醒词热更新前台服务（foregroundServiceType = microphone）
  * 低功耗设计：安静环境下仅做极轻量 RMS 能量门限监测 + 环形预缓冲；检测到声音才唤醒单线程 KWS
- * 状态机：LOW_POWER_LISTEN -> KWS_WAKE -> RECORD_COMMAND (Silero VAD) -> CAM++ 声纹校验 -> Paraformer ASR -> Desk Core AI 大脑 -> VITS TTS
+ * 状态机：LOW_POWER_LISTEN -> KWS_WAKE (毫秒级 SSE 动画 + 可选亮屏) -> RECORD_COMMAND (Silero VAD) -> CAM++ 声纹 -> Paraformer ASR -> Desk Core -> VITS TTS -> 平滑退场
  */
 class VoiceWakeService : Service() {
 
@@ -54,11 +54,13 @@ class VoiceWakeService : Service() {
         const val ACTION_ENROLL_START = "com.deskcore.voice.ENROLL_START"
         const val ACTION_ENROLL_CANCEL = "com.deskcore.voice.ENROLL_CANCEL"
         const val ACTION_SYNC_POLICY = "com.deskcore.voice.SYNC_POLICY"
+        const val ACTION_UPDATE_KEYWORDS = "com.deskcore.voice.UPDATE_KEYWORDS"
 
         const val EXTRA_TEXT = "text"
         const val EXTRA_SPEAKER_NAME = "speaker_name"
         const val EXTRA_SPEAKER_ROLE = "speaker_role"
         const val EXTRA_POLICY = "policy"
+        const val EXTRA_KEYWORDS = "keywords"
 
         const val PREFS_NAME = "desk_voice_prefs"
         const val KEY_CORE_URL = "core_url"
@@ -66,11 +68,13 @@ class VoiceWakeService : Service() {
         const val KEY_SPEAKER_ID = "tts_speaker_id"
         const val KEY_VP_THRESHOLD = "vp_threshold"
         const val KEY_VP_POLICY = "vp_policy"
+        const val KEY_WAKE_WORDS = "wake_words_raw"
+        const val KEY_WAKE_SCREEN = "wake_screen_on_kws"
         const val DEFAULT_CORE_URL = "http://127.0.0.1:8890"
         const val DEFAULT_VP_THRESHOLD = 0.55f
         const val DEFAULT_VP_POLICY = "tiered"
+        const val DEFAULT_WAKE_WORDS = "小七小七, 你好小七"
 
-        // RMS 低功耗门限（~ -44 dBFS，轻声说话即触发，安静环境几乎 0 CPU）
         private const val RMS_ENERGY_GATE = 0.0065f
         private const val GATE_HANGOVER_MS = 2200L
 
@@ -84,6 +88,10 @@ class VoiceWakeService : Service() {
 
         @Volatile
         var currentStateText = "未启动"
+            private set
+
+        @Volatile
+        var activeWakeWordsDisplay = "小七小七 / 你好小七"
             private set
 
         @Volatile
@@ -114,6 +122,7 @@ class VoiceWakeService : Service() {
     private val pendingEnroll = AtomicReference<EnrollRequest?>(null)
     private var workerThread: Thread? = null
     private var engine: VoiceEngine? = null
+    private var keywordConverter: PinyinKeywordConverter? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -121,6 +130,7 @@ class VoiceWakeService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        keywordConverter = PinyinKeywordConverter(assets)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -157,7 +167,7 @@ class VoiceWakeService : Service() {
                 if (txt.isNotBlank()) {
                     Thread {
                         val eng = engine
-                        handleTranscriptAndSpeak(txt, "小七小七", null, eng)
+                        handleTranscriptAndSpeak(txt, primaryWakeLabel(), null, eng)
                     }.start()
                 }
                 return START_STICKY
@@ -189,6 +199,15 @@ class VoiceWakeService : Service() {
                 }
                 return START_STICKY
             }
+            ACTION_UPDATE_KEYWORDS -> {
+                val raw = (intent.getStringExtra(EXTRA_KEYWORDS) ?: getRawWakeWords()).trim()
+                    .ifEmpty { DEFAULT_WAKE_WORDS }
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(KEY_WAKE_WORDS, raw).apply()
+                Thread {
+                    applyKeywordsHotReload(raw)
+                }.start()
+                return START_STICKY
+            }
         }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -203,6 +222,66 @@ class VoiceWakeService : Service() {
             startLoop()
         }
         return START_STICKY
+    }
+
+    private fun applyKeywordsHotReload(raw: String) {
+        val conv = keywordConverter ?: PinyinKeywordConverter(assets).also { keywordConverter = it }
+        try {
+            val res = conv.convertUserInput(raw)
+            if (res.keywordsFileContent.isBlank()) {
+                addLog("❌ 未解析出有效唤醒词，请至少输入 2 个汉字（如：小七小七）")
+                return
+            }
+            activeWakeWordsDisplay = res.activeDisplayWords.joinToString(" / ")
+            for (w in res.warnings) addLog("⚠️ $w")
+            val eng = engine
+            if (eng != null && eng.isReady) {
+                eng.reloadKeywords(res.keywordsFileContent, getKwsThreshold())
+                val cnt = VoiceprintStore.loadAll(this).size
+                updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
+                updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
+                addLog("🎯 唤醒词已热更新生效：$activeWakeWordsDisplay")
+                val preview = res.keywordsFileContent.lines().joinToString(" | ")
+                Log.i(TAG, "Active KWS tokens: $preview")
+            } else {
+                addLog("💾 唤醒词已保存：$activeWakeWordsDisplay（启动监听时自动生效）")
+            }
+            onStatusChanged?.invoke()
+        } catch (e: Exception) {
+            addLog("❌ 唤醒词热更新失败：${e.message}")
+        }
+    }
+
+    private fun primaryWakeLabel(): String {
+        return activeWakeWordsDisplay.split(" / ").firstOrNull()?.trim().orEmpty().ifEmpty { "小七小七" }
+    }
+
+    private fun getRawWakeWords(): String {
+        val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        return (sp.getString(KEY_WAKE_WORDS, DEFAULT_WAKE_WORDS) ?: DEFAULT_WAKE_WORDS).trim()
+            .ifEmpty { DEFAULT_WAKE_WORDS }
+    }
+
+    private fun getWakeScreenEnabled(): Boolean {
+        val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        return sp.getBoolean(KEY_WAKE_SCREEN, true)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wakeScreenBriefly() {
+        if (!getWakeScreenEnabled()) return
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!pm.isInteractive) {
+                val wl = pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "DeskVoice::ScreenWake"
+                )
+                wl.acquire(9000L)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "wakeScreenBriefly failed: ${e.message}")
+        }
     }
 
     private fun startForegroundCompat(contentText: String) {
@@ -248,7 +327,7 @@ class VoiceWakeService : Service() {
     private fun createNotificationChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ch = NotificationChannel(CHANNEL_ID, "小七离线语音监听", NotificationManager.IMPORTANCE_LOW).apply {
-            description = "24 小时低功耗离线监听唤醒词「小七小七」并校验声纹"
+            description = "24 小时低功耗离线监听自定义中文唤醒词并校验声纹"
             setSound(null, null)
         }
         nm.createNotificationChannel(ch)
@@ -302,10 +381,15 @@ class VoiceWakeService : Service() {
         } catch (_: Exception) {}
 
         workerThread = Thread({
-            val eng = VoiceEngine(assets)
+            val eng = VoiceEngine(assets, filesDir)
             engine = eng
             try {
-                eng.initAll(getKwsThreshold()) { step ->
+                val conv = keywordConverter ?: PinyinKeywordConverter(assets).also { keywordConverter = it }
+                val kwRes = conv.convertUserInput(getRawWakeWords())
+                if (kwRes.activeDisplayWords.isNotEmpty()) {
+                    activeWakeWordsDisplay = kwRes.activeDisplayWords.joinToString(" / ")
+                }
+                eng.initAll(kwRes.keywordsFileContent, getKwsThreshold()) { step ->
                     updateState(step)
                     updateNotification(step)
                     addLog("⚙️ $step")
@@ -319,7 +403,6 @@ class VoiceWakeService : Service() {
                 return@Thread
             }
 
-            // 启动时与 Desk Core 同步一次声纹策略
             syncPolicyFromCore()
 
             val sr = VoiceEngine.SAMPLE_RATE
@@ -345,27 +428,24 @@ class VoiceWakeService : Service() {
                 return@Thread
             }
 
-            val chunkSamples = 512 // 32ms，与 Silero VAD 对齐
+            val chunkSamples = 512
             val shortBuf = ShortArray(chunkSamples)
             val floatBuf = FloatArray(chunkSamples)
 
-            // 预缓冲环形队列：保存最近 ~1.5 秒音频（48 帧），兼顾防吞字 + 唤醒词声纹拼接增强
             val maxRingFrames = 48
             val ringFrames = ArrayDeque<FloatArray>(maxRingFrames + 2)
-            // KWS 批量聚合缓冲（4 帧 = 128ms 送一次 KWS，降低 JNI 调度 CPU）
             val kwsBatch = ArrayList<Float>(chunkSamples * 5)
             var kwsActive = false
             var lastVoiceEnergyMs = 0L
 
             recorder.startRecording()
             val profCount = VoiceprintStore.loadAll(this).size
-            updateState("🟢 低功耗监听中「小七小七」${if (profCount > 0) " · 声纹已启用($profCount)" else ""}")
-            updateNotification("正在低功耗监听「小七小七 / 你好小七」")
-            addLog("🟢 已开启 24h 低功耗离线监听（唤醒词：小七小七 / 你好小七，已录声纹：$profCount）")
+            updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (profCount > 0) " · 声纹已启用($profCount)" else ""}")
+            updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
+            addLog("🟢 已开启 24h 低功耗离线监听（唤醒词：$activeWakeWordsDisplay，已录声纹：$profCount）")
 
             try {
                 while (loopActive.get()) {
-                    // 优先处理声纹录入请求（复用同一 AudioRecord，杜绝麦克风冲突）
                     val req = pendingEnroll.getAndSet(null)
                     if (req != null) {
                         runEnrollmentFlow(recorder, eng, req, chunkSamples)
@@ -374,8 +454,8 @@ class VoiceWakeService : Service() {
                         kwsActive = false
                         eng.resetKws()
                         val cnt = VoiceprintStore.loadAll(this).size
-                        updateState("🟢 低功耗监听中「小七小七」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
-                        updateNotification("正在低功耗监听「小七小七 / 你好小七」")
+                        updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
+                        updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
                         continue
                     }
 
@@ -390,14 +470,13 @@ class VoiceWakeService : Service() {
 
                     val now = System.currentTimeMillis()
                     val triggeredManually = manualTrigger.getAndSet(false)
-                    var detectedKw: String? = if (triggeredManually) "小七小七" else null
+                    var detectedKw: String? = if (triggeredManually) primaryWakeLabel() else null
 
                     if (detectedKw == null) {
                         val rms = calcRms(frameCopy, read)
                         if (rms >= RMS_ENERGY_GATE) {
                             lastVoiceEnergyMs = now
                             if (!kwsActive) {
-                                // 从低功耗休眠切入活跃态：先把前 512ms（16 帧）预缓冲喂进 KWS，不丢第一个字
                                 kwsActive = true
                                 eng.resetKws()
                                 kwsBatch.clear()
@@ -412,14 +491,12 @@ class VoiceWakeService : Service() {
                             if (now - lastVoiceEnergyMs <= GATE_HANGOVER_MS) {
                                 for (s in frameCopy) kwsBatch.add(s)
                             } else {
-                                // 静默超过 2.2 秒，退回低功耗门限态
                                 kwsActive = false
                                 kwsBatch.clear()
                                 eng.resetKws()
                             }
                         }
 
-                        // 每凑满 128ms (2048 采样) 批量送一次 KWS
                         if (kwsActive && kwsBatch.size >= chunkSamples * 4) {
                             val feedArr = FloatArray(kwsBatch.size) { kwsBatch[it] }
                             kwsBatch.clear()
@@ -428,31 +505,29 @@ class VoiceWakeService : Service() {
                     }
 
                     if (detectedKw != null) {
-                        // 保存刚喊唤醒词的 ~1.4s 音频用于短指令声纹增强（手动触发时不拼接）
                         val wakeSnippet = if (!triggeredManually) flattenFrames(ringFrames.toList().takeLast(44)) else FloatArray(0)
                         ringFrames.clear()
                         kwsBatch.clear()
                         kwsActive = false
 
+                        // 瞬间触发点亮屏幕 + SSE 四边流光聆听动画
+                        wakeScreenBriefly()
                         addLog("✨ 唤醒命中：「$detectedKw」")
                         updateState("🎙️ 正在聆听指令...")
                         updateNotification("已唤醒，正在聆听你的指令...")
                         postVoiceState("listening", detectedKw, "正在聆听指令…", "", null)
 
-                        // 暂停麦克风播放叮咚提示音，避免回声干扰
                         recorder.stop()
                         eng.playChime(true)
                         eng.resetVad()
                         eng.resetKws()
                         recorder.startRecording()
 
-                        // 录制指令并由 Silero VAD 自动静音断句
                         val recorded = recordCommandWithVad(recorder, eng, chunkSamples, 4500L, 8500L)
                         if (recorded != null && recorded.size >= sr / 4) {
                             recorder.stop()
                             eng.playChime(false)
 
-                            // 1) 同步策略并做离线声纹识别（若已录入至少 1 个声纹）
                             val policy = syncPolicyFromCore()
                             val enrolledList = VoiceprintStore.loadAll(this)
                             var matchResult: VoiceprintStore.MatchResult? = null
@@ -472,7 +547,6 @@ class VoiceWakeService : Service() {
                                 addLog("🛡️ 声纹(${spkMs}ms)：$badge (${pct}%, 策略=$policy)")
                             }
 
-                            // 2) 严格模式在本地端即刻拦截非主人（零 ASR/AI 开销，完全静默防视频误触发）
                             if (policy == "strict" && matchResult != null && matchResult.enrolledCount > 0 && !matchResult.isOwner) {
                                 addLog("🔒 严格模式：非主人声音，已静默忽略")
                                 postVoiceState("idle", detectedKw, "", "", matchResult)
@@ -500,8 +574,8 @@ class VoiceWakeService : Service() {
                         }
 
                         val cnt = VoiceprintStore.loadAll(this).size
-                        updateState("🟢 低功耗监听中「小七小七」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
-                        updateNotification("正在低功耗监听「小七小七 / 你好小七」")
+                        updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
+                        updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
                     }
                 }
             } catch (e: Exception) {
@@ -521,9 +595,6 @@ class VoiceWakeService : Service() {
         workerThread?.start()
     }
 
-    /**
-     * 拼接声纹分析用音频：指令已超过 1.8 秒直接用指令；太短时拼入刚喊的唤醒词以提升准确度
-     */
     private fun buildVoiceprintAudio(wakeSnippet: FloatArray, cmdAudio: FloatArray): FloatArray {
         val sr = VoiceEngine.SAMPLE_RATE
         if (cmdAudio.size >= (sr * 18) / 10 || wakeSnippet.size < sr / 2) {
@@ -547,19 +618,17 @@ class VoiceWakeService : Service() {
         return out
     }
 
-    /**
-     * 三句引导式声纹录入（在监听主线程中执行，零麦克风抢占）
-     */
     private fun runEnrollmentFlow(recorder: AudioRecord, eng: VoiceEngine, req: EnrollRequest, chunkSamples: Int) {
         if (!eng.speakerReady) {
             addLog("❌ 声纹模型未加载，无法录入")
             return
         }
         enrolling = true
+        val wk = primaryWakeLabel()
         val prompts = listOf(
-            "小七小七，今天天气怎么样",
-            "小七小七，帮我把台式机开机",
-            "小七小七，开启二十分钟番茄钟"
+            "$wk，今天天气怎么样",
+            "$wk，帮我把台式机开机",
+            "$wk，开启二十分钟番茄钟"
         )
         val collected = mutableListOf<FloatArray>()
         try {
@@ -636,9 +705,6 @@ class VoiceWakeService : Service() {
         }
     }
 
-    /**
-     * 使用 Silero VAD 自动检测开口与说完停顿
-     */
     private fun recordCommandWithVad(
         recorder: AudioRecord,
         eng: VoiceEngine,
@@ -711,6 +777,9 @@ class VoiceWakeService : Service() {
             addLog("🤖 [$route] $reply")
             updateState("🔊 播报中：$reply")
             eng?.speakBlocking(reply, getSpeakerId())
+            // 播报结束后留 1.5 秒给用户扫一眼字幕，再优雅收起四边流光与语音浮窗
+            try { Thread.sleep(1500L) } catch (_: Exception) {}
+            postVoiceState("idle", wakeWord, "", "", null)
         } else {
             addLog("⚠️ Desk Core 无回复")
             postVoiceState("idle", wakeWord, "", "", speaker)
