@@ -1185,6 +1185,37 @@ const server = http.createServer(async (req, res) => {
           dispatchUiCommand('start-pomo', mins);
           return { ok: true, msg: `已启动 ${mins} 分钟番茄钟` };
         }
+        if (a === 'test-notify') {
+          const item = addLocalNotification({
+            source: 'AI · 小七',
+            title: '✨ 语音推送测试成功',
+            body: `这是由小七实时触发的桌面通知卡片（${new Date().toLocaleTimeString('zh-CN', { hour12: false })}）`
+          });
+          return { ok: true, msg: '已发送测试通知', item };
+        }
+        if (a.startsWith('notify:')) {
+          const raw = a.slice(7).trim();
+          const sepIdx = raw.indexOf('|');
+          const title = (sepIdx >= 0 ? raw.slice(0, sepIdx) : '小七提醒').trim() || '小七提醒';
+          const bodyTxt = (sepIdx >= 0 ? raw.slice(sepIdx + 1) : raw).trim();
+          const item = addLocalNotification({
+            source: 'AI · 小七',
+            title,
+            body: bodyTxt
+          });
+          return { ok: true, msg: '已发送自定义通知', item };
+        }
+        if (a.startsWith('note:')) {
+          const noteLine = a.slice(5).trim();
+          if (noteLine) {
+            const prev = readNotes();
+            const tsStr = new Date().toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+            const nextText = prev.text ? `${prev.text.trimEnd()}\n[${tsStr}] ${noteLine}` : `[${tsStr}] ${noteLine}`;
+            writeNotes(nextText);
+            return { ok: true, msg: '已追加到本地便签' };
+          }
+          return { ok: false, msg: '便签内容为空' };
+        }
         if (a === 'clear-notify') {
           notifyStore.clearedBefore = Date.now();
           notifyStore.custom = [];

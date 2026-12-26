@@ -280,9 +280,10 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     };
   };
 
-  // 1. 远程开机 (WOL) —— 受声纹分级保护
-  if (/^(帮我|请)?(把)?(电脑|主机|台式机)?(开机|唤醒|打开电脑|启动电脑|叫醒主机)$/.test(clean) ||
-      /(唤醒|打开|启动)(主力)?(电脑|主机|台式机)/.test(clean)) {
+  // 1. 远程开机 (WOL) —— 受声纹分级保护（覆盖“开电脑 / 帮我开下电脑 / 开机”等高频口语）
+  if (/^(帮我|请|给我)?(把|下|一下)?(主力)?(电脑|主机|台式机)?(开机|唤醒|打开电脑|启动电脑|叫醒主机)$/.test(clean) ||
+      /^(帮我|请|给我)?(开|打开|启动|唤醒)(一下|下)?(主力)?(电脑|主机|台式机)$/.test(clean) ||
+      /(唤醒|打开|启动|开一下)(主力)?(电脑|主机|台式机)/.test(clean)) {
     return await runGuarded('wol', '好的，已经给台式机发送开机魔术包，请稍等几秒上线。', '远程开机失败：');
   }
 
@@ -369,7 +370,11 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     };
   }
 
-  // 8. 读取 / 清空通知（清空受声纹分级保护）
+  // 8. 发送测试推送 / 读取 / 清空通知（清空受声纹分级保护）
+  if (/(发|推|推送|发送|来|测试)(个|一条|条|一下|下)?(测试)?(推送|通知|消息)(测试)?/.test(clean) && /(测试|试试|弹窗|卡片)/.test(clean)) {
+    const r = await ctx.executeAction('test-notify');
+    return { handled: true, route: 'fast-local', actions: ['test-notify'], reply: r.ok ? '好的，已经往桌面推送了一条测试通知卡片，看看顶部弹出来没。' : ('推送测试失败：' + (r.msg || '请稍后重试')) };
+  }
   if (/(清空|清除)(所有)?通知/.test(clean)) {
     return await runGuarded('clear-notify', '通知列表已经全部清空啦。', '');
   }
@@ -428,8 +433,8 @@ function buildAgentPrompt(userText, ctx, speaker, policy) {
     `- 媒体播放：${mediaStr}`,
     `- 室内传感器：${sensorStr}`,
     `- 最近通知：${notifies}`,
-    '【可执行设备控制标签】如用户要求控制设备，请在回复末尾附带对应标签（可多个），系统会自动执行：',
-    '[[ACTION:wol]] 唤醒台式机 | [[ACTION:media-next]] 下一首 | [[ACTION:media-prev]] 上一首 | [[ACTION:media-playpause]] 播放/暂停 | [[ACTION:vol-up]] 增大音量 | [[ACTION:vol-down]] 减小音量 | [[ACTION:vol-mute]] 静音 | [[ACTION:display-off]] 主机息屏 | [[ACTION:lock-pc]] 锁定主机 | [[ACTION:spacedesk-toggle]] 开关副屏 | [[ACTION:pomo:25]] 开启番茄钟(数字为分钟) | [[ACTION:clear-notify]] 清空通知'
+    '【可执行设备控制标签】如用户要求控制设备、发推送提醒或记便签，请在回复末尾附带对应标签（可多个），系统会自动执行：',
+    '[[ACTION:wol]] 唤醒台式机 | [[ACTION:media-next]] 下一首 | [[ACTION:media-prev]] 上一首 | [[ACTION:media-playpause]] 播放/暂停 | [[ACTION:vol-up]] 增大音量 | [[ACTION:vol-down]] 减小音量 | [[ACTION:vol-mute]] 静音 | [[ACTION:display-off]] 主机息屏 | [[ACTION:lock-pc]] 锁定主机 | [[ACTION:spacedesk-toggle]] 开关副屏 | [[ACTION:pomo:25]] 开启番茄钟(数字为分钟) | [[ACTION:test-notify]] 发送一条桌面测试推送卡片 | [[ACTION:notify:标题|内容]] 发送自定义桌面通知/提醒 | [[ACTION:note:内容]] 追加记录一条本地便签 | [[ACTION:clear-notify]] 清空通知'
   ];
   if (guardLine) systemLines.push(guardLine);
 
