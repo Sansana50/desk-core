@@ -18,6 +18,7 @@ const os = require('os');
 const qr = require('./qr');
 const wol = require('./wol');
 const assistant = require('./assistant');
+const edgeTts = require('./edge-tts');
 
 const CORE_VERSION = '1.0.0';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
@@ -103,6 +104,12 @@ const DEFAULT_CORE_CONFIG = {
     cloudModel: '',
     cloudApiKey: '',
     voiceprintPolicy: 'tiered'
+  },
+  tts: {
+    provider: 'edge',
+    edgeVoice: 'zh-CN-XiaoxiaoNeural',
+    edgeRate: '+5%',
+    edgePitch: '+0Hz'
   },
   ui: DEFAULT_UI_CONFIG
 };
@@ -200,6 +207,23 @@ function normalizeAiRouter(raw) {
   };
 }
 
+function normalizeTtsConfig(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const validProviders = new Set(['edge', 'offline']);
+  const validVoiceIds = new Set(edgeTts.EDGE_VOICES.map(v => v.id));
+  const rateRaw = String(src.edgeRate || '+5%').trim();
+  const rateOk = /^[+-]?\d{1,2}%$/.test(rateRaw) ? rateRaw : '+5%';
+  const pitchRaw = String(src.edgePitch || '+0Hz').trim();
+  const pitchOk = /^[+-]?\d{1,2}Hz$/.test(pitchRaw) ? pitchRaw : '+0Hz';
+  const voiceRaw = String(src.edgeVoice || 'zh-CN-XiaoxiaoNeural').trim();
+  return {
+    provider: validProviders.has(src.provider) ? src.provider : 'edge',
+    edgeVoice: validVoiceIds.has(voiceRaw) ? voiceRaw : 'zh-CN-XiaoxiaoNeural',
+    edgeRate: rateOk,
+    edgePitch: pitchOk
+  };
+}
+
 function maskSecret(s) {
   const v = String(s || '').trim();
   if (!v) return '';
@@ -215,6 +239,7 @@ function loadConfig() {
         weather: parsed.weather || { ...DEFAULT_CORE_CONFIG.weather },
         pcNode: normalizePcNode(parsed.pcNode),
         aiRouter: normalizeAiRouter(parsed.aiRouter),
+        tts: normalizeTtsConfig(parsed.tts),
         ui: normalizeUiConfig(parsed.ui)
       };
     }
@@ -223,6 +248,7 @@ function loadConfig() {
     weather: { ...DEFAULT_CORE_CONFIG.weather },
     pcNode: { ...DEFAULT_CORE_CONFIG.pcNode },
     aiRouter: { ...DEFAULT_CORE_CONFIG.aiRouter },
+    tts: normalizeTtsConfig(DEFAULT_CORE_CONFIG.tts),
     ui: normalizeUiConfig(DEFAULT_UI_CONFIG)
   };
   saveConfig(init);
@@ -1064,7 +1090,8 @@ const server = http.createServer(async (req, res) => {
         hasCloudKey: !!appConfig.aiRouter.cloudApiKey,
         cloudKeyMask: maskSecret(appConfig.aiRouter.cloudApiKey),
         voiceprintPolicy: appConfig.aiRouter.voiceprintPolicy || 'tiered'
-      }
+      },
+      tts: normalizeTtsConfig(appConfig.tts)
     });
   }
   if (urlPath === '/api/core/config' && req.method === 'POST') {
@@ -1088,6 +1115,9 @@ const server = http.createServer(async (req, res) => {
         mergedAi.cloudApiKey = appConfig.aiRouter.cloudApiKey;
       }
       appConfig.aiRouter = normalizeAiRouter(mergedAi);
+    }
+    if (body.tts) {
+      appConfig.tts = normalizeTtsConfig({ ...appConfig.tts, ...body.tts });
     }
     saveConfig(appConfig);
     pollPcNodeOnce();
@@ -1115,6 +1145,42 @@ const server = http.createServer(async (req, res) => {
     appConfig.aiRouter.voiceprintPolicy = p;
     saveConfig(appConfig);
     return sendJson(res, 200, { ok: true, policy: p, msg: '声纹安全策略已同步更新' });
+  }
+
+  // 微软 Edge 神经语音音色清单、配置同步与实时 MP3 合成接口（Desk Voice App 与网页端共用）
+  if (urlPath === '/api/tts/voices' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, voices: edgeTts.EDGE_VOICES, config: normalizeTtsConfig(appConfig.tts) });
+  }
+  if (urlPath === '/api/tts/config' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, tts: normalizeTtsConfig(appConfig.tts) });
+  }
+  if (urlPath === '/api/tts/config' && req.method === 'POST') {
+    if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
+    const body = await readJsonBody(req);
+    appConfig.tts = normalizeTtsConfig({ ...appConfig.tts, ...(body.tts || body) });
+    saveConfig(appConfig);
+    return sendJson(res, 200, { ok: true, tts: appConfig.tts, msg: '语音音色配置已保存并同步' });
+  }
+  if (urlPath === '/api/tts/synthesize' && (req.method === 'POST' || req.method === 'GET')) {
+    const body = req.method === 'POST' ? await readJsonBody(req) : {};
+    const ttsCfg = normalizeTtsConfig(appConfig.tts);
+    const text = String((req.method === 'POST' ? body.text : parsedUrl.searchParams.get('text')) || '').trim();
+    const voice = String((req.method === 'POST' ? body.voice : parsedUrl.searchParams.get('voice')) || ttsCfg.edgeVoice).trim();
+    const rate = String((req.method === 'POST' ? body.rate : parsedUrl.searchParams.get('rate')) || ttsCfg.edgeRate).trim();
+    const pitch = String((req.method === 'POST' ? body.pitch : parsedUrl.searchParams.get('pitch')) || ttsCfg.edgePitch).trim();
+    if (!text) return sendJson(res, 400, { ok: false, msg: '缺少待合成文本' });
+    try {
+      const mp3Buf = await edgeTts.synthesizeEdgeTts(text, { voice, rate, pitch, timeoutMs: 8500 });
+      res.writeHead(200, {
+        'Content-Type': 'audio/mpeg',
+        'Content-Length': mp3Buf.length,
+        'Cache-Control': 'no-store'
+      });
+      res.end(mp3Buf);
+    } catch (err) {
+      return sendJson(res, 502, { ok: false, msg: 'Edge TTS 合成失败：' + (err && err.message) });
+    }
+    return;
   }
 
   // 保护写操作

@@ -12,11 +12,15 @@ import android.provider.Browser
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,7 +33,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * 小七语音伴侣控制台：管理 24h 低功耗离线双语唤醒、声学校准发音、离线声纹纯净听写、Desk Core 防黑屏跳转与实时日志
+ * 小七语音伴侣控制台：管理 24h 低功耗中英双引擎离线唤醒、声学校准发音、微软 Edge 24kHz 自然神经音色切换、
+ * 离线声纹纯净听写、Desk Core 防黑屏跳转与实时日志
  */
 class MainActivity : AppCompatActivity() {
 
@@ -42,6 +47,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etCoreUrl: EditText
     private lateinit var etWakeWords: EditText
     private lateinit var etMemberName: EditText
+    private lateinit var spTtsVoice: Spinner
+    private lateinit var spTtsRate: Spinner
     private lateinit var btnToggle: Button
     private lateinit var btnWakeScreen: Button
     private lateinit var btnPureListen: Button
@@ -50,6 +57,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPolStrict: Button
     private lateinit var btnPolIdentify: Button
     private lateinit var profileListBox: LinearLayout
+
+    private var suppressSpinnerSync = false
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -85,12 +94,6 @@ class MainActivity : AppCompatActivity() {
         setStroke(dp(1), stroke)
     }
 
-    /**
-     * 智能防黑屏跳转中枢：
-     *   - 若检测到浏览器近期已打开 Desk Core（如 Via 全屏常驻），直接用 LAUNCHER Intent 把浏览器任务切回前台，
-     *     彻底绕开 Via Trampoline 在全屏状态下新建重复标签触发的黑色遮罩 Bug；
-     *   - 若尚未打开中枢（或用户长按强制打开），使用独立 NEW_TASK + EXTRA_APPLICATION_ID 打开地址。
-     */
     private fun openDeskCoreSmart(forceReloadUrl: Boolean) {
         val url = etCoreUrl.text.toString().trim().ifEmpty { VoiceWakeService.DEFAULT_CORE_URL }.trimEnd('/')
         if (forceReloadUrl) {
@@ -153,6 +156,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun makeDarkAdapter(labels: List<String>): ArrayAdapter<String> {
+        return object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, labels) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (super.getView(position, convertView, parent) as TextView)
+                tv.setTextColor(Color.parseColor("#f1f5f9"))
+                tv.textSize = 13f
+                tv.setPadding(dp(8), dp(6), dp(8), dp(6))
+                return tv
+            }
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (super.getDropDownView(position, convertView, parent) as TextView)
+                tv.setBackgroundColor(Color.parseColor("#0f1b33"))
+                tv.setTextColor(Color.parseColor("#e2e8f0"))
+                tv.textSize = 13.5f
+                tv.setPadding(dp(12), dp(10), dp(12), dp(10))
+                return tv
+            }
+        }
+    }
+
     private fun buildLayout() {
         val pageScroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#070c17"))
@@ -165,7 +189,7 @@ class MainActivity : AppCompatActivity() {
         pageScroll.addView(root)
 
         val title = TextView(this).apply {
-            text = "🎙️ 小七语音 · 离线唤醒 & 声纹识别控制台"
+            text = "🎙️ 小七语音 · 双语离线唤醒 & 自然神经音色控制台"
             setTextColor(Color.parseColor("#f0f9ff"))
             textSize = 18.5f
             setPadding(0, 0, 0, dp(6))
@@ -201,7 +225,7 @@ class MainActivity : AppCompatActivity() {
         val btnInterrupt = makeBtn("⏹ 打断", "#dc2626") {
             startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_INTERRUPT })
         }
-        val btnSpeak = makeBtn("🔊 测试语音", "#10b981") {
+        val btnSpeak = makeBtn("🔊 试听音色", "#10b981") {
             startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_SPEAK_TEST })
         }
         val btnOpenCore = makeBtn("🖥️ 打开中枢", "#334155") {
@@ -224,14 +248,14 @@ class MainActivity : AppCompatActivity() {
 
         val sp = getSharedPreferences(VoiceWakeService.PREFS_NAME, MODE_PRIVATE)
 
-        // ==================== 自定义唤醒词卡片 ====================
+        // ==================== 自定义双语唤醒词卡片 ====================
         val kwCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg(Color.parseColor("#0d172c"), Color.parseColor("#2a4a78"))
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         kwCard.addView(TextView(this).apply {
-            text = "🎯 自定义双语离线唤醒词（原生支持中文与 Gemini/Jarvis/Claude 等英文名；口音不准时点「校准发音」）"
+            text = "🎯 中英双引擎离线唤醒词（中文 + 独立纯英文 BPE 引擎，原生支持 Gemini / Hey Gemini / Jarvis / Claude）"
             setTextColor(Color.parseColor("#7dd3fc"))
             textSize = 13.5f
             setPadding(0, 0, 0, dp(4))
@@ -242,7 +266,7 @@ class MainActivity : AppCompatActivity() {
         }
         etWakeWords = EditText(this).apply {
             setText(sp.getString(VoiceWakeService.KEY_WAKE_WORDS, VoiceWakeService.DEFAULT_WAKE_WORDS))
-            hint = "如：小七小七, 你好小七, Gemini"
+            hint = "如：小七小七, 你好小七, Gemini, Hey Gemini"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748b"))
             textSize = 13.5f
@@ -325,6 +349,66 @@ class MainActivity : AppCompatActivity() {
         root.addView(kwCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
+
+        // ==================== 自然神经语音音色卡片 (Edge-TTS 24kHz) ====================
+        val ttsCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg(Color.parseColor("#0f172e"), Color.parseColor("#3b4f8c"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        ttsCard.addView(TextView(this).apply {
+            text = "🔊 语音播报音色（微软 Edge 24kHz 自然神经语音 · 免费免 Key · 断网自动回退离线 VITS）"
+            setTextColor(Color.parseColor("#a5b4fc"))
+            textSize = 13.5f
+            setPadding(0, 0, 0, dp(6))
+        })
+        val ttsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        spTtsVoice = Spinner(this).apply {
+            background = cardBg(Color.parseColor("#162344"), Color.parseColor("#3b5284"))
+            adapter = makeDarkAdapter(VoiceWakeService.TTS_VOICE_OPTIONS.map { it.second })
+        }
+        spTtsRate = Spinner(this).apply {
+            background = cardBg(Color.parseColor("#162344"), Color.parseColor("#3b5284"))
+            adapter = makeDarkAdapter(VoiceWakeService.TTS_RATE_OPTIONS.map { it.second })
+        }
+        val btnTestVoiceNow = makeBtn("🔊 试听", "#4f46e5") {
+            startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_SPEAK_TEST })
+        }
+        ttsRow.addView(spTtsVoice, LinearLayout.LayoutParams(0, dp(38), 2.2f))
+        ttsRow.addView(spTtsRate, LinearLayout.LayoutParams(0, dp(38), 1.0f).apply { leftMargin = dp(8) })
+        ttsRow.addView(btnTestVoiceNow, LinearLayout.LayoutParams(dp(84), dp(38)).apply { leftMargin = dp(8) })
+        ttsCard.addView(ttsRow)
+        root.addView(ttsCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        syncSpinnersFromPrefs()
+        val onTtsItemSelected = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressSpinnerSync) return
+                val chosenVoice = VoiceWakeService.TTS_VOICE_OPTIONS.getOrNull(spTtsVoice.selectedItemPosition)?.first
+                    ?: VoiceWakeService.DEFAULT_TTS_VOICE
+                val chosenRate = VoiceWakeService.TTS_RATE_OPTIONS.getOrNull(spTtsRate.selectedItemPosition)?.first
+                    ?: VoiceWakeService.DEFAULT_TTS_RATE
+                val editor = sp.edit().putString(VoiceWakeService.KEY_TTS_RATE, chosenRate)
+                if (chosenVoice == "offline") {
+                    editor.putString(VoiceWakeService.KEY_TTS_PROVIDER, "offline")
+                } else {
+                    editor.putString(VoiceWakeService.KEY_TTS_PROVIDER, "edge")
+                    editor.putString(VoiceWakeService.KEY_TTS_VOICE, chosenVoice)
+                }
+                editor.apply()
+                startService(Intent(this@MainActivity, VoiceWakeService::class.java).apply {
+                    action = VoiceWakeService.ACTION_SYNC_TTS
+                })
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        spTtsVoice.onItemSelectedListener = onTtsItemSelected
+        spTtsRate.onItemSelectedListener = onTtsItemSelected
 
         // ==================== 声纹识别与纯净听写卡片 ====================
         val vpCard = LinearLayout(this).apply {
@@ -485,6 +569,20 @@ class MainActivity : AppCompatActivity() {
         setContentView(pageScroll)
     }
 
+    private fun syncSpinnersFromPrefs() {
+        val sp = getSharedPreferences(VoiceWakeService.PREFS_NAME, MODE_PRIVATE)
+        val provider = sp.getString(VoiceWakeService.KEY_TTS_PROVIDER, VoiceWakeService.DEFAULT_TTS_PROVIDER)
+        val curVoice = if (provider == "offline") "offline"
+            else (sp.getString(VoiceWakeService.KEY_TTS_VOICE, VoiceWakeService.DEFAULT_TTS_VOICE) ?: VoiceWakeService.DEFAULT_TTS_VOICE)
+        val curRate = sp.getString(VoiceWakeService.KEY_TTS_RATE, VoiceWakeService.DEFAULT_TTS_RATE) ?: VoiceWakeService.DEFAULT_TTS_RATE
+        val vIdx = VoiceWakeService.TTS_VOICE_OPTIONS.indexOfFirst { it.first == curVoice }.coerceAtLeast(0)
+        val rIdx = VoiceWakeService.TTS_RATE_OPTIONS.indexOfFirst { it.first == curRate }.coerceAtLeast(2)
+        suppressSpinnerSync = true
+        if (spTtsVoice.selectedItemPosition != vIdx) spTtsVoice.setSelection(vIdx, false)
+        if (spTtsRate.selectedItemPosition != rIdx) spTtsRate.setSelection(rIdx, false)
+        spTtsVoice.post { suppressSpinnerSync = false }
+    }
+
     private fun startEnroll(name: String, role: String) {
         val i = Intent(this, VoiceWakeService::class.java).apply {
             action = VoiceWakeService.ACTION_ENROLL_START
@@ -623,6 +721,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             tvLearnedHint.visibility = View.GONE
         }
+        syncSpinnersFromPrefs()
         refreshProfiles()
         refreshPolicyButtons()
         tvLogs.text = if (VoiceWakeService.logs.isEmpty()) "等待语音事件..." else VoiceWakeService.logs.joinToString("\n")

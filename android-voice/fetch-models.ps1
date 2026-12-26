@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $tmp = Join-Path $env:TEMP 'desk-voice-models'
 $mod = Join-Path $tmp 'extracted'
-New-Item -ItemType Directory -Force -Path $tmp, $mod, "$root\app\libs", "$root\app\src\main\assets\models\kws", "$root\app\src\main\assets\models\vad", "$root\app\src\main\assets\models\speaker", "$root\app\src\main\assets\models\asr", "$root\app\src\main\assets\models\tts" | Out-Null
+New-Item -ItemType Directory -Force -Path $tmp, $mod, "$root\app\libs", "$root\app\src\main\assets\models\kws", "$root\app\src\main\assets\models\kws_en", "$root\app\src\main\assets\models\vad", "$root\app\src\main\assets\models\speaker", "$root\app\src\main\assets\models\asr", "$root\app\src\main\assets\models\tts" | Out-Null
 
 $curlExtra = @()
 if ($Proxy) { $curlExtra = @('--proxy', $Proxy) }
@@ -15,6 +15,7 @@ if ($Proxy) { $curlExtra = @('--proxy', $Proxy) }
 $downloads = @(
     @{ name = 'sherpa-onnx-2.0.4.aar'; url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar' },
     @{ name = 'kws-zh-en-3M.tar.bz2'; url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2' },
+    @{ name = 'kws-gigaspeech-3.3M.tar.bz2'; url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2' },
     @{ name = 'silero_vad.int8.onnx'; url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.int8.onnx' },
     @{ name = '3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx'; url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx' },
     @{ name = 'paraformer-zh-small.tar.bz2'; url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2' },
@@ -30,6 +31,7 @@ foreach ($d in $downloads) {
 }
 
 tar.exe -xjf "$tmp\kws-zh-en-3M.tar.bz2" -C $mod
+tar.exe -xjf "$tmp\kws-gigaspeech-3.3M.tar.bz2" -C $mod
 tar.exe -xjf "$tmp\paraformer-zh-small.tar.bz2" -C $mod
 tar.exe -xjf "$tmp\vits-zh-aishell3.tar.bz2" -C $mod
 
@@ -40,6 +42,11 @@ Copy-Item "$kws\decoder-epoch-13-avg-2-chunk-16-left-64.onnx" "$root\app\src\mai
 Copy-Item "$kws\joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx" "$root\app\src\main\assets\models\kws\joiner.onnx" -Force
 Copy-Item "$kws\tokens.txt" "$root\app\src\main\assets\models\kws\tokens.txt" -Force
 Copy-Item "$kws\en.phone" "$root\app\src\main\assets\models\kws\en.phone" -Force
+$kwsEn = "$mod\sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+Copy-Item "$kwsEn\encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" "$root\app\src\main\assets\models\kws_en\encoder.onnx" -Force
+Copy-Item "$kwsEn\decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" "$root\app\src\main\assets\models\kws_en\decoder.onnx" -Force
+Copy-Item "$kwsEn\joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx" "$root\app\src\main\assets\models\kws_en\joiner.onnx" -Force
+Copy-Item "$kwsEn\tokens.txt" "$root\app\src\main\assets\models\kws_en\tokens.txt" -Force
 Copy-Item "$tmp\silero_vad.int8.onnx" "$root\app\src\main\assets\models\vad\silero_vad.int8.onnx" -Force
 Copy-Item "$tmp\3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx" "$root\app\src\main\assets\models\speaker\campplus.onnx" -Force
 $asr = "$mod\sherpa-onnx-paraformer-zh-small-2024-03-09"

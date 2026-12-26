@@ -238,6 +238,62 @@
   };
 
   let cachedGoModels = [];
+  let cachedTtsVoices = [];
+  let previewAudioEl = null;
+
+  function populateTtsVoiceSelect(voices, currentVoice) {
+    const sel = el('coreTtsVoice');
+    if (!sel) return;
+    const list = Array.isArray(voices) && voices.length ? voices : [];
+    const target = String(currentVoice || 'zh-CN-XiaoxiaoNeural').trim();
+    sel.innerHTML = '';
+    for (const v of list) {
+      const opt = document.createElement('option');
+      opt.value = v.id;
+      opt.textContent = v.name || v.id;
+      if (v.id === target) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  }
+
+  window.loadEdgeTtsVoices = async function (currentVoice) {
+    try {
+      if (!cachedTtsVoices.length) {
+        const r = await fetch('./api/tts/voices', { cache: 'no-store' });
+        const d = await r.json();
+        if (d && Array.isArray(d.voices)) cachedTtsVoices = d.voices;
+      }
+      if (cachedTtsVoices.length) populateTtsVoiceSelect(cachedTtsVoices, currentVoice);
+    } catch (_) {}
+  };
+
+  window.previewEdgeTtsVoice = async function () {
+    const btn = el('btnPreviewTts');
+    const voice = el('coreTtsVoice') ? el('coreTtsVoice').value : 'zh-CN-XiaoxiaoNeural';
+    const rate = el('coreTtsRate') ? el('coreTtsRate').value : '+5%';
+    if (btn) btn.textContent = '⏳ 合成中...';
+    try {
+      if (previewAudioEl) { previewAudioEl.pause(); previewAudioEl = null; }
+      const q = new URLSearchParams({
+        text: '你好呀，我是小七，现在是微软自然神经音色试听效果，听起来是不是顺滑多了？',
+        voice,
+        rate
+      });
+      const res = await fetch('./api/tts/synthesize?' + q.toString(), { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = new Audio(url);
+      previewAudioEl = a;
+      a.onended = () => URL.revokeObjectURL(url);
+      await a.play();
+      if (typeof showToast === 'function') showToast('🔊 正在试听：' + voice);
+    } catch (e) {
+      if (typeof showToast === 'function') showToast('❌ 试听失败：' + (e && e.message ? e.message : '请检查网络'));
+    } finally {
+      if (btn) btn.textContent = '🔊 试听';
+    }
+  };
 
   function populateGoModelSelect(models, currentId) {
     const sel = el('coreGoModelSel');
@@ -389,6 +445,10 @@
           el('coreCloudKeyBadge').textContent = ai.hasCloudKey ? `已保存 (${ai.cloudKeyMask || '****'})` : '未配置';
           el('coreCloudKeyBadge').classList.toggle('ok', !!ai.hasCloudKey);
         }
+        const tts = d.tts || {};
+        if (el('coreTtsProvider')) el('coreTtsProvider').value = tts.provider || 'edge';
+        if (el('coreTtsRate')) el('coreTtsRate').value = tts.edgeRate || '+5%';
+        window.loadEdgeTtsVoices(tts.edgeVoice || 'zh-CN-XiaoxiaoNeural');
         window.onCoreAiProviderChange();
         window.refreshOpenCodeGoModels(false);
       }
@@ -421,6 +481,11 @@
         cloudApiBase: el('coreCloudBase') ? el('coreCloudBase').value.trim() : '',
         cloudModel: el('coreCloudModel') ? el('coreCloudModel').value.trim() : '',
         voiceprintPolicy: el('coreVpPolicy') ? el('coreVpPolicy').value : 'tiered'
+      },
+      tts: {
+        provider: el('coreTtsProvider') ? el('coreTtsProvider').value : 'edge',
+        edgeVoice: el('coreTtsVoice') ? el('coreTtsVoice').value : 'zh-CN-XiaoxiaoNeural',
+        edgeRate: el('coreTtsRate') ? el('coreTtsRate').value : '+5%'
       }
     };
     if (goKeyVal) payload.aiRouter.opencodeGoApiKey = goKeyVal;

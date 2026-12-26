@@ -23,6 +23,7 @@ import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -39,9 +40,9 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * 24 小时后台离线唤醒 + 离线声纹纯净听写 + 中英双语唤醒词热更新与声学校准前台服务
- * 低功耗设计：安静环境下仅做极轻量 RMS 能量门限监测 + 环形预缓冲；检测到声音才唤醒单线程 KWS
- * 抗干扰设计：开启「仅听已录入声纹」后，聆听阶段使用实时 CAM++ 早停 + 滑动窗口声纹提纯，自动剔除旁人说话与外放视频人声
+ * 24 小时后台离线双引擎唤醒 + 离线声纹纯净听写 + 微软 Edge 24kHz 自然神经语音（断网自动兜底离线 VITS）前台服务
+ *   - 中文/混合唤醒词 -> zh-en-3M 引擎
+ *   - 英文唤醒词（Gemini / Hey Gemini / Jarvis / Claude / DeepSeek 等）-> 专用纯英文 GigaSpeech BPE 引擎（0 重音/声调冲突）
  */
 class VoiceWakeService : Service() {
 
@@ -58,6 +59,7 @@ class VoiceWakeService : Service() {
         const val ACTION_ENROLL_START = "com.deskcore.voice.ENROLL_START"
         const val ACTION_ENROLL_CANCEL = "com.deskcore.voice.ENROLL_CANCEL"
         const val ACTION_SYNC_POLICY = "com.deskcore.voice.SYNC_POLICY"
+        const val ACTION_SYNC_TTS = "com.deskcore.voice.SYNC_TTS"
         const val ACTION_UPDATE_KEYWORDS = "com.deskcore.voice.UPDATE_KEYWORDS"
         const val ACTION_CALIBRATE_WAKE_WORD = "com.deskcore.voice.CALIBRATE_WAKE_WORD"
         const val ACTION_CLEAR_LEARNED_KW = "com.deskcore.voice.CLEAR_LEARNED_KW"
@@ -74,18 +76,54 @@ class VoiceWakeService : Service() {
         const val KEY_CORE_URL = "core_url"
         const val KEY_THRESHOLD = "kws_threshold"
         const val KEY_SPEAKER_ID = "tts_speaker_id"
+        const val KEY_TTS_PROVIDER = "tts_provider"
+        const val KEY_TTS_VOICE = "tts_edge_voice"
+        const val KEY_TTS_RATE = "tts_edge_rate"
         const val KEY_VP_THRESHOLD = "vp_threshold"
         const val KEY_VP_POLICY = "vp_policy"
         const val KEY_VP_PURE_LISTEN = "vp_pure_listen"
         const val KEY_WAKE_WORDS = "wake_words_raw"
         const val KEY_WAKE_SCREEN = "wake_screen_on_kws"
         const val KEY_LEARNED_KW_RULES = "learned_kw_rules_json"
+
         const val DEFAULT_CORE_URL = "http://127.0.0.1:8890"
+        const val DEFAULT_TTS_PROVIDER = "edge"
+        const val DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
+        const val DEFAULT_TTS_RATE = "+5%"
         const val DEFAULT_VP_THRESHOLD = 0.55f
         const val DEFAULT_VP_POLICY = "tiered"
         const val DEFAULT_WAKE_WORDS = "小七小七, 你好小七"
 
-        private const val RMS_ENERGY_GATE = 0.0065f
+        val TTS_VOICE_OPTIONS: List<Pair<String, String>> = listOf(
+            "zh-CN-XiaoxiaoNeural" to "✨ 晓晓（温柔自然 · 推荐女声）",
+            "zh-CN-XiaoyiNeural" to "🎀 晓伊（活泼甜美 · 少女音）",
+            "zh-CN-YunxiNeural" to "🎧 云希（阳光少年 · B站热门男声）",
+            "zh-CN-YunjianNeural" to "🎙️ 云健（磁性沉稳 · 解说男声）",
+            "zh-CN-YunyangNeural" to "📻 云扬（清晰干练 · 专业播音）",
+            "zh-CN-YunxiaNeural" to "🌟 云夏（软萌少年音）",
+            "zh-CN-liaoning-XiaobeiNeural" to "😄 晓北（东北话 · 幽默女声）",
+            "zh-CN-shaanxi-XiaoniNeural" to "🌿 晓妮（陕西话 · 爽朗女声）",
+            "zh-TW-HsiaoChenNeural" to "🧋 晓臻（台湾甜美软糯女声）",
+            "zh-TW-HsiaoYuNeural" to "🌸 晓雨（台湾温柔知性女声）",
+            "zh-TW-YunJheNeural" to "☁️ 云哲（台湾温暖男声）",
+            "zh-HK-HiuMaanNeural" to "🇭🇰 晓曼（粤语自然女声）",
+            "zh-HK-WanLungNeural" to "🇭🇰 云龙（粤语清晰男声）",
+            "en-US-EmmaMultilingualNeural" to "🌍 Emma（中英双语自然女声）",
+            "en-US-AndrewMultilingualNeural" to "🌍 Andrew（中英双语自然男声）",
+            "ja-JP-NanamiNeural" to "🇯🇵 Nanami（日语元气女声）",
+            "offline" to "📴 仅使用平板本地离线 VITS"
+        )
+
+        val TTS_RATE_OPTIONS: List<Pair<String, String>> = listOf(
+            "-10%" to "舒缓 (-10%)",
+            "+0%" to "标准 (+0%)",
+            "+5%" to "轻快 (+5%)",
+            "+15%" to "干脆 (+15%)",
+            "+25%" to "极速 (+25%)"
+        )
+
+        // 稍微放宽能量门限，确保 30~60cm 轻声念英文辅音起头（J/G/K/C/S）也能完整进入预缓冲
+        private const val RMS_ENERGY_GATE = 0.0035f
         private const val GATE_HANGOVER_MS = 2200L
 
         @Volatile
@@ -145,16 +183,16 @@ class VoiceWakeService : Service() {
             return map
         }
 
-        fun saveLearnedRule(context: Context, wakeWord: String, tokenSeq: String) {
+        fun saveLearnedRule(context: Context, wakeWord: String, prefixedTokenSeq: String) {
             val key = wakeWord.trim()
-            val seq = tokenSeq.trim()
+            val seq = prefixedTokenSeq.trim()
             if (key.isEmpty() || seq.isEmpty()) return
             val map = loadLearnedRules(context)
             val existingKey = map.keys.firstOrNull { it.equals(key, ignoreCase = true) } ?: key
             val list = map.getOrPut(existingKey) { mutableListOf() }
             list.removeAll { it == seq }
             list.add(0, seq)
-            while (list.size > 3) list.removeAt(list.size - 1)
+            while (list.size > 6) list.removeAt(list.size - 1)
             val obj = JSONObject()
             for ((k, v) in map) {
                 val arr = JSONArray()
@@ -221,15 +259,17 @@ class VoiceWakeService : Service() {
                 return START_STICKY
             }
             ACTION_SPEAK_TEST -> {
-                val txt = intent.getStringExtra(EXTRA_TEXT) ?: "你好呀，我是小七，离线语音唤醒与声纹识别已经准备就绪。"
+                val txt = intent.getStringExtra(EXTRA_TEXT)
+                    ?: "你好呀，我是小七，现在已经切换成微软自然神经音色，听起来是不是流畅很多啦？"
                 Thread {
                     val eng = engine
                     if (eng != null && eng.isReady) {
+                        interruptRequested.set(false)
                         eng.resetSpeechCancel()
-                        addLog("🔊 测试播报：$txt")
-                        eng.speakBlocking(txt, getSpeakerId())
+                        addLog("🔊 试听音色（${getTtsLabelShort()}）：$txt")
+                        speakSmart(txt, eng)
                     } else {
-                        addLog("⚠️ 离线引擎尚未就绪，请先启动监听")
+                        addLog("⚠️ 语音引擎尚未就绪，请先启动监听")
                     }
                 }.start()
                 return START_STICKY
@@ -276,6 +316,10 @@ class VoiceWakeService : Service() {
                 }
                 return START_STICKY
             }
+            ACTION_SYNC_TTS -> {
+                Thread { pushTtsToCore() }.start()
+                return START_STICKY
+            }
             ACTION_UPDATE_KEYWORDS -> {
                 val raw = (intent.getStringExtra(EXTRA_KEYWORDS) ?: getRawWakeWords()).trim()
                     .ifEmpty { DEFAULT_WAKE_WORDS }
@@ -297,7 +341,7 @@ class VoiceWakeService : Service() {
                 }
                 enrollCancel.set(false)
                 pendingCalibrateWord.set(target)
-                addLog("🎯 准备声学校准唤醒词：「$target」")
+                addLog("🎯 准备双引擎声学校准唤醒词：「$target」")
                 return START_STICKY
             }
             ACTION_CLEAR_LEARNED_KW -> {
@@ -315,7 +359,7 @@ class VoiceWakeService : Service() {
             return START_NOT_STICKY
         }
 
-        startForegroundCompat("正在加载小七离线语音与声纹模型...")
+        startForegroundCompat("正在加载小七双语唤醒与声纹模型...")
         if (!running) {
             startLoop()
         }
@@ -326,7 +370,6 @@ class VoiceWakeService : Service() {
         val items = rawInput.split(Regex("[\r\n,，;；/]+"))
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.contains("@") }
-        // 优先挑出包含英文字母的最后一个唤醒词（如 Gemini），否则取最后一个词
         val enItem = items.lastOrNull { it.any { c -> c in 'a'..'z' || c in 'A'..'Z' } }
         return enItem ?: items.lastOrNull() ?: "小七小七"
     }
@@ -336,20 +379,21 @@ class VoiceWakeService : Service() {
         try {
             val learned = loadLearnedRules(this)
             val res = conv.convertUserInput(raw, learned)
-            if (res.keywordsFileContent.isBlank()) {
-                addLog("❌ 未解析出有效唤醒词，请至少输入 2 个汉字或英文词")
+            if (res.zhKeywordsFileContent.isBlank() && res.enKeywordsFileContent.isBlank()) {
+                addLog("❌ 未解析出有效唤醒词，请至少输入 2 个汉字或完整英文词")
                 return
             }
             activeWakeWordsDisplay = res.activeDisplayWords.joinToString(" / ")
             for (w in res.warnings) addLog("⚠️ $w")
             val eng = engine
             if (eng != null && eng.isReady) {
-                eng.reloadKeywords(res.keywordsFileContent, getKwsThreshold())
+                eng.reloadKeywords(res.zhKeywordsFileContent, res.enKeywordsFileContent, getKwsThreshold())
                 val cnt = VoiceprintStore.loadAll(this).size
                 updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
                 updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
-                addLog("🎯 唤醒词已热更新生效：$activeWakeWordsDisplay（共 ${res.totalRulesCount} 组双语音素规则）")
-                Log.i(TAG, "Active KWS rules (${res.totalRulesCount}): ${res.keywordsFileContent.lines().joinToString(" | ")}")
+                addLog("🎯 双引擎唤醒词已热生效：$activeWakeWordsDisplay（中文 ${res.zhRulesCount} 组 + 英文BPE ${res.enRulesCount} 组）")
+                Log.i(TAG, "Active ZH KWS (${res.zhRulesCount}): ${res.zhKeywordsFileContent.lines().joinToString(" | ")}")
+                Log.i(TAG, "Active EN BPE KWS (${res.enRulesCount}): ${res.enKeywordsFileContent.lines().joinToString(" | ")}")
             } else {
                 addLog("💾 唤醒词已保存：$activeWakeWordsDisplay（启动监听时自动生效）")
             }
@@ -370,13 +414,32 @@ class VoiceWakeService : Service() {
     }
 
     private fun getWakeScreenEnabled(): Boolean {
-        val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        return sp.getBoolean(KEY_WAKE_SCREEN, true)
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_WAKE_SCREEN, true)
     }
 
     private fun getPureListenEnabled(): Boolean {
-        val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        return sp.getBoolean(KEY_VP_PURE_LISTEN, true)
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_VP_PURE_LISTEN, true)
+    }
+
+    private fun getTtsProvider(): String {
+        val v = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_TTS_PROVIDER, DEFAULT_TTS_PROVIDER)
+        return if (v == "offline") "offline" else "edge"
+    }
+
+    private fun getTtsVoice(): String {
+        return (getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_TTS_VOICE, DEFAULT_TTS_VOICE)
+            ?: DEFAULT_TTS_VOICE).trim().ifEmpty { DEFAULT_TTS_VOICE }
+    }
+
+    private fun getTtsRate(): String {
+        return (getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_TTS_RATE, DEFAULT_TTS_RATE)
+            ?: DEFAULT_TTS_RATE).trim().ifEmpty { DEFAULT_TTS_RATE }
+    }
+
+    private fun getTtsLabelShort(): String {
+        if (getTtsProvider() == "offline") return "离线 VITS"
+        val v = getTtsVoice()
+        return TTS_VOICE_OPTIONS.firstOrNull { it.first == v }?.second?.substringBefore("（")?.trim() ?: v
     }
 
     @Suppress("DEPRECATION")
@@ -416,9 +479,6 @@ class VoiceWakeService : Service() {
         }
     }
 
-    /**
-     * 零 CPU 后台 SSE 订阅：监听网页端点击「⏹ 停止」按钮下发的 cancel 事件，20ms 内掐断本机播报
-     */
     private fun startCancelSseWatcher() {
         cancelSseThread = Thread({
             while (loopActive.get()) {
@@ -468,7 +528,7 @@ class VoiceWakeService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("小七语音 · 24h 离线唤醒与声纹")
+            .setContentTitle("小七语音 · 24h 双语唤醒与自然语音")
             .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
@@ -507,24 +567,21 @@ class VoiceWakeService : Service() {
     }
 
     private fun getKwsThreshold(): Float {
-        val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        return sp.getFloat(KEY_THRESHOLD, 0.22f)
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getFloat(KEY_THRESHOLD, 0.22f)
     }
 
     private fun getVpThreshold(): Float {
-        val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        return sp.getFloat(KEY_VP_THRESHOLD, DEFAULT_VP_THRESHOLD)
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getFloat(KEY_VP_THRESHOLD, DEFAULT_VP_THRESHOLD)
     }
 
     private fun getVoiceprintPolicy(): String {
-        val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val v = sp.getString(KEY_VP_POLICY, DEFAULT_VP_POLICY) ?: DEFAULT_VP_POLICY
+        val v = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_VP_POLICY, DEFAULT_VP_POLICY)
+            ?: DEFAULT_VP_POLICY
         return if (v in listOf("tiered", "strict", "identify")) v else DEFAULT_VP_POLICY
     }
 
     private fun getSpeakerId(): Int {
-        val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        return sp.getInt(KEY_SPEAKER_ID, 10)
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getInt(KEY_SPEAKER_ID, 10)
     }
 
     private fun calcRms(buf: FloatArray, len: Int = buf.size): Float {
@@ -535,6 +592,71 @@ class VoiceWakeService : Service() {
             sum += v * v
         }
         return sqrt(sum / len).toFloat()
+    }
+
+    /**
+     * 智能自然语音播报：优先走微软 Edge 24kHz 神经语音（直连 Desk Core /api/tts/synthesize，支持缓存秒播），
+     * 若断网或超时则 0 感知无缝回退平板本地离线 VITS，绝不失声。
+     */
+    private fun speakSmart(text: String, eng: VoiceEngine?) {
+        if (eng == null || text.isBlank() || interruptRequested.get()) return
+        val provider = getTtsProvider()
+        if (provider == "edge") {
+            val voice = getTtsVoice()
+            val rate = getTtsRate()
+            val mp3 = fetchEdgeTtsMp3(text, voice, rate)
+            if (interruptRequested.get()) return
+            if (mp3 != null && mp3.size > 256) {
+                val ok = eng.speakMp3Blocking(mp3)
+                if (ok || interruptRequested.get()) return
+            }
+            if (!interruptRequested.get()) {
+                addLog("🫧 Edge 语音暂不可用，已自动回退平板离线音色")
+            }
+        }
+        if (!interruptRequested.get()) {
+            eng.speakBlocking(text, getSpeakerId())
+        }
+    }
+
+    private fun fetchEdgeTtsMp3(text: String, voice: String, rate: String): ByteArray? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("${getCoreUrl()}/api/tts/synthesize").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 2500
+                readTimeout = 8000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            activeHttpConn = conn
+            val payload = JSONObject().apply {
+                put("text", text)
+                put("voice", voice)
+                put("rate", rate)
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
+            if (conn.responseCode in 200..299) {
+                val baos = ByteArrayOutputStream(32768)
+                conn.inputStream.use { inp ->
+                    val buf = ByteArray(8192)
+                    while (!interruptRequested.get()) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        baos.write(buf, 0, n)
+                    }
+                }
+                if (interruptRequested.get()) null else baos.toByteArray()
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "fetchEdgeTtsMp3 failed: ${e.message}")
+            null
+        } finally {
+            if (activeHttpConn === conn) activeHttpConn = null
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
     }
 
     private fun startLoop() {
@@ -557,8 +679,9 @@ class VoiceWakeService : Service() {
                 if (kwRes.activeDisplayWords.isNotEmpty()) {
                     activeWakeWordsDisplay = kwRes.activeDisplayWords.joinToString(" / ")
                 }
-                Log.i(TAG, "Init KWS rules (${kwRes.totalRulesCount}): ${kwRes.keywordsFileContent.lines().joinToString(" | ")}")
-                eng.initAll(kwRes.keywordsFileContent, getKwsThreshold()) { step ->
+                Log.i(TAG, "Init ZH KWS (${kwRes.zhRulesCount}): ${kwRes.zhKeywordsFileContent.lines().joinToString(" | ")}")
+                Log.i(TAG, "Init EN BPE KWS (${kwRes.enRulesCount}): ${kwRes.enKeywordsFileContent.lines().joinToString(" | ")}")
+                eng.initAll(kwRes.zhKeywordsFileContent, kwRes.enKeywordsFileContent, getKwsThreshold()) { step ->
                     updateState(step)
                     updateNotification(step)
                     addLog("⚙️ $step")
@@ -573,6 +696,7 @@ class VoiceWakeService : Service() {
             }
 
             syncPolicyFromCore()
+            syncTtsFromCore()
             startCancelSseWatcher()
 
             val sr = VoiceEngine.SAMPLE_RATE
@@ -612,11 +736,10 @@ class VoiceWakeService : Service() {
             val profCount = VoiceprintStore.loadAll(this).size
             updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (profCount > 0) " · 声纹已启用($profCount)" else ""}")
             updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
-            addLog("🟢 已开启 24h 低功耗离线监听（唤醒词：$activeWakeWordsDisplay，已录声纹：$profCount）")
+            addLog("🟢 已开启 24h 双语监听（唤醒词：$activeWakeWordsDisplay，音色：${getTtsLabelShort()}，已录声纹：$profCount）")
 
             try {
                 while (loopActive.get()) {
-                    // 优先处理声纹录入请求
                     val req = pendingEnroll.getAndSet(null)
                     if (req != null) {
                         runEnrollmentFlow(recorder, eng, req, chunkSamples)
@@ -630,7 +753,6 @@ class VoiceWakeService : Service() {
                         continue
                     }
 
-                    // 优先处理唤醒词声学校准请求
                     val calWord = pendingCalibrateWord.getAndSet(null)
                     if (calWord != null) {
                         runWakeCalibrateFlow(recorder, eng, calWord, chunkSamples)
@@ -665,7 +787,7 @@ class VoiceWakeService : Service() {
                                 kwsActive = true
                                 eng.resetKws()
                                 kwsBatch.clear()
-                                val preRoll = ringFrames.toList().takeLast(16)
+                                val preRoll = ringFrames.toList().takeLast(18)
                                 for (pf in preRoll) {
                                     for (s in pf) kwsBatch.add(s)
                                 }
@@ -703,7 +825,6 @@ class VoiceWakeService : Service() {
                         val pureListen = getPureListenEnabled() && eng.speakerReady && enrolledList.isNotEmpty()
                         val ownerOnlyFilter = (policy == "strict") && enrolledList.any { it.role == "owner" }
 
-                        // 瞬间触发点亮屏幕 + SSE 四边流光聆听动画
                         wakeScreenBriefly()
                         addLog("✨ 唤醒命中：「$detectedKw」${if (pureListen) "（声纹纯净听写中）" else ""}")
                         updateState(if (pureListen) "🎙️ 正在聆听（仅收已录入声纹）..." else "🎙️ 正在聆听指令...")
@@ -715,7 +836,6 @@ class VoiceWakeService : Service() {
                         eng.resetVad()
                         eng.resetKws()
 
-                        // 聆听指令期间按硬件能力尝试开启降噪，减少空调/音箱底噪
                         var nsEffect: NoiseSuppressor? = null
                         try {
                             if (NoiseSuppressor.isAvailable()) {
@@ -854,7 +974,7 @@ class VoiceWakeService : Service() {
     }
 
     /**
-     * 唤醒词声学校准流程：录制用户亲口念一遍的目标唤醒词（如 Gemini），用同一套 KWS 模型反推出真实音素并热加载
+     * 双引擎唤醒词声学校准流程：同步提取中文引擎与纯英文 BPE 引擎的真实音素并热加载
      */
     private fun runWakeCalibrateFlow(
         recorder: AudioRecord,
@@ -876,7 +996,7 @@ class VoiceWakeService : Service() {
             } else {
                 "准备校准唤醒词，听到提示音后，请清晰念一遍${targetWord}。"
             }
-            eng.speakBlocking(speakPrompt, getSpeakerId())
+            speakSmart(speakPrompt, eng)
 
             if (enrollCancel.get()) return
             eng.playChime(true)
@@ -888,25 +1008,38 @@ class VoiceWakeService : Service() {
 
             if (seg == null || seg.size < VoiceEngine.SAMPLE_RATE / 4) {
                 addLog("⚠️ 未检测到清晰人声，唤醒词校准已取消")
-                eng.speakBlocking("没有听清你的声音，请安静一点再试一次。", getSpeakerId())
+                speakSmart("没有听清你的声音，请安静一点再试一次。", eng)
                 return
             }
 
             eng.playChime(false)
-            updateState("🧠 正在提取「$targetWord」真实声学音素...")
-            val tokens = eng.extractKwsTokens(seg)
-            if (tokens.size < 2) {
-                addLog("⚠️ 提取音素过短（${tokens.joinToString(" ")}），请稍微拉长清晰再念一次")
-                eng.speakBlocking("音素有点短，请稍微清晰一点再试一次。", getSpeakerId())
+            updateState("🧠 正在提取「$targetWord」双引擎声学音素...")
+            val learnedSummary = ArrayList<String>()
+            if (hasAscii) {
+                val enToks = eng.extractKwsEnTokens(seg)
+                if (enToks.size >= 2) {
+                    val seq = enToks.joinToString(" ")
+                    saveLearnedRule(this, targetWord, "en:$seq")
+                    learnedSummary.add("英文BPE[$seq]")
+                }
+            }
+            val zhToks = eng.extractKwsTokens(seg)
+            if (zhToks.size >= 2) {
+                val seq = zhToks.joinToString(" ")
+                saveLearnedRule(this, targetWord, "zh:$seq")
+                learnedSummary.add("双语[$seq]")
+            }
+
+            if (learnedSummary.isEmpty()) {
+                addLog("⚠️ 提取音素过短，请稍微清晰拉长再念一次")
+                speakSmart("音素有点短，请稍微清晰一点再试一次。", eng)
                 return
             }
 
-            val seqStr = tokens.joinToString(" ")
-            saveLearnedRule(this, targetWord, seqStr)
             applyKeywordsHotReload(getRawWakeWords())
             val selfHit = eng.verifyKwsHitsSamples(seg)
-            addLog("🎉 已学会你的「$targetWord」发音：$seqStr（回放自测：${if (selfHit != null) "秒命中「$selfHit」✅" else "已载入规则"}）")
-            eng.speakBlocking("发音校准成功，现在直接喊就行啦。", getSpeakerId())
+            addLog("🎉 已双轨学会你的「$targetWord」：${learnedSummary.joinToString(" + ")}（自测：${if (selfHit != null) "秒命中「$selfHit」✅" else "已载入"}）")
+            speakSmart("发音校准成功，现在直接喊就行啦。", eng)
         } catch (e: Exception) {
             addLog("❌ 唤醒词校准异常：${e.message}")
         } finally {
@@ -917,11 +1050,6 @@ class VoiceWakeService : Service() {
         }
     }
 
-    /**
-     * 带实时 CAM++ 声纹门控的指令录制：
-     *   - 若已录声纹说话后紧接着出现视频/旁人说话（无静音停顿），实时 CAM++ 窗口在 1.1s 内发现说话人切换，立即截断不再傻等 8 秒；
-     *   - 若刚唤醒时先撞上一段纯视频/旁人语音，自动丢弃该非录入段，继续等待真正已录入成员开口。
-     */
     private fun recordCommandWithVoiceprintGuard(
         recorder: AudioRecord,
         eng: VoiceEngine,
@@ -945,7 +1073,7 @@ class VoiceWakeService : Service() {
         var enrolledDetected = false
         var lastEnrolledMs = startMs
         var lastCheckSamples = 0
-        val winSamples = sr // 1.0s 实时声纹滑窗
+        val winSamples = sr
         val checkStepSamples = (sr * 0.45f).toInt()
         val realtimeThresh = (vpThreshold - 0.06f).coerceIn(0.42f, 0.72f)
 
@@ -971,7 +1099,6 @@ class VoiceWakeService : Service() {
                 lastSpeechMs = now
             }
 
-            // 实时 CAM++ 声纹监测：每 0.45s 校验最近 1.0s 音频是否为已录入声纹
             if (rawAll.size >= winSamples && rawAll.size - lastCheckSamples >= checkStepSamples) {
                 lastCheckSamples = rawAll.size
                 val startIdx = rawAll.size - winSamples
@@ -983,13 +1110,11 @@ class VoiceWakeService : Service() {
                         enrolledDetected = true
                         lastEnrolledMs = now
                     } else if (enrolledDetected && (now - lastEnrolledMs) >= 1150L) {
-                        // 主人/已录入成员已经说完，后续全是视频或旁人声音 -> 立刻截断停止录音！
                         break
                     }
                 }
             }
 
-            // 若 VAD 切出独立语句：校验是否属于已录入声纹；若只是背景视频抢话，丢弃后继续等主人说
             val seg = eng.popVadSegment()
             if (seg != null && seg.size >= sr / 4) {
                 if (seg.size >= (sr * 6) / 10) {
@@ -998,7 +1123,6 @@ class VoiceWakeService : Service() {
                     if (m.verified || enrolledDetected) {
                         return seg
                     } else {
-                        // 丢弃抢话的非录入语音段，清空缓存继续等待已录入成员开口
                         rawAll.clear()
                         lastCheckSamples = 0
                         speechStarted = false
@@ -1023,11 +1147,6 @@ class VoiceWakeService : Service() {
         return null
     }
 
-    /**
-     * 录音后滑动窗口 CAM++ 声纹精细提纯：
-     *   - 短句（<= 1.35s）整体校验（必要时拼唤醒词辅助）避免切伤短口令（如“下一首”、“静音”）；
-     *   - 较长或混入旁人/视频尾音的片段，用 1.0s 窗口 + 0.32s 步长 + 自适应峰值门槛精准剔除非录入声纹片段。
-     */
     private fun purifyAudioByVoiceprints(
         audio: FloatArray,
         wakeSnippet: FloatArray,
@@ -1040,7 +1159,6 @@ class VoiceWakeService : Service() {
         val n = audio.size
         val origSec = n.toFloat() / sr
 
-        // 短指令（<= 1.35s）不做切片裁剪，直接整段校验（太短时借助刚喊出的唤醒词声纹联合判定）
         if (n <= (sr * 135) / 100) {
             val probe = buildVoiceprintAudio(wakeSnippet, audio)
             val emb = eng.extractSpeakerEmbedding(probe)
@@ -1052,7 +1170,7 @@ class VoiceWakeService : Service() {
             }
         }
 
-        val win = sr // 1.0s
+        val win = sr
         val hop = (sr * 0.32f).toInt()
         data class WinScore(val pos: Int, val end: Int, val score: Float)
         val windows = ArrayList<WinScore>()
@@ -1078,7 +1196,6 @@ class VoiceWakeService : Service() {
 
         val peak = windows.maxOfOrNull { it.score } ?: 0f
         if (peak < vpThreshold) {
-            // 整段兜底复核一次，防止极短有效语音跨窗被稀释
             val wholeEmb = eng.extractSpeakerEmbedding(audio)
             val wholeMatch = VoiceprintStore.matchAgainst(profiles, wholeEmb, vpThreshold, ownerOnly = ownerOnly)
             if (wholeMatch.verified) {
@@ -1089,7 +1206,6 @@ class VoiceWakeService : Service() {
             return PurifyResult(FloatArray(0), rejected, origSec, 0f, filtered = true)
         }
 
-        // 自适应门槛：保底 >= vpThreshold，同时若有高置信度峰值则收紧尾部过渡窗，防止视频声粘连
         val effThresh = max(vpThreshold, min(0.68f, peak - 0.18f))
         val mask = BooleanArray(n)
         for (w in windows) {
@@ -1179,7 +1295,7 @@ class VoiceWakeService : Service() {
             val roleZh = if (req.role == "owner") "主人" else "成员"
             enrollHintText = "正在为「${req.name}」录入声纹，请先保持环境安静（暂停视频/音箱），跟着念 3 句话..."
             updateState("🛡️ 声纹录入中：${req.name} (0/3)")
-            eng.speakBlocking("开始为${req.name}录入声纹，建议先暂停周围视频，一共三句话，听到提示音后自然朗读。", getSpeakerId())
+            speakSmart("开始为${req.name}录入声纹，建议先暂停周围视频，一共三句话，听到提示音后自然朗读。", eng)
 
             var step = 0
             var retries = 0
@@ -1200,10 +1316,10 @@ class VoiceWakeService : Service() {
                 if (seg == null || seg.size < VoiceEngine.SAMPLE_RATE) {
                     retries++
                     addLog("⚠️ 第 ${step + 1} 句声音过短或超时，请再念一次（至少 1 秒）")
-                    eng.speakBlocking("声音有点短，请再念一遍。", getSpeakerId())
+                    speakSmart("声音有点短，请再念一遍。", eng)
                     if (retries >= 4) {
                         addLog("❌ 多次未检测到有效人声，已取消录入")
-                        eng.speakBlocking("未检测到清晰人声，声纹录入已取消。", getSpeakerId())
+                        speakSmart("未检测到清晰人声，声纹录入已取消。", eng)
                         return
                     }
                     continue
@@ -1220,7 +1336,7 @@ class VoiceWakeService : Service() {
                 addLog("✅ 已采集第 ${step + 1}/3 句声纹样本（${"%.1f".format(seg.size.toFloat() / VoiceEngine.SAMPLE_RATE)}秒）")
                 step++
                 if (step < prompts.size) {
-                    eng.speakBlocking("第 $step 句已记录，请念下一句。", getSpeakerId())
+                    speakSmart("第 $step 句已记录，请念下一句。", eng)
                 }
             }
 
@@ -1237,11 +1353,11 @@ class VoiceWakeService : Service() {
                 val pct = (avgConsistency * 100).toInt()
                 VoiceprintStore.upsertProfile(this, req.name, req.role, collected)
                 if (avgConsistency < 0.48f) {
-                    addLog("⚠️ 声纹已录入：「${req.name}」($roleZh)，但 3 句一致性偏低 ($pct%)，建议暂停视频/音箱后重录以获得最佳纯净过滤效果！")
-                    eng.speakBlocking("${req.name}的声纹已录入，但周围环境声偏大，一致性只有百分之 $pct，建议暂停视频后重新录入一次效果会更精准。", getSpeakerId())
+                    addLog("⚠️ 声纹已录入：「${req.name}」($roleZh)，但 3 句一致性偏低 ($pct%)，建议暂停视频/音箱后重录！")
+                    speakSmart("${req.name}的声纹已录入，但周围环境声偏大，一致性只有百分之 $pct，建议暂停视频后重新录入一次。", eng)
                 } else {
                     addLog("🎉 声纹录入完成：「${req.name}」($roleZh)，3 句一致性 $pct%（优质）")
-                    eng.speakBlocking("${req.name}的声纹已经录入完成，以后听指令时我会自动只认你的声音啦。", getSpeakerId())
+                    speakSmart("${req.name}的声纹已经录入完成，以后听指令时我会自动只认你的声音啦。", eng)
                 }
             }
         } catch (e: Exception) {
@@ -1315,6 +1431,7 @@ class VoiceWakeService : Service() {
         speaker: VoiceprintStore.MatchResult?,
         eng: VoiceEngine?
     ) {
+        syncTtsFromCore()
         val res = postAssistantCommand(transcript, wakeWord, speaker)
         if (interruptRequested.get()) {
             postVoiceState("idle", wakeWord, "", "", null)
@@ -1332,8 +1449,8 @@ class VoiceWakeService : Service() {
         val route = res.optString("route", "")
         if (reply.isNotBlank()) {
             addLog("🤖 [$route] $reply")
-            updateState("🔊 播报中：$reply")
-            eng?.speakBlocking(reply, getSpeakerId())
+            updateState("🔊 播报中（${getTtsLabelShort()}）：$reply")
+            speakSmart(reply, eng)
             if (!interruptRequested.get()) {
                 val endWait = System.currentTimeMillis() + 1400L
                 while (System.currentTimeMillis() < endWait && !interruptRequested.get()) {
@@ -1344,6 +1461,51 @@ class VoiceWakeService : Service() {
         } else {
             addLog("⚠️ Desk Core 无回复")
             postVoiceState("idle", wakeWord, "", "", speaker)
+        }
+    }
+
+    private fun syncTtsFromCore() {
+        try {
+            val conn = (URL("${getCoreUrl()}/api/tts/config").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 900
+                readTimeout = 1000
+            }
+            try {
+                if (conn.responseCode in 200..299) {
+                    val txt = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                    val tts = JSONObject(txt).optJSONObject("tts") ?: return
+                    val p = tts.optString("provider", DEFAULT_TTS_PROVIDER)
+                    val v = tts.optString("edgeVoice", DEFAULT_TTS_VOICE)
+                    val r = tts.optString("edgeRate", DEFAULT_TTS_RATE)
+                    val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    val changed = p != getTtsProvider() || v != getTtsVoice() || r != getTtsRate()
+                    if (changed) {
+                        sp.edit()
+                            .putString(KEY_TTS_PROVIDER, if (p == "offline") "offline" else "edge")
+                            .putString(KEY_TTS_VOICE, v)
+                            .putString(KEY_TTS_RATE, r)
+                            .apply()
+                        onStatusChanged?.invoke()
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun pushTtsToCore() {
+        try {
+            val payload = JSONObject().apply {
+                put("provider", getTtsProvider())
+                put("edgeVoice", getTtsVoice())
+                put("edgeRate", getTtsRate())
+            }
+            httpPostJson("${getCoreUrl()}/api/tts/config", payload, 3000)
+            addLog("🔊 语音音色已切换：${getTtsLabelShort()} (${getTtsRate()})")
+        } catch (e: Exception) {
+            addLog("⚠️ 音色已存本地，同步中枢失败：${e.message}")
         }
     }
 
