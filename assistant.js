@@ -30,6 +30,60 @@ const OWNER_ONLY_ACTIONS = new Set([
   'clear-notify'
 ]);
 
+const TERMINAL_ACTIONS = new Set([
+  'display-off',
+  'lock-pc'
+]);
+
+// ==================== 短时多轮对话记忆（3 分钟滑动窗口，最多 5 轮） ====================
+const MEMORY_TTL_MS = 3 * 60 * 1000;
+const MAX_MEMORY_TURNS = 5;
+let conversationHistory = [];
+let lastMemoryTs = 0;
+
+function getActiveHistory(enabled = true) {
+  if (!enabled) return [];
+  const now = Date.now();
+  if (!conversationHistory.length || (now - lastMemoryTs) > MEMORY_TTL_MS) {
+    conversationHistory = [];
+    lastMemoryTs = 0;
+    return [];
+  }
+  return conversationHistory.slice(-MAX_MEMORY_TURNS * 2).map(m => ({ role: m.role, content: m.content }));
+}
+
+function appendHistoryTurn(userText, assistantText, enabled = true) {
+  if (!enabled) return;
+  const u = String(userText || '').trim().slice(0, 260);
+  const a = String(assistantText || '').trim().slice(0, 320);
+  if (!u || !a) return;
+  const now = Date.now();
+  if ((now - lastMemoryTs) > MEMORY_TTL_MS) {
+    conversationHistory = [];
+  }
+  conversationHistory.push({ role: 'user', content: u, ts: now });
+  conversationHistory.push({ role: 'assistant', content: a, ts: now });
+  const maxMsgs = MAX_MEMORY_TURNS * 2;
+  if (conversationHistory.length > maxMsgs) {
+    conversationHistory = conversationHistory.slice(-maxMsgs);
+  }
+  lastMemoryTs = now;
+}
+
+function clearConversationMemory() {
+  conversationHistory = [];
+  lastMemoryTs = 0;
+}
+
+function getMemoryStats() {
+  const active = getActiveHistory(true);
+  return {
+    turns: Math.floor(active.length / 2),
+    lastTs: lastMemoryTs,
+    ttlMs: MEMORY_TTL_MS
+  };
+}
+
 const ACTION_LABELS_ZH = {
   'wol': '台式机远程开机',
   'wol-pc': '台式机远程开机',
@@ -219,6 +273,25 @@ function sanitizeForSpeech(text) {
 }
 
 /**
+ * 中文数字转阿拉伯整数（支持 0~99，如 "二十五"、"半" 除外）
+ */
+function parseCnInt(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return NaN;
+  if (/^\d+$/.test(s)) return parseInt(s, 10);
+  const map = { '零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
+  if (s === '十') return 10;
+  if (s.includes('十')) {
+    const parts = s.split('十');
+    const tens = parts[0] ? (map[parts[0]] || 0) : 1;
+    const ones = parts[1] ? (map[parts[1]] || 0) : 0;
+    return tens * 10 + ones;
+  }
+  if (s.length === 1 && map[s] !== undefined) return map[s];
+  return NaN;
+}
+
+/**
  * 解析中文或阿拉伯数字分钟数（如 "二十分钟"、"25分钟"、"半小时"）
  */
 function parseMinutesFromText(text) {
@@ -226,18 +299,128 @@ function parseMinutesFromText(text) {
   if (/半小时|半个小时/.test(s)) return 30;
   const mNum = s.match(/(\d{1,3})\s*(?:分钟|分)/);
   if (mNum) return Math.max(1, Math.min(180, parseInt(mNum[1], 10)));
-  const cnMap = { '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10 };
   const mCn = s.match(/([一二两三四五六七八九十]{1,3})\s*(?:分钟|分)/);
   if (mCn) {
-    const w = mCn[1];
-    if (w.length === 1) return cnMap[w] || 25;
-    if (w === '十五') return 15;
-    if (w === '二十') return 20;
-    if (w === '二十五') return 25;
-    if (w === '三十') return 30;
-    if (w === '四十五') return 45;
+    const v = parseCnInt(mCn[1]);
+    if (Number.isFinite(v) && v >= 1) return Math.max(1, Math.min(180, v));
   }
   return 25;
+}
+
+/**
+ * 格式化提醒时间为自然口语中文（如 "今天 22:30" / "明天 08:00" / "15 分钟后"）
+ */
+function formatReminderTimeZh(triggerAt, nowMs = Date.now()) {
+  const d = new Date(triggerAt);
+  const now = new Date(nowMs);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = d.getSeconds();
+  const diffSec = Math.max(0, Math.round((triggerAt - nowMs) / 1000));
+  if (diffSec < 90) return `${Math.max(1, diffSec)} 秒后 (${hh}:${mm}:${String(ss).padStart(2, '0')})`;
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  const tmr = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const isTmr = d.getFullYear() === tmr.getFullYear() && d.getMonth() === tmr.getMonth() && d.getDate() === tmr.getDate();
+  const dayPrefix = sameDay ? '今天' : (isTmr ? '明天' : `${d.getMonth() + 1}月${d.getDate()}日`);
+  return `${dayPrefix} ${hh}:${mm}`;
+}
+
+/**
+ * 解析自然语言定时提醒（快车道）：
+ * 支持："10分钟后提醒我拿外卖" / "半小时后叫我喝水" / "30秒后测试提醒" /
+ *       "晚上10点半提醒我睡觉" / "明天早上8点15提醒我开会" / "一小时二十分钟后提醒我关火"
+ */
+function parseReminderFromText(rawText) {
+  const text = String(rawText || '').trim();
+  if (!/(提醒|叫我|喊我|闹钟)/.test(text)) return null;
+  if (/(取消|删除|清空|查看|有什么|有哪些|看看|列表)/.test(text)) return null;
+
+  const now = new Date();
+  let triggerAt = 0;
+  let content = '';
+  const numPat = '(\\d{1,3}|[零〇一二两三四五六七八九十]{1,3})';
+
+  // 1) 优先匹配绝对时间：[明天/后天][早上/上午/中午/下午/晚上/凌晨] H点[半/M分] 提醒我 XXX（防止 "8点15分提醒" 被误判为相对 15 分钟）
+  const reAbs = new RegExp(
+    `(明天|明日|后天|今天|今晚)?\\s*(凌晨|早上|上午|中午|下午|傍晚|晚上|夜里)?\\s*${numPat}\\s*(?:点|:|：)\\s*(半|整|${numPat}\\s*(?:分)?)?\\s*(?:帮我|请)?(?:提醒我?|叫我|喊我|设个闹钟|定个闹钟)(.*)$`
+  );
+  const ma = text.match(reAbs);
+  if (ma) {
+    const dayWord = ma[1] || '';
+    const period = ma[2] || '';
+    let hour = parseCnInt(ma[3]);
+    let minute = 0;
+    const minRaw = (ma[4] || '').trim();
+    if (minRaw === '半') minute = 30;
+    else if (ma[5]) {
+      const mv = parseCnInt(ma[5]);
+      if (Number.isFinite(mv)) minute = mv;
+    }
+    if (Number.isFinite(hour) && hour >= 0 && hour <= 24 && minute >= 0 && minute <= 59) {
+      if ((period === '下午' || period === '傍晚' || period === '晚上' || period === '夜里' || dayWord === '今晚') && hour >= 1 && hour <= 11) {
+        hour += 12;
+      } else if (period === '中午' && hour >= 1 && hour <= 5) {
+        hour += 12;
+      } else if (period === '凌晨' && hour === 12) {
+        hour = 0;
+      }
+      if (hour === 24) hour = 0;
+      const target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute, 0, 0);
+      if (dayWord === '明天' || dayWord === '明日') target.setDate(target.getDate() + 1);
+      else if (dayWord === '后天') target.setDate(target.getDate() + 2);
+      else if (target.getTime() <= now.getTime() + 5000) target.setDate(target.getDate() + 1);
+      triggerAt = target.getTime();
+      content = ma[6] || '';
+    }
+  }
+
+  // 2) 相对时间：X小时Y分钟后 / 半小时后 / X分钟后 / X秒后（支持 "30秒后测试提醒" 等口语）
+  if (!triggerAt) {
+    const verbPat = '(?:帮我|请)?(?:发个|来个|做个)?(测试)?(?:提醒我?|叫我|喊我|设个闹钟|定个闹钟)(.*)$';
+    const reRelHM = new RegExp(`(?:过)?\\s*${numPat}\\s*(?:个)?小时\\s*(?:零)?\\s*(?:${numPat}\\s*(?:分钟|分)|半)?\\s*(?:后|之后|以后)\\s*${verbPat}`);
+    const reRelHalfH = new RegExp(`(?:过)?\\s*半(?:个)?小时\\s*(?:后|之后|以后)\\s*${verbPat}`);
+    const reRelMin = new RegExp(`(?:过)?\\s*${numPat}\\s*(?:分钟|分)\\s*(?:后|之后|以后)\\s*${verbPat}`);
+    const reRelSec = new RegExp(`(?:过)?\\s*${numPat}\\s*(?:秒钟|秒)\\s*(?:后|之后|以后)\\s*${verbPat}`);
+
+    let m;
+    if ((m = text.match(reRelHalfH))) {
+      triggerAt = now.getTime() + 30 * 60 * 1000;
+      content = (m[2] || '').trim() || (m[1] ? '测试提醒' : '');
+    } else if ((m = text.match(reRelHM))) {
+      const h = parseCnInt(m[1]);
+      const hasHalf = /小时\s*半/.test(m[0]);
+      const mins = hasHalf ? 30 : (m[2] ? parseCnInt(m[2]) : 0);
+      if (Number.isFinite(h) && h >= 0 && h <= 72 && Number.isFinite(mins)) {
+        const totalSec = h * 3600 + mins * 60;
+        if (totalSec >= 5) {
+          triggerAt = now.getTime() + totalSec * 1000;
+          content = (m[4] || '').trim() || (m[3] ? '测试提醒' : '');
+        }
+      }
+    } else if ((m = text.match(reRelMin))) {
+      const mins = parseCnInt(m[1]);
+      if (Number.isFinite(mins) && mins >= 1 && mins <= 1440) {
+        triggerAt = now.getTime() + mins * 60 * 1000;
+        content = (m[3] || '').trim() || (m[2] ? '测试提醒' : '');
+      }
+    } else if ((m = text.match(reRelSec))) {
+      const secs = parseCnInt(m[1]);
+      if (Number.isFinite(secs) && secs >= 3 && secs <= 3600) {
+        triggerAt = now.getTime() + secs * 1000;
+        content = (m[3] || '').trim() || (m[2] ? '测试提醒' : '');
+      }
+    }
+  }
+
+  if (!triggerAt) return null;
+  const cleanContent = String(content || '')
+    .replace(/^[，。！？、,.!?\s:：]+/, '')
+    .replace(/^(去|要|记得|一下|下|说|内容是)/, '')
+    .replace(/[，。！？、,.!?\s]+$/, '')
+    .trim()
+    .slice(0, 80) || '定时提醒';
+
+  return { triggerAt, text: cleanContent };
 }
 
 /**
@@ -254,9 +437,16 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     return null;
   }
 
-  // 0. 语音退出 / 取消口令（误唤醒时秒级安静退场，不耗 AI、不播报）
+  // 0. 语音退出 / 取消口令（误唤醒时秒级安静退场，不耗 AI、不播报，顺便重置短时记忆）
   if (/^(算了|没事|没事了|没啥事|退下|退下吧|取消|不用|不用了|退出|停止|闭嘴|停下|别说了|安静|走开|拜拜|再见|滚|cancel|stop|exit|nevermind|bye)$/i.test(clean)) {
-    return { handled: true, canceled: true, silent: true, route: 'fast-cancel', actions: [], reply: '' };
+    clearConversationMemory();
+    return { handled: true, canceled: true, silent: true, followUpEligible: false, route: 'fast-cancel', actions: [], reply: '' };
+  }
+
+  // 0.5 清除对话记忆口令
+  if (/^(清除|清空|忘掉|忘记|重置)(对话|聊天)?记忆$|^(重新开始|开启新对话|新话题)$/.test(clean)) {
+    clearConversationMemory();
+    return { handled: true, followUpEligible: true, route: 'fast-local', actions: [], reply: '好的，刚才的对话记忆已经清空，我们重新开始吧。' };
   }
 
   // 身份查询（“我是谁 / 认识我的声音吗”）
@@ -301,9 +491,13 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     const r = await ctx.executeAction('media-prev');
     return { handled: true, route: 'fast-local', actions: ['media-prev'], reply: r.ok ? '已切回上一首。' : (r.msg || '主机离线，无法切换。') };
   }
-  if (/(暂停|停止)(播放|音乐|歌)|继续播放|播放音乐|恢复播放/.test(clean)) {
-    const r = await ctx.executeAction('media-playpause');
-    return { handled: true, route: 'fast-local', actions: ['media-playpause'], reply: r.ok ? '好的，已切换播放状态。' : (r.msg || '主机离线。') };
+  if (/(暂停|停止)(播放|音乐|歌)/.test(clean)) {
+    const r = await ctx.executeAction('media-pause');
+    return { handled: true, route: 'fast-local', actions: ['media-pause'], reply: r.ok ? '好的，音乐已暂停。' : (r.msg || '主机离线。') };
+  }
+  if (/(继续播放|播放音乐|恢复播放)/.test(clean)) {
+    const r = await ctx.executeAction('media-resume');
+    return { handled: true, route: 'fast-local', actions: ['media-resume'], reply: r.ok ? '好的，已继续播放。' : (r.msg || '主机离线。') };
   }
   if (/(音量|声音)(调)?(大|高|加|响)(一点|一些)?|大点声|大声点/.test(clean)) {
     const r = await ctx.executeAction('vol-up');
@@ -392,6 +586,50 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     return { handled: true, route: 'fast-local', actions: [], reply: `共有 ${list.length} 条通知。最新的是${top}。` };
   }
 
+  // 9. 定时提醒 / 闹钟（新建、查询、取消）
+  const parsedRem = parseReminderFromText(text);
+  if (parsedRem) {
+    const r = await ctx.executeAction(`remind-ts:${parsedRem.triggerAt}|${parsedRem.text}`);
+    if (r.ok) {
+      const whenZh = formatReminderTimeZh(parsedRem.triggerAt);
+      return {
+        handled: true,
+        route: 'fast-local',
+        actions: ['remind'],
+        reply: `好的，已定好${whenZh}提醒你：${parsedRem.text}。`
+      };
+    }
+    return { handled: true, route: 'fast-local', actions: [], reply: '设置提醒失败：' + (r.msg || '请稍后重试') };
+  }
+  if (/(有什么|有哪些|查看|看看|查一下|念一下)(定时)?(提醒|闹钟)/.test(clean)) {
+    const list = typeof ctx.getReminders === 'function' ? ctx.getReminders() : [];
+    if (!list.length) {
+      return { handled: true, route: 'fast-local', actions: [], reply: '目前没有待触发的定时提醒哦。' };
+    }
+    const itemsTxt = list.slice(0, 3).map(rem => `${formatReminderTimeZh(rem.triggerAt)}${rem.text}`).join('；');
+    return {
+      handled: true,
+      route: 'fast-local',
+      actions: [],
+      reply: `当前共有 ${list.length} 个定时提醒：${itemsTxt}。`
+    };
+  }
+  if (/(取消|删除|清空|清除).{0,18}(定时)?(提醒|闹钟)/.test(clean)) {
+    const isAll = /(所有|全部|清空|清除)/.test(clean);
+    let kw = 'all';
+    if (!isAll) {
+      const mKw = text.match(/(?:取消|删除)(?:关于)?(.+?)(?:的)?(?:定时)?(?:提醒|闹钟)/);
+      if (mKw && mKw[1]) kw = mKw[1].trim();
+    }
+    const r = await ctx.executeAction('remind-cancel:' + kw);
+    return {
+      handled: true,
+      route: 'fast-local',
+      actions: ['remind-cancel'],
+      reply: r.ok ? (r.msg || '已取消对应定时提醒。') : (r.msg || '没有找到匹配的提醒。')
+    };
+  }
+
   return null;
 }
 
@@ -410,6 +648,10 @@ function buildAgentPrompt(userText, ctx, speaker, policy) {
   const notifies = ctx.getNotifications().slice(0, 3).map(n => `[${n.source}] ${n.title} ${n.body ? n.body.slice(0, 40) : ''}`).join(' | ') || '无';
   const sensor = st.core.sensors && st.core.sensors.primary;
   const sensorStr = sensor && sensor.online ? `${sensor.label}: ${sensor.tempC ?? '--'}°C / ${sensor.humidity ?? '--'}%` : '未接入';
+  const remList = typeof ctx.getReminders === 'function' ? ctx.getReminders() : [];
+  const remStr = remList.length
+    ? remList.slice(0, 4).map(r => `[${formatReminderTimeZh(r.triggerAt)}] ${r.text}`).join(' | ')
+    : '无';
 
   let speakerLine = '- 当前说话人：未启用声纹或文字输入';
   let guardLine = '';
@@ -437,13 +679,15 @@ function buildAgentPrompt(userText, ctx, speaker, policy) {
     `- 主力台式机：${pcStr}`,
     `- 媒体播放：${mediaStr}`,
     `- 室内传感器：${sensorStr}`,
+    `- 待触发定时提醒：${remStr}`,
     `- 最近通知：${notifies}`,
-    '【可执行设备控制标签】如用户要求控制设备、发推送提醒或记便签，请在回复末尾附带对应标签（可多个），系统会自动执行：',
-    '[[ACTION:wol]] 唤醒台式机 | [[ACTION:media-next]] 下一首 | [[ACTION:media-prev]] 上一首 | [[ACTION:media-playpause]] 播放/暂停 | [[ACTION:vol-up]] 增大音量 | [[ACTION:vol-down]] 减小音量 | [[ACTION:vol-mute]] 静音 | [[ACTION:display-off]] 主机息屏 | [[ACTION:lock-pc]] 锁定主机 | [[ACTION:spacedesk-toggle]] 开关副屏 | [[ACTION:pomo:25]] 开启番茄钟(数字为分钟) | [[ACTION:test-notify]] 发送一条桌面测试推送卡片 | [[ACTION:notify:标题|内容]] 发送自定义桌面通知/提醒 | [[ACTION:note:内容]] 追加记录一条本地便签 | [[ACTION:clear-notify]] 清空通知'
+    '【可执行设备控制标签】如用户要求控制设备、设置/取消定时提醒、发推送或记便签，请在回复末尾附带对应标签（可多个），系统会自动执行：',
+    '[[ACTION:wol]] 唤醒台式机 | [[ACTION:media-next]] 下一首 | [[ACTION:media-prev]] 上一首 | [[ACTION:media-pause]] 暂停音乐 | [[ACTION:media-resume]] 继续播放 | [[ACTION:vol-up]] 增大音量 | [[ACTION:vol-down]] 减小音量 | [[ACTION:vol-mute]] 静音 | [[ACTION:display-off]] 主机息屏 | [[ACTION:lock-pc]] 锁定主机 | [[ACTION:spacedesk-toggle]] 开关副屏 | [[ACTION:pomo:25]] 开启番茄钟(分钟) | [[ACTION:remind:+15m|提醒内容]] 相对时间定时提醒(+30s/+15m/+2h) | [[ACTION:remind:22:30|提醒内容]] 指定时刻提醒(HH:MM或YYYY-MM-DD HH:MM) | [[ACTION:remind-cancel:关键词或all]] 取消提醒 | [[ACTION:test-notify]] 发送测试推送卡片 | [[ACTION:notify:标题|内容]] 发送自定义通知 | [[ACTION:note:内容]] 记录本地便签 | [[ACTION:clear-notify]] 清空通知'
   ];
   if (guardLine) systemLines.push(guardLine);
 
-  return { system: systemLines.join('\n'), user: userText };
+  const history = getActiveHistory(ctx.memoryEnabled !== false);
+  return { system: systemLines.join('\n'), history, user: userText };
 }
 
 /**
@@ -454,7 +698,10 @@ function callOpenCodeCli(promptObj, aiCfg) {
     const bin = (aiCfg && aiCfg.opencodeBin) || 'opencode';
     const model = (aiCfg && aiCfg.opencodeModel) || 'opencode/deepseek-v4.1-flash-free';
     const serverUrl = (aiCfg && aiCfg.opencodeServerUrl) ? String(aiCfg.opencodeServerUrl).trim() : '';
-    const fullPrompt = `${promptObj.system}\n\n用户语音指令：${promptObj.user}`;
+    const histLines = Array.isArray(promptObj.history) && promptObj.history.length
+      ? '\n\n【最近对话上下文】\n' + promptObj.history.map(m => `${m.role === 'user' ? '用户' : '小七'}：${m.content}`).join('\n')
+      : '';
+    const fullPrompt = `${promptObj.system}${histLines}\n\n用户最新语音指令：${promptObj.user}`;
 
     const args = ['run', '--archived', '-m', model];
     if (serverUrl) {
@@ -506,11 +753,16 @@ async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, ext
   const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.1', ...extraHeaders };
   if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
 
+  const histMsgs = Array.isArray(promptObj.history)
+    ? promptObj.history.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }))
+    : [];
+
   const reqBody = {
     model: model || 'deepseek-v4.1-flash',
     max_tokens: 400,
     messages: [
       { role: 'system', content: promptObj.system },
+      ...histMsgs,
       { role: 'user', content: promptObj.user }
     ],
     ...extraBody
@@ -558,6 +810,10 @@ async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag
     headers['Authorization'] = 'Bearer ' + apiKey;
   }
 
+  const histMsgs = Array.isArray(promptObj.history)
+    ? promptObj.history.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }))
+    : [];
+
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), 25000);
   try {
@@ -569,7 +825,7 @@ async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag
         model,
         max_tokens: 400,
         system: promptObj.system,
-        messages: [{ role: 'user', content: promptObj.user }]
+        messages: [...histMsgs, { role: 'user', content: promptObj.user }]
       })
     });
     if (!r.ok) {
@@ -594,6 +850,11 @@ async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, 
   const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.1', ...extraHeaders };
   if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
 
+  const histMsgs = Array.isArray(promptObj.history) ? promptObj.history : [];
+  const inputPayload = histMsgs.length
+    ? [...histMsgs.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })), { role: 'user', content: promptObj.user }]
+    : promptObj.user;
+
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), 25000);
   try {
@@ -604,7 +865,7 @@ async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, 
       body: JSON.stringify({
         model,
         instructions: promptObj.system,
-        input: promptObj.user,
+        input: inputPayload,
         max_output_tokens: 400
       })
     });
@@ -758,6 +1019,13 @@ async function handleVoiceCommand(rawText, ctx) {
       };
     }
     const spoken = sanitizeForSpeech(fast.reply);
+    const memoryOn = ctx.memoryEnabled !== false;
+    if (!fast.blocked) {
+      appendHistoryTurn(text, spoken, memoryOn);
+    }
+    const followUpEligible = fast.followUpEligible !== undefined
+      ? !!fast.followUpEligible
+      : (!fast.blocked && !(fast.actions || []).some(a => TERMINAL_ACTIONS.has(a)));
     ctx.setVoiceState({
       state: 'speaking',
       wakeWord: ctx.wakeWord || '小七小七',
@@ -769,6 +1037,8 @@ async function handleVoiceCommand(rawText, ctx) {
     return {
       ok: true,
       blocked: !!fast.blocked,
+      followUpEligible,
+      memoryTurns: getMemoryStats().turns,
       transcript: text,
       reply: spoken,
       actions: fast.actions,
@@ -876,6 +1146,12 @@ async function handleVoiceCommand(rawText, ctx) {
     spoken = `抱歉，涉及主机安全的操作仅限主人声纹执行。`;
   }
 
+  const memoryOn = ctx.memoryEnabled !== false;
+  if (blockedActions.length === 0) {
+    appendHistoryTurn(text, spoken, memoryOn);
+  }
+  const followUpEligible = blockedActions.length === 0 && !actions.some(a => TERMINAL_ACTIONS.has(a));
+
   ctx.setVoiceState({
     state: 'speaking',
     wakeWord: ctx.wakeWord || '小七小七',
@@ -888,6 +1164,8 @@ async function handleVoiceCommand(rawText, ctx) {
   return {
     ok: true,
     blocked: blockedActions.length > 0,
+    followUpEligible,
+    memoryTurns: getMemoryStats().turns,
     transcript: text,
     reply: spoken,
     actions,
@@ -901,5 +1179,8 @@ module.exports = {
   handleVoiceCommand,
   sanitizeForSpeech,
   fetchOpenCodeGoModels,
-  testAiConnection
+  testAiConnection,
+  clearConversationMemory,
+  getMemoryStats,
+  formatReminderTimeZh
 };

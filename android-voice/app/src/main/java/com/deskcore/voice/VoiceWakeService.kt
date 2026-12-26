@@ -32,7 +32,13 @@ import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
@@ -60,6 +66,7 @@ class VoiceWakeService : Service() {
         const val ACTION_ENROLL_CANCEL = "com.deskcore.voice.ENROLL_CANCEL"
         const val ACTION_SYNC_POLICY = "com.deskcore.voice.SYNC_POLICY"
         const val ACTION_SYNC_TTS = "com.deskcore.voice.SYNC_TTS"
+        const val ACTION_SYNC_VOICE_PREFS = "com.deskcore.voice.SYNC_VOICE_PREFS"
         const val ACTION_UPDATE_KEYWORDS = "com.deskcore.voice.UPDATE_KEYWORDS"
         const val ACTION_CALIBRATE_WAKE_WORD = "com.deskcore.voice.CALIBRATE_WAKE_WORD"
         const val ACTION_CLEAR_LEARNED_KW = "com.deskcore.voice.CLEAR_LEARNED_KW"
@@ -85,6 +92,9 @@ class VoiceWakeService : Service() {
         const val KEY_WAKE_WORDS = "wake_words_raw"
         const val KEY_WAKE_SCREEN = "wake_screen_on_kws"
         const val KEY_LEARNED_KW_RULES = "learned_kw_rules_json"
+        const val KEY_FOLLOW_UP = "voice_follow_up_enabled"
+        const val KEY_FOLLOW_UP_SEC = "voice_follow_up_sec"
+        const val KEY_AUTO_DUCK = "voice_auto_duck_pc"
 
         const val DEFAULT_CORE_URL = "http://127.0.0.1:8890"
         const val DEFAULT_TTS_PROVIDER = "edge"
@@ -210,6 +220,8 @@ class VoiceWakeService : Service() {
     }
 
     private data class EnrollRequest(val name: String, val role: String)
+    private data class ReminderEvent(val text: String, val spoken: String)
+    private data class TurnOutcome(val spokeReply: Boolean, val followUpEligible: Boolean)
     private data class PurifyResult(
         val audio: FloatArray,
         val match: VoiceprintStore.MatchResult?,
@@ -224,10 +236,11 @@ class VoiceWakeService : Service() {
     private val interruptRequested = AtomicBoolean(false)
     private val pendingEnroll = AtomicReference<EnrollRequest?>(null)
     private val pendingCalibrateWord = AtomicReference<String?>(null)
+    private val pendingReminders = ConcurrentLinkedQueue<ReminderEvent>()
     private var workerThread: Thread? = null
     private var cancelSseThread: Thread? = null
-    @Volatile
-    private var activeHttpConn: HttpURLConnection? = null
+    private val activeHttpConns = CopyOnWriteArraySet<HttpURLConnection>()
+    private val ttsExecutor: ExecutorService = Executors.newFixedThreadPool(2)
     @Volatile
     private var activeSseConn: HttpURLConnection? = null
     private var engine: VoiceEngine? = null
@@ -318,6 +331,10 @@ class VoiceWakeService : Service() {
             }
             ACTION_SYNC_TTS -> {
                 Thread { pushTtsToCore() }.start()
+                return START_STICKY
+            }
+            ACTION_SYNC_VOICE_PREFS -> {
+                Thread { pushVoicePrefsToCore() }.start()
                 return START_STICKY
             }
             ACTION_UPDATE_KEYWORDS -> {
@@ -421,6 +438,38 @@ class VoiceWakeService : Service() {
         return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_VP_PURE_LISTEN, true)
     }
 
+    private fun getFollowUpEnabled(): Boolean {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_FOLLOW_UP, true)
+    }
+
+    private fun getFollowUpSec(): Int {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getInt(KEY_FOLLOW_UP_SEC, 5).coerceIn(3, 10)
+    }
+
+    private fun getAutoDuckEnabled(): Boolean {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_AUTO_DUCK, true)
+    }
+
+    private fun ensureRecording(recorder: AudioRecord) {
+        try {
+            if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                recorder.startRecording()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "ensureRecording warn: ${e.message}")
+        }
+    }
+
+    private fun ensureStopped(recorder: AudioRecord) {
+        try {
+            if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                recorder.stop()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "ensureStopped warn: ${e.message}")
+        }
+    }
+
     private fun getTtsProvider(): String {
         val v = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_TTS_PROVIDER, DEFAULT_TTS_PROVIDER)
         return if (v == "offline") "offline" else "edge"
@@ -463,8 +512,10 @@ class VoiceWakeService : Service() {
         interruptRequested.set(true)
         enrollCancel.set(true)
         engine?.stopSpeaking()
-        try { activeHttpConn?.disconnect() } catch (_: Exception) {}
-        activeHttpConn = null
+        for (c in activeHttpConns) {
+            try { c.disconnect() } catch (_: Exception) {}
+        }
+        activeHttpConns.clear()
         addLog("⏹ 已打断当前语音交互（来源：$source）")
         val cnt = VoiceprintStore.loadAll(this).size
         if (running) {
@@ -473,7 +524,7 @@ class VoiceWakeService : Service() {
         if (notifyCore) {
             Thread {
                 try {
-                    httpPostJson("${getCoreUrl()}/api/voice/state", JSONObject().apply { put("state", "idle") }, 2000)
+                    httpPostJson("${getCoreUrl()}/api/voice/cancel", JSONObject().apply { put("reason", source) }, 2000)
                 } catch (_: Exception) {}
             }.start()
         }
@@ -493,10 +544,30 @@ class VoiceWakeService : Service() {
                     activeSseConn = conn
                     if (conn.responseCode in 200..299) {
                         BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
+                            var currentEvent = ""
                             while (loopActive.get()) {
                                 val line = br.readLine() ?: break
-                                if (line.trim() == "event: cancel") {
-                                    triggerInterrupt("桌面浮窗停止按钮", notifyCore = false)
+                                val trimmed = line.trim()
+                                when {
+                                    trimmed.isEmpty() -> currentEvent = ""
+                                    trimmed.startsWith("event:") -> {
+                                        currentEvent = trimmed.removePrefix("event:").trim()
+                                        if (currentEvent == "cancel") {
+                                            triggerInterrupt("桌面浮窗停止按钮", notifyCore = false)
+                                        }
+                                    }
+                                    trimmed.startsWith("data:") -> {
+                                        if (currentEvent == "reminder") {
+                                            val jsonStr = trimmed.removePrefix("data:").trim()
+                                            try {
+                                                val obj = JSONObject(jsonStr)
+                                                val txt = obj.optString("text", "定时提醒")
+                                                val spoken = obj.optString("spoken", "主人，提醒时间到啦：$txt。")
+                                                pendingReminders.offer(ReminderEvent(txt, spoken))
+                                                addLog("⏰ 收到中枢到点提醒：$txt")
+                                            } catch (_: Exception) {}
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -598,21 +669,145 @@ class VoiceWakeService : Service() {
      * 智能自然语音播报：优先走微软 Edge 24kHz 神经语音（直连 Desk Core /api/tts/synthesize，支持缓存秒播），
      * 若断网或超时则 0 感知无缝回退平板本地离线 VITS，绝不失声。
      */
+    /**
+     * 按句切分用于 Edge TTS 分句流水线：短句(<=28字)不拆分以最大化 LRU 缓存命中；
+     * 长回复按句号/问号/感叹号切句并合并过短残句，保证首句快速出声且语调连贯。
+     */
+    private fun splitSentencesForTts(rawText: String): List<String> {
+        val text = rawText.trim()
+        if (text.length <= 28) return listOf(text)
+        val pieces = ArrayList<String>()
+        val sb = StringBuilder()
+        val endChars = setOf('。', '！', '？', '!', '?', '\n', '；', ';')
+        for (ch in text) {
+            sb.append(ch)
+            if (ch in endChars && sb.length >= 10) {
+                val seg = sb.toString().trim()
+                if (seg.isNotEmpty()) pieces.add(seg)
+                sb.setLength(0)
+            }
+        }
+        val tail = sb.toString().trim()
+        if (tail.isNotEmpty()) pieces.add(tail)
+
+        // 若单段仍过长 (>52字)，在逗号处适度再切，进一步降低首字延迟
+        val refined = ArrayList<String>()
+        for (p in pieces) {
+            if (p.length <= 52) {
+                refined.add(p)
+            } else {
+                var start = 0
+                while (start < p.length) {
+                    val maxEnd = min(p.length, start + 38)
+                    if (maxEnd == p.length) {
+                        refined.add(p.substring(start).trim())
+                        break
+                    }
+                    var splitAt = -1
+                    for (i in maxEnd downTo min(p.length - 1, start + 14)) {
+                        if (p[i] == '，' || p[i] == ',' || p[i] == '、') {
+                            splitAt = i + 1
+                            break
+                        }
+                    }
+                    if (splitAt <= start) splitAt = maxEnd
+                    val sub = p.substring(start, splitAt).trim()
+                    if (sub.isNotEmpty()) refined.add(sub)
+                    start = splitAt
+                }
+            }
+        }
+
+        // 合并极短碎片 (<8字) 到相邻句，保持自然韵律
+        val merged = ArrayList<String>()
+        for (seg in refined) {
+            if (merged.isNotEmpty() && seg.length < 8) {
+                merged[merged.lastIndex] = merged.last() + seg
+            } else if (merged.isNotEmpty() && merged.last().length < 8) {
+                merged[merged.lastIndex] = merged.last() + seg
+            } else {
+                merged.add(seg)
+            }
+        }
+        return if (merged.isEmpty()) listOf(text) else merged
+    }
+
+    /**
+     * 智能自然语音播报（支持分句流水线预合成）：
+     *   - 短句单次直连微软 Edge 24kHz（缓存命中 ~60ms 秒播）
+     *   - 多句长回复：第 1 句与第 2 句并行发起，第 1 句到达立刻开播、后台流水预合成后续句，首字延迟降低 2~3 倍
+     *   - 任意时刻支持 <25ms 秒级打断，断网或超时无缝回退本地离线 VITS
+     */
     private fun speakSmart(text: String, eng: VoiceEngine?) {
         if (eng == null || text.isBlank() || interruptRequested.get()) return
         val provider = getTtsProvider()
         if (provider == "edge") {
             val voice = getTtsVoice()
             val rate = getTtsRate()
-            val mp3 = fetchEdgeTtsMp3(text, voice, rate)
-            if (interruptRequested.get()) return
-            if (mp3 != null && mp3.size > 256) {
-                val ok = eng.speakMp3Blocking(mp3)
-                if (ok || interruptRequested.get()) return
+            val chunks = splitSentencesForTts(text)
+            if (chunks.size <= 1) {
+                val mp3 = fetchEdgeTtsMp3(chunks[0], voice, rate)
+                if (interruptRequested.get()) return
+                if (mp3 != null && mp3.size > 256) {
+                    val ok = eng.speakMp3Blocking(mp3)
+                    if (ok || interruptRequested.get()) return
+                }
+                if (!interruptRequested.get()) {
+                    addLog("🫧 Edge 语音暂不可用，已自动回退平板离线音色")
+                    eng.speakBlocking(text, getSpeakerId())
+                }
+                return
             }
-            if (!interruptRequested.get()) {
-                addLog("🫧 Edge 语音暂不可用，已自动回退平板离线音色")
+
+            // 多句分句流水线（最多同时预取 2 句，首句到达立即开播）
+            val tStart = System.currentTimeMillis()
+            val futures = arrayOfNulls<Future<ByteArray?>>(chunks.size)
+            fun submitFetch(idx: Int) {
+                if (idx >= chunks.size || futures[idx] != null || interruptRequested.get()) return
+                futures[idx] = ttsExecutor.submit(Callable {
+                    if (interruptRequested.get()) null else fetchEdgeTtsMp3(chunks[idx], voice, rate)
+                })
             }
+
+            submitFetch(0)
+            submitFetch(1)
+            var fallbackNoted = false
+            try {
+                for (i in chunks.indices) {
+                    if (interruptRequested.get()) break
+                    // 当前句即将开播时，顺势预取后两句
+                    submitFetch(i + 1)
+                    submitFetch(i + 2)
+                    val mp3 = try {
+                        futures[i]?.get()
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (interruptRequested.get()) break
+                    if (i == 0 && mp3 != null && mp3.size > 256) {
+                        val firstMs = System.currentTimeMillis() - tStart
+                        Log.i(TAG, "Pipelined TTS (${chunks.size} chunks): first chunk ready in ${firstMs}ms")
+                        addLog("⚡ 分句流水线播报（${chunks.size} 句 · 首句 ${firstMs}ms 出声）")
+                    }
+                    if (mp3 != null && mp3.size > 256) {
+                        val ok = eng.speakMp3Blocking(mp3)
+                        if (!ok && !interruptRequested.get()) {
+                            eng.speakBlocking(chunks[i], getSpeakerId())
+                        }
+                    } else if (!interruptRequested.get()) {
+                        if (!fallbackNoted) {
+                            fallbackNoted = true
+                            addLog("🫧 Edge 语音暂不可用，已自动回退平板离线音色")
+                        }
+                        eng.speakBlocking(chunks[i], getSpeakerId())
+                    }
+                }
+            } finally {
+                for (f in futures) {
+                    try { f?.cancel(true) } catch (_: Exception) {}
+                }
+            }
+            return
         }
         if (!interruptRequested.get()) {
             eng.speakBlocking(text, getSpeakerId())
@@ -629,7 +824,7 @@ class VoiceWakeService : Service() {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
-            activeHttpConn = conn
+            activeHttpConns.add(conn)
             val payload = JSONObject().apply {
                 put("text", text)
                 put("voice", voice)
@@ -654,7 +849,7 @@ class VoiceWakeService : Service() {
             Log.w(TAG, "fetchEdgeTtsMp3 failed: ${e.message}")
             null
         } finally {
-            if (activeHttpConn === conn) activeHttpConn = null
+            if (conn != null) activeHttpConns.remove(conn)
             try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
@@ -697,6 +892,7 @@ class VoiceWakeService : Service() {
 
             syncPolicyFromCore()
             syncTtsFromCore()
+            syncVoicePrefsFromCore()
             startCancelSseWatcher()
 
             val sr = VoiceEngine.SAMPLE_RATE
@@ -760,9 +956,38 @@ class VoiceWakeService : Service() {
                         kwsBatch.clear()
                         kwsActive = false
                         eng.resetKws()
+                        ensureRecording(recorder)
                         val cnt = VoiceprintStore.loadAll(this).size
                         updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
                         updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
+                        continue
+                    }
+
+                    val dueRem = pendingReminders.poll()
+                    if (dueRem != null) {
+                        ringFrames.clear()
+                        kwsBatch.clear()
+                        kwsActive = false
+                        interruptRequested.set(false)
+                        eng.resetSpeechCancel()
+                        val remDuck = getAutoDuckEnabled()
+                        if (remDuck) Thread { postVoiceDuck("begin") }.start()
+                        try {
+                            wakeScreenBriefly()
+                            ensureStopped(recorder)
+                            eng.playReminderChime()
+                            updateState("⏰ 定时提醒：${dueRem.text}")
+                            updateNotification("⏰ 提醒到点：${dueRem.text}")
+                            speakSmart(dueRem.spoken, eng)
+                            postVoiceState("idle", "⏰ 定时提醒", "", "", null)
+                        } finally {
+                            if (remDuck) Thread { postVoiceDuck("end") }.start()
+                            eng.resetKws()
+                            ensureRecording(recorder)
+                            val cnt = VoiceprintStore.loadAll(this).size
+                            updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
+                            updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
+                        }
                         continue
                     }
 
@@ -812,7 +1037,7 @@ class VoiceWakeService : Service() {
                     }
 
                     if (detectedKw != null) {
-                        val wakeSnippet = if (!triggeredManually) flattenFrames(ringFrames.toList().takeLast(44)) else FloatArray(0)
+                        val initWakeSnippet = if (!triggeredManually) flattenFrames(ringFrames.toList().takeLast(44)) else FloatArray(0)
                         ringFrames.clear()
                         kwsBatch.clear()
                         kwsActive = false
@@ -820,140 +1045,192 @@ class VoiceWakeService : Service() {
                         eng.resetSpeechCancel()
 
                         val policy = syncPolicyFromCore()
+                        syncVoicePrefsFromCore()
                         val enrolledList = VoiceprintStore.loadAll(this)
                         val vpThreshold = getVpThreshold()
                         val pureListen = getPureListenEnabled() && eng.speakerReady && enrolledList.isNotEmpty()
                         val ownerOnlyFilter = (policy == "strict") && enrolledList.any { it.role == "owner" }
+                        val autoDuckOn = getAutoDuckEnabled()
 
-                        wakeScreenBriefly()
-                        addLog("✨ 唤醒命中：「$detectedKw」${if (pureListen) "（声纹纯净听写中）" else ""}")
-                        updateState(if (pureListen) "🎙️ 正在聆听（仅收已录入声纹）..." else "🎙️ 正在聆听指令...")
-                        updateNotification("已唤醒，正在聆听你的指令...")
-                        postVoiceState("listening", detectedKw, if (pureListen) "正在聆听（仅识别已录入声纹）…" else "正在聆听指令…", "", null)
-
-                        recorder.stop()
-                        eng.playChime(true)
-                        eng.resetVad()
-                        eng.resetKws()
-
-                        var nsEffect: NoiseSuppressor? = null
-                        try {
-                            if (NoiseSuppressor.isAvailable()) {
-                                nsEffect = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
-                            }
-                        } catch (_: Exception) {}
-
-                        recorder.startRecording()
-                        val recorded = try {
-                            if (pureListen) {
-                                recordCommandWithVoiceprintGuard(
-                                    recorder = recorder,
-                                    eng = eng,
-                                    chunkSamples = chunkSamples,
-                                    noSpeechTimeoutMs = 4800L,
-                                    maxTotalMs = 8000L,
-                                    profiles = enrolledList,
-                                    vpThreshold = vpThreshold,
-                                    ownerOnly = ownerOnlyFilter
-                                )
-                            } else {
-                                recordCommandWithVad(recorder, eng, chunkSamples, 4500L, 8500L)
-                            }
-                        } finally {
-                            try { nsEffect?.enabled = false; nsEffect?.release() } catch (_: Exception) {}
+                        // 唤醒命中瞬间立即异步暂避电脑媒体播放，与提示音并行不增加延迟
+                        if (autoDuckOn) {
+                            Thread { postVoiceDuck("begin") }.start()
                         }
 
-                        if (interruptRequested.get()) {
-                            addLog("⏹ 聆听已手动中止")
-                            postVoiceState("idle", detectedKw, "", "", null)
-                        } else if (recorded != null && recorded.size >= sr / 4) {
-                            recorder.stop()
-                            eng.playChime(false)
+                        try {
+                            wakeScreenBriefly()
+                            var turnIdx = 0
+                            val maxFollowUpTurns = 4
+                            var lastSpeakerMatch: VoiceprintStore.MatchResult? = null
 
-                            var audioForAsr = recorded
-                            var matchResult: VoiceprintStore.MatchResult? = null
-                            var blockedByPureFilter = false
+                            while (loopActive.get() && !interruptRequested.get() && turnIdx <= maxFollowUpTurns) {
+                                val isFollowUp = turnIdx > 0
+                                val activeWakeLabel = if (isFollowUp) "💬 继续追问" else detectedKw
+                                val wakeSnippet = if (isFollowUp) FloatArray(0) else initWakeSnippet
+                                val followSec = getFollowUpSec()
 
-                            if (eng.speakerReady && enrolledList.isNotEmpty() && !interruptRequested.get()) {
-                                updateState(if (pureListen) "🛡️ 正在声纹提纯过滤背景声..." else "🛡️ 正在比对离线声纹...")
-                                val tSpk = System.currentTimeMillis()
-                                if (pureListen) {
-                                    val pr = purifyAudioByVoiceprints(
-                                        audio = recorded,
-                                        wakeSnippet = wakeSnippet,
-                                        eng = eng,
-                                        profiles = enrolledList,
-                                        vpThreshold = vpThreshold,
-                                        ownerOnly = ownerOnlyFilter
-                                    )
-                                    val spkMs = System.currentTimeMillis() - tSpk
-                                    matchResult = pr.match
-                                    if (pr.audio.size < sr / 4 || matchResult == null || !matchResult.verified) {
-                                        blockedByPureFilter = true
-                                        val topPct = ((matchResult?.score ?: 0f) * 100).toInt()
-                                        addLog("🔒 声纹纯净过滤(${spkMs}ms)：未检测到已录入声纹（最高 ${topPct}% < ${(vpThreshold * 100).toInt()}%），已忽略旁人/视频声音")
-                                    } else {
-                                        audioForAsr = pr.audio
-                                        val pct = (matchResult.score * 100).toInt()
-                                        val badge = if (matchResult.isOwner) "👑 ${matchResult.name}" else "👤 ${matchResult.name}"
-                                        if (pr.filtered) {
-                                            addLog("🛡️ 声纹提纯(${spkMs}ms)：${"%.1f".format(pr.origSec)}s → ${"%.1f".format(pr.keptSec)}s · $badge ($pct%，已滤除旁人/外放声)")
-                                        } else {
-                                            addLog("🛡️ 声纹(${spkMs}ms)：$badge ($pct%, 策略=$policy)")
-                                        }
-                                    }
+                                if (!isFollowUp) {
+                                    addLog("✨ 唤醒命中：「$detectedKw」${if (pureListen) "（声纹纯净听写中）" else ""}")
+                                    updateState(if (pureListen) "🎙️ 正在聆听（仅收已录入声纹）..." else "🎙️ 正在聆听指令...")
+                                    updateNotification("已唤醒，正在聆听你的指令...")
+                                    postVoiceState("listening", activeWakeLabel, if (pureListen) "正在聆听（仅识别已录入声纹）…" else "正在聆听指令…", "", null)
+                                    ensureStopped(recorder)
+                                    eng.playChime(true)
                                 } else {
-                                    val combinedForVp = buildVoiceprintAudio(wakeSnippet, recorded)
-                                    val emb = eng.extractSpeakerEmbedding(combinedForVp)
-                                    matchResult = VoiceprintStore.matchAgainst(enrolledList, emb, vpThreshold, ownerOnly = false)
-                                    val spkMs = System.currentTimeMillis() - tSpk
-                                    val pct = (matchResult.score * 100).toInt()
-                                    val badge = when {
-                                        matchResult.isOwner -> "👑 ${matchResult.name}"
-                                        matchResult.verified -> "👤 ${matchResult.name}"
-                                        else -> "🫧 访客"
-                                    }
-                                    addLog("🛡️ 声纹(${spkMs}ms)：$badge ($pct%, 策略=$policy)")
+                                    // 播报结束后留 240ms 让扬声器余振散尽，再轻启追问窗口
+                                    try { Thread.sleep(240L) } catch (_: Exception) {}
+                                    if (interruptRequested.get()) break
+                                    addLog("💬 开启免唤醒追问窗口（${followSec}秒内可直接继续说）")
+                                    updateState("💬 可直接追问（${followSec}s）...")
+                                    postVoiceState("listening", activeWakeLabel, "可直接继续说话（${followSec}秒无声自动退回）…", "", lastSpeakerMatch)
+                                    ensureStopped(recorder)
+                                    eng.playSoftFollowUpTone()
                                 }
-                            }
 
-                            if (interruptRequested.get()) {
-                                postVoiceState("idle", detectedKw, "", "", null)
+                                eng.resetVad()
                                 eng.resetKws()
-                                recorder.startRecording()
-                            } else if (blockedByPureFilter) {
-                                postVoiceState("idle", detectedKw, "", "", matchResult)
-                                eng.resetKws()
-                                recorder.startRecording()
-                            } else if (policy == "strict" && matchResult != null && matchResult.enrolledCount > 0 && !matchResult.isOwner) {
-                                addLog("🔒 严格模式：非主人声音，已静默忽略")
-                                postVoiceState("idle", detectedKw, "", "", matchResult)
-                                eng.resetKws()
-                                recorder.startRecording()
-                            } else {
+
+                                var nsEffect: NoiseSuppressor? = null
+                                try {
+                                    if (NoiseSuppressor.isAvailable()) {
+                                        nsEffect = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+                                    }
+                                } catch (_: Exception) {}
+
+                                ensureRecording(recorder)
+                                val noSpeechWaitMs = if (isFollowUp) followSec * 1000L else if (pureListen) 4800L else 4500L
+                                val maxRecMs = if (isFollowUp) 7500L else if (pureListen) 8000L else 8500L
+                                val recorded = try {
+                                    if (pureListen) {
+                                        recordCommandWithVoiceprintGuard(
+                                            recorder = recorder,
+                                            eng = eng,
+                                            chunkSamples = chunkSamples,
+                                            noSpeechTimeoutMs = noSpeechWaitMs,
+                                            maxTotalMs = maxRecMs,
+                                            profiles = enrolledList,
+                                            vpThreshold = vpThreshold,
+                                            ownerOnly = ownerOnlyFilter
+                                        )
+                                    } else {
+                                        recordCommandWithVad(recorder, eng, chunkSamples, noSpeechWaitMs, maxRecMs)
+                                    }
+                                } finally {
+                                    try { nsEffect?.enabled = false; nsEffect?.release() } catch (_: Exception) {}
+                                }
+
+                                if (interruptRequested.get()) {
+                                    addLog("⏹ 聆听已手动中止")
+                                    postVoiceState("idle", activeWakeLabel, "", "", null)
+                                    break
+                                }
+
+                                if (recorded == null || recorded.size < sr / 4) {
+                                    if (isFollowUp) {
+                                        addLog("💤 追问窗口无新语音，已安静退回待机")
+                                    } else {
+                                        addLog(if (pureListen) "🫧 超时未检测到已录入声纹说话" else "⏳ 超时未检测到说话")
+                                    }
+                                    postVoiceState("idle", activeWakeLabel, "", "", null)
+                                    break
+                                }
+
+                                ensureStopped(recorder)
+                                eng.playChime(false)
+
+                                var audioForAsr = recorded
+                                var matchResult: VoiceprintStore.MatchResult? = null
+                                var blockedByPureFilter = false
+
+                                if (eng.speakerReady && enrolledList.isNotEmpty() && !interruptRequested.get()) {
+                                    updateState(if (pureListen) "🛡️ 正在声纹提纯过滤背景声..." else "🛡️ 正在比对离线声纹...")
+                                    val tSpk = System.currentTimeMillis()
+                                    if (pureListen) {
+                                        val pr = purifyAudioByVoiceprints(
+                                            audio = recorded,
+                                            wakeSnippet = wakeSnippet,
+                                            eng = eng,
+                                            profiles = enrolledList,
+                                            vpThreshold = vpThreshold,
+                                            ownerOnly = ownerOnlyFilter
+                                        )
+                                        val spkMs = System.currentTimeMillis() - tSpk
+                                        matchResult = pr.match
+                                        if (pr.audio.size < sr / 4 || matchResult == null || !matchResult.verified) {
+                                            blockedByPureFilter = true
+                                            val topPct = ((matchResult?.score ?: 0f) * 100).toInt()
+                                            addLog("🔒 声纹纯净过滤(${spkMs}ms)：未检测到已录入声纹（最高 ${topPct}% < ${(vpThreshold * 100).toInt()}%），已忽略旁人/视频声音")
+                                        } else {
+                                            audioForAsr = pr.audio
+                                            val pct = (matchResult.score * 100).toInt()
+                                            val badge = if (matchResult.isOwner) "👑 ${matchResult.name}" else "👤 ${matchResult.name}"
+                                            if (pr.filtered) {
+                                                addLog("🛡️ 声纹提纯(${spkMs}ms)：${"%.1f".format(pr.origSec)}s → ${"%.1f".format(pr.keptSec)}s · $badge ($pct%，已滤除旁人/外放声)")
+                                            } else {
+                                                addLog("🛡️ 声纹(${spkMs}ms)：$badge ($pct%, 策略=$policy)")
+                                            }
+                                        }
+                                    } else {
+                                        val combinedForVp = buildVoiceprintAudio(wakeSnippet, recorded)
+                                        val emb = eng.extractSpeakerEmbedding(combinedForVp)
+                                        matchResult = VoiceprintStore.matchAgainst(enrolledList, emb, vpThreshold, ownerOnly = false)
+                                        val spkMs = System.currentTimeMillis() - tSpk
+                                        val pct = (matchResult.score * 100).toInt()
+                                        val badge = when {
+                                            matchResult.isOwner -> "👑 ${matchResult.name}"
+                                            matchResult.verified -> "👤 ${matchResult.name}"
+                                            else -> "🫧 访客"
+                                        }
+                                        addLog("🛡️ 声纹(${spkMs}ms)：$badge ($pct%, 策略=$policy)")
+                                    }
+                                }
+
+                                if (interruptRequested.get() || blockedByPureFilter) {
+                                    postVoiceState("idle", activeWakeLabel, "", "", matchResult)
+                                    break
+                                }
+                                if (policy == "strict" && matchResult != null && matchResult.enrolledCount > 0 && !matchResult.isOwner) {
+                                    addLog("🔒 严格模式：非主人声音，已静默忽略")
+                                    postVoiceState("idle", activeWakeLabel, "", "", matchResult)
+                                    break
+                                }
+
+                                lastSpeakerMatch = matchResult
                                 updateState("🧠 离线识别与思考中...")
                                 val t0 = System.currentTimeMillis()
                                 val transcript = eng.transcribeOffline(audioForAsr)
                                 val asrMs = System.currentTimeMillis() - t0
                                 addLog("📝 识别(${asrMs}ms)：$transcript")
 
-                                if (transcript.isNotBlank() && !interruptRequested.get()) {
-                                    handleTranscriptAndSpeak(transcript, detectedKw, matchResult, eng)
-                                } else {
+                                if (transcript.isBlank() || interruptRequested.get()) {
                                     if (transcript.isBlank()) addLog("🫧 未识别到有效指令")
-                                    postVoiceState("idle", detectedKw, "", "", matchResult)
+                                    postVoiceState("idle", activeWakeLabel, "", "", matchResult)
+                                    break
                                 }
-                                eng.resetKws()
-                                recorder.startRecording()
-                            }
-                        } else {
-                            addLog(if (pureListen) "🫧 超时未检测到已录入声纹说话" else "⏳ 超时未检测到说话")
-                            postVoiceState("idle", detectedKw, "", "", null)
-                        }
 
-                        val cnt = VoiceprintStore.loadAll(this).size
-                        updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
-                        updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
+                                val outcome = handleTranscriptAndSpeak(
+                                    transcript = transcript,
+                                    wakeWord = activeWakeLabel,
+                                    speaker = matchResult,
+                                    eng = eng,
+                                    keepHudForFollowUp = getFollowUpEnabled() && (turnIdx < maxFollowUpTurns)
+                                )
+                                if (!outcome.spokeReply || !outcome.followUpEligible || !getFollowUpEnabled() || interruptRequested.get() || turnIdx >= maxFollowUpTurns) {
+                                    postVoiceState("idle", activeWakeLabel, "", "", null)
+                                    break
+                                }
+                                turnIdx++
+                            }
+                        } finally {
+                            if (autoDuckOn) {
+                                Thread { postVoiceDuck("end") }.start()
+                            }
+                            eng.resetKws()
+                            ensureRecording(recorder)
+                            val cnt = VoiceprintStore.loadAll(this).size
+                            updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
+                            updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -1429,39 +1706,101 @@ class VoiceWakeService : Service() {
         transcript: String,
         wakeWord: String,
         speaker: VoiceprintStore.MatchResult?,
-        eng: VoiceEngine?
-    ) {
+        eng: VoiceEngine?,
+        keepHudForFollowUp: Boolean = false
+    ): TurnOutcome {
         syncTtsFromCore()
         val res = postAssistantCommand(transcript, wakeWord, speaker)
         if (interruptRequested.get()) {
             postVoiceState("idle", wakeWord, "", "", null)
-            return
+            return TurnOutcome(spokeReply = false, followUpEligible = false)
         }
         if (res.optBoolean("canceled", false)) {
             addLog("👋 收到退出指令，已安静退回待机")
-            return
+            return TurnOutcome(spokeReply = false, followUpEligible = false)
         }
         if (res.optBoolean("silent", false)) {
             addLog("🔒 中枢已按严格声纹策略静默拦截")
-            return
+            return TurnOutcome(spokeReply = false, followUpEligible = false)
         }
         val reply = res.optString("reply", "")
         val route = res.optString("route", "")
+        val followUpOk = res.optBoolean("followUpEligible", true)
+        val memTurns = res.optInt("memoryTurns", 0)
         if (reply.isNotBlank()) {
-            addLog("🤖 [$route] $reply")
+            val memTag = if (memTurns > 1) " · 记忆${memTurns}轮" else ""
+            addLog("🤖 [$route$memTag] $reply")
             updateState("🔊 播报中（${getTtsLabelShort()}）：$reply")
             speakSmart(reply, eng)
-            if (!interruptRequested.get()) {
-                val endWait = System.currentTimeMillis() + 1400L
+            if (!interruptRequested.get() && !(keepHudForFollowUp && followUpOk)) {
+                val endWait = System.currentTimeMillis() + 1000L
                 while (System.currentTimeMillis() < endWait && !interruptRequested.get()) {
                     try { Thread.sleep(60L) } catch (_: Exception) {}
                 }
+                postVoiceState("idle", wakeWord, "", "", null)
             }
-            postVoiceState("idle", wakeWord, "", "", null)
+            return TurnOutcome(spokeReply = true, followUpEligible = followUpOk && !interruptRequested.get())
         } else {
             addLog("⚠️ Desk Core 无回复")
             postVoiceState("idle", wakeWord, "", "", speaker)
+            return TurnOutcome(spokeReply = false, followUpEligible = false)
         }
+    }
+
+    private fun syncVoicePrefsFromCore() {
+        try {
+            val conn = (URL("${getCoreUrl()}/api/voice/config").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 900
+                readTimeout = 1000
+            }
+            try {
+                if (conn.responseCode in 200..299) {
+                    val txt = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                    val v = JSONObject(txt).optJSONObject("voice") ?: return
+                    val fu = v.optBoolean("followUpEnabled", true)
+                    val fuSec = v.optInt("followUpSec", 5).coerceIn(3, 10)
+                    val duck = v.optBoolean("autoDuckPcMedia", true)
+                    val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    if (fu != getFollowUpEnabled() || fuSec != getFollowUpSec() || duck != getAutoDuckEnabled()) {
+                        sp.edit()
+                            .putBoolean(KEY_FOLLOW_UP, fu)
+                            .putInt(KEY_FOLLOW_UP_SEC, fuSec)
+                            .putBoolean(KEY_AUTO_DUCK, duck)
+                            .apply()
+                        onStatusChanged?.invoke()
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun pushVoicePrefsToCore() {
+        try {
+            val payload = JSONObject().apply {
+                put("followUpEnabled", getFollowUpEnabled())
+                put("followUpSec", getFollowUpSec())
+                put("autoDuckPcMedia", getAutoDuckEnabled())
+            }
+            httpPostJson("${getCoreUrl()}/api/voice/config", payload, 3000)
+        } catch (e: Exception) {
+            Log.w(TAG, "pushVoicePrefsToCore failed: ${e.message}")
+        }
+    }
+
+    private fun postVoiceDuck(action: String) {
+        try {
+            val resp = httpPostJson("${getCoreUrl()}/api/voice/duck", JSONObject().apply { put("action", action) }, 2200)
+            val obj = JSONObject(resp)
+            if (action == "begin" && obj.optBoolean("ducked", false)) {
+                val title = obj.optString("title", "").trim()
+                addLog("🔇 已暂避电脑媒体${if (title.isNotEmpty()) "（$title）" else ""}，说完自动恢复")
+            } else if (action == "end" && obj.optBoolean("restored", false)) {
+                addLog("▶️ 已自动恢复电脑媒体播放")
+            }
+        } catch (_: Exception) {}
     }
 
     private fun syncTtsFromCore() {
@@ -1605,13 +1944,13 @@ class VoiceWakeService : Service() {
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
         }
-        if (trackForInterrupt) activeHttpConn = conn
+        if (trackForInterrupt) activeHttpConns.add(conn)
         try {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
             val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
             return BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
         } finally {
-            if (trackForInterrupt && activeHttpConn === conn) activeHttpConn = null
+            if (trackForInterrupt) activeHttpConns.remove(conn)
             conn.disconnect()
         }
     }
@@ -1620,7 +1959,10 @@ class VoiceWakeService : Service() {
         loopActive.set(false)
         interruptRequested.set(true)
         engine?.stopSpeaking()
-        try { activeHttpConn?.disconnect() } catch (_: Exception) {}
+        for (c in activeHttpConns) {
+            try { c.disconnect() } catch (_: Exception) {}
+        }
+        activeHttpConns.clear()
         try { activeSseConn?.disconnect() } catch (_: Exception) {}
         try { workerThread?.join(1500) } catch (_: Exception) {}
         workerThread = null
@@ -1633,6 +1975,7 @@ class VoiceWakeService : Service() {
 
     override fun onDestroy() {
         stopLoop()
+        try { ttsExecutor.shutdownNow() } catch (_: Exception) {}
         super.onDestroy()
     }
 }

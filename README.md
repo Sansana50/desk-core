@@ -1,15 +1,15 @@
 # Desk Core
 
 <p align="center">
-  <strong>24 小时独立边缘桌面中枢壳 + PC 无线算力坞 + 离线声纹双语语音助手</strong><br/>
+  <strong>24 小时独立边缘桌面中枢壳 + PC 无线算力坞 + 离线声纹连续对话语音助手</strong><br/>
   零第三方 npm 依赖纯 Node.js · 专为旧安卓平板（Termux）与低功耗 Linux 小盒子打造
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.2.0-0ea5e9?style=flat-square" alt="Version v1.2.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.0-0ea5e9?style=flat-square" alt="Version v1.3.0" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/Android-Desk%20Voice%20(Sherpa--ONNX)-6366f1?style=flat-square" alt="Android Desk Voice" />
-  <img src="https://img.shields.io/badge/TTS-Edge%2024kHz%20%2B%20Offline%20VITS-8b5cf6?style=flat-square" alt="Edge Neural TTS" />
+  <img src="https://img.shields.io/badge/TTS-Pipelined%20Edge%2024kHz%20%2B%20VITS-8b5cf6?style=flat-square" alt="Pipelined Edge Neural TTS" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
 
@@ -21,15 +21,16 @@
 
 ---
 
-## v1.2.0 核心亮点
+## v1.3.0 核心亮点
 
-- **🎙️ 24h 低功耗离线双语唤醒 + 一键校准发音**：基于 `Sherpa-ONNX 2.0.4` 双引擎架构——中文唤醒词走 `zh-en-3M`，纯英文唤醒词（`Gemini`、`Hey Gemini`、`Jarvis`、`Claude`、`DeepSeek`、`Kimi` 等）走独立纯英文 BPE 模型 `gigaspeech-3.3M`，支持 **0.5 秒热生效**与 **「🎙️ 校准发音」** 真实声学音素学习；安静待机总 CPU 仅 **~0.4%**。
-- **🛡️ 离线声纹识别 +「仅听已录入声纹」纯净听写**：本地运行 **3D-Speaker CAM++**（192 维声纹，绝不上传云端），支持机载 3 句录入与 **分级权限 / 严格仅认主人 / 仅识别称呼** 三种策略；开启「仅听已录入声纹」后，通过 **实时 CAM++ 早停 + 滑动窗口声纹提纯** 自动剔除旁边外放视频、电视或路人说话干扰。
-- **🔊 24kHz 自然神经语音（免 Key 免费 · 16 套音色 · 断网兜底）**：内置零依赖微软 Edge 神经语音引擎（`edge-tts.js`，完整实现 `Sec-MS-GEC v2` + 自动校时 + 短句 LRU 缓存），支持晓晓、晓伊、云希、云健、东北话晓北、台湾腔晓臻、粤语晓曼等 16 套自然音色与 5 档语速调节，断网自动无感退回平板本地离线 VITS。
-- **🧠 双轨 AI 语音大脑 + 毫秒级四边流光 & 4 路秒打断**：
-  - **快车道 (`<50ms`)**：本地直控台式机远程开机（WOL）、切歌/音量、息屏/锁屏、副屏开关、番茄钟、查天气/硬件、发测试通知、记便签与语音退出（「算了 / 退下 / 退出」）。
-  - **AI 车道**：自动路由 **主机本地 GPU (Ollama)** → **OpenCode Go API Key 直连**（自动适配 OpenAI / Anthropic / Responses 三协议）→ **本机免费 OpenCode CLI** → **通用 OpenAI 兼容云端 API**。
-  - **零耗电视觉反馈 & 秒打断**：通过 `/api/voice/stream` SSE 毫秒级点亮纯 GPU 四边流光与 7 柱声浪浮窗；支持浮窗「⏹ 停止」、App/通知栏「⏹ 打断」、电脑 `Esc` 键在 **<30ms** 内掐断播报。
+- **💬 短时多轮对话记忆 + 5 秒免唤醒连续追问**：保留最近 **3 分钟 / 5 轮**对话上下文（兼容 OpenCode Go / OpenAI / Anthropic / Responses / CLI），AI 说完后自动开启轻听追问窗口，悬浮 HUD 底部实时呈现 **60 FPS GPU 激光倒计时进度条**，直接接着说就能连聊 4 轮，无声自动安静退回待机。
+- **⚡ 分句流水线 24kHz 自然神经语音（免 Key · 16 套音色 · 断网兜底）**：内置零依赖微软 Edge 神经语音引擎（`edge-tts.js`，`Sec-MS-GEC v2` + 自动校时 + LRU 缓存），支持晓晓、晓伊、云希、云健、东北话晓北、台湾腔晓臻、粤语晓曼等 16 套自然音色；长回复自动按句切分并 **双路并行预合成**，首句到达即刻开播，大幅压低首字等待，断网自动无感回退离线 VITS。
+- **🔇 唤醒自动暂避电脑媒体（Auto-Ducking）**：PC 算力坞在线且 Windows 正在播放音乐/视频时，唤醒命中瞬间自动暂停电脑媒体，待整轮对话（含追问）结束或打断后二次确认状态并自动恢复；语音主动说「暂停音乐」时智能取消恢复不冲突。
+- **⏰ 24h 持久化自然语言定时提醒 / 闹钟**：直接说「15 分钟后提醒我拿外卖」「晚上 10 点半提醒我睡觉」「我有哪些提醒」「取消拿外卖的提醒」，持久化保存至本地；到点自动弹出高亮特效卡片并亮起琥珀金流光，同步推送 `Desk Voice` 响悦耳三连铃音 + 自然语音播报；右侧控台抽屉支持可视化增删与弹性滑入/滑出动画。
+- **🎙️ 24h 低功耗离线双语唤醒 + 声纹纯净听写 + 60 FPS GPU 丝滑动效**：
+  - 基于 `Sherpa-ONNX 2.0.4` 双引擎——中文走 `zh-en-3M`，纯英文唤醒词（`Gemini`、`Hey Gemini`、`Jarvis`、`Claude`、`DeepSeek`、`Kimi` 等）走独立纯英文 BPE 模型 `gigaspeech-3.3M`，支持 0.5 秒热生效与 **「🎙️ 校准发音」**；安静待机总 CPU 仅 **~0.4%**。
+  - 本地运行 **3D-Speaker CAM++** 192 维离线声纹，开启「仅听已录入声纹」后通过 **实时早停 + 滑动窗口提纯** 自动过滤周围外放视频与路人声音。
+  - `/api/voice/stream` SSE 毫秒级驱动 **5 态纯 GPU 四边流光**（聆听 / 连续追问 / 思考 / 播报 / 定时提醒），支持浮窗「⏹ 停止」、App/通知栏「⏹ 打断」、`Esc` 在 `<30ms` 内掐断播报；提醒卡片、状态胶囊、座舱切换与弹窗全面升级纯 `transform` / `opacity` 60 FPS 弹性动效。
 
 ---
 
@@ -42,11 +43,11 @@
   │  • ESP32-S3 传感器节点（温湿度 / 人体雷达 / 光照）       │
   └───────────────────────────┬──────────────────────────────┘
                               ▼
-  ┌─────────── Desk Core v1.2.0 (24/7 平板 Termux / SBC) ────┐
-  │  • 独立自治：时钟 / 天气 / 24h 通知收件箱+验证码 / 便签  │
+  ┌─────────── Desk Core v1.3.0 (24/7 平板 Termux / SBC) ────┐
+  │  • 独立自治：时钟 / 天气 / 24h 通知+验证码 / 定时提醒    │
   │  • 硬件唤醒：原生 UDP Wake-on-LAN 魔术包一键开台式机     │
-  │  • 语音中枢：双轨 AI 大脑 + 微软 Edge 24kHz 神经语音合成 │
-  │  • 实时总线：SSE 四边流光事件流 + 声纹策略/音色双向同步  │
+  │  • 语音中枢：多轮记忆 AI 大脑 + 分句 Edge 24kHz 神经语音 │
+  │  • 实时总线：SSE 五态流光 & 提醒播报 + PC 媒体自动暂避   │
   └───────────────────────────┬──────────────────────────────┘
                               │ 局域网 / Tailscale 自动心跳热挂载
                               ▼
@@ -123,10 +124,15 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/ai/opencode-go/models` | `GET` | 实时拉取 OpenCode Go 模型目录（已填 Key 时精准查询工作区开通清单） |
 | `/api/ai/test` | `POST` | 测试当前 AI 引擎连通性与端到端响应耗时 |
 | `/api/assistant/command` | `POST` | 双轨 AI 语音指令处理入口（声纹鉴权 + 本地快车道 + AI 动作执行） |
-| `/api/voice/stream` | `GET` | 毫秒级 SSE 语音状态与打断事件流（`event: voice` / `event: cancel`） |
+| `/api/voice/stream` | `GET` | 毫秒级 SSE 实时事件流（`event: voice` / `event: cancel` / `event: reminder`） |
 | `/api/voice/state` | `GET` / `POST` | 读取或推送语音助手浮窗状态（`listening` / `thinking` / `speaking` / `idle`） |
-| `/api/voice/cancel` | `POST` | 广播打断事件，秒停本机播报并收起四边流光浮窗 |
+| `/api/voice/cancel` | `POST` | 广播打断事件，秒停本机播报、收起流光并恢复暂避的电脑媒体 |
+| `/api/voice/config` | `GET` / `POST` | 语音进阶偏好双向同步（3 分钟多轮记忆、免唤醒追问秒数、唤醒暂避电脑媒体） |
+| `/api/voice/memory/clear` | `POST` | 一键清空当前短时多轮对话记忆 |
+| `/api/voice/duck` | `POST` | PC 媒体自动暂避接口（`{ action: "begin" \| "end" }`，唤醒暂停、说完恢复） |
 | `/api/voice/policy` | `GET` / `POST` | 声纹安全策略双向同步（`tiered` / `strict` / `identify`） |
+| `/api/reminders` | `GET` / `POST` | 查询待触发定时提醒或创建新提醒（`{ text, delayMin \| delaySec \| triggerAt }`） |
+| `/api/reminders/delete` | `POST` | 按 ID 取消指定定时提醒 |
 | `/api/tts/voices` | `GET` | 获取 16 套微软 Edge 自然神经音色列表与当前配置 |
 | `/api/tts/config` | `GET` / `POST` | 语音播报引擎、音色与语速双向同步 |
 | `/api/tts/synthesize` | `GET` / `POST` | 实时合成 24kHz `audio/mpeg` 自然神经语音（含短句 LRU 缓存） |

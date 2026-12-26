@@ -52,6 +52,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnToggle: Button
     private lateinit var btnWakeScreen: Button
     private lateinit var btnPureListen: Button
+    private lateinit var btnFollowUp: Button
+    private lateinit var btnAutoDuck: Button
     private lateinit var btnCancelEnroll: Button
     private lateinit var btnPolTiered: Button
     private lateinit var btnPolStrict: Button
@@ -381,6 +383,29 @@ class MainActivity : AppCompatActivity() {
         ttsRow.addView(spTtsRate, LinearLayout.LayoutParams(0, dp(38), 1.0f).apply { leftMargin = dp(8) })
         ttsRow.addView(btnTestVoiceNow, LinearLayout.LayoutParams(dp(84), dp(38)).apply { leftMargin = dp(8) })
         ttsCard.addView(ttsRow)
+
+        val enhanceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        btnFollowUp = makeBtn("💬 免唤醒追问：开", "#1d4ed8") {
+            val cur = sp.getBoolean(VoiceWakeService.KEY_FOLLOW_UP, true)
+            sp.edit().putBoolean(VoiceWakeService.KEY_FOLLOW_UP, !cur).apply()
+            VoiceWakeService.addLog("💬 AI 说完后免唤醒追问窗口已${if (!cur) "开启" else "关闭"}")
+            startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_SYNC_VOICE_PREFS })
+            refreshUi()
+        }
+        btnAutoDuck = makeBtn("🔇 唤醒暂避电脑媒体：开", "#0f766e") {
+            val cur = sp.getBoolean(VoiceWakeService.KEY_AUTO_DUCK, true)
+            sp.edit().putBoolean(VoiceWakeService.KEY_AUTO_DUCK, !cur).apply()
+            VoiceWakeService.addLog("🔇 唤醒自动暂停/恢复电脑媒体已${if (!cur) "开启" else "关闭"}")
+            startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_SYNC_VOICE_PREFS })
+            refreshUi()
+        }
+        enhanceRow.addView(btnFollowUp, LinearLayout.LayoutParams(0, dp(35), 1f))
+        enhanceRow.addView(btnAutoDuck, LinearLayout.LayoutParams(0, dp(35), 1.15f).apply { leftMargin = dp(8) })
+        ttsCard.addView(enhanceRow)
         root.addView(ttsCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
@@ -700,6 +725,19 @@ class MainActivity : AppCompatActivity() {
         btnPureListen.background = cardBg(
             Color.parseColor(if (pureOn) "#047857" else "#1e293b"),
             Color.parseColor(if (pureOn) "#6ee7b7" else "#334155")
+        )
+        val followOn = sp.getBoolean(VoiceWakeService.KEY_FOLLOW_UP, true)
+        val followSec = sp.getInt(VoiceWakeService.KEY_FOLLOW_UP_SEC, 5)
+        btnFollowUp.text = if (followOn) "💬 免唤醒追问：开 (${followSec}s)" else "💬 免唤醒追问：关"
+        btnFollowUp.background = cardBg(
+            Color.parseColor(if (followOn) "#1d4ed8" else "#1e293b"),
+            Color.parseColor(if (followOn) "#93c5fd" else "#334155")
+        )
+        val duckOn = sp.getBoolean(VoiceWakeService.KEY_AUTO_DUCK, true)
+        btnAutoDuck.text = if (duckOn) "🔇 唤醒暂避电脑媒体：开" else "🔇 唤醒暂避电脑媒体：关"
+        btnAutoDuck.background = cardBg(
+            Color.parseColor(if (duckOn) "#0f766e" else "#1e293b"),
+            Color.parseColor(if (duckOn) "#5eead4" else "#334155")
         )
     }
 

@@ -342,6 +342,28 @@
             </div>
           </div>
         </div>
+
+        <div id="remindersSection">
+          <div class="ctrl-head-row">
+            <div class="ctrl-section-title">⏰ 定时提醒 / 闹钟 <span class="rem-count-badge" id="remCountBadge" style="display:none;">0</span></div>
+          </div>
+          <div class="rem-card">
+            <div class="rem-list" id="reminderList">
+              <div class="rem-empty">暂无待触发提醒 · 可直接对小七说「15分钟后提醒我拿外卖」</div>
+            </div>
+            <div class="rem-quick-bar">
+              <input class="city-input rem-input" id="remTextInput" type="text" placeholder="提醒内容（如 拿外卖 / 喝水）" />
+              <select class="night-sel rem-delay-sel" id="remDelaySel">
+                <option value="5">5分钟</option>
+                <option value="15" selected>15分钟</option>
+                <option value="30">30分钟</option>
+                <option value="60">1小时</option>
+                <option value="120">2小时</option>
+              </select>
+              <button class="mini-btn accent" type="button" onclick="addQuickReminder()">+ 设提醒</button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -890,6 +912,35 @@
           </div>
         </div>
 
+        <div class="set-grid-2" style="margin-top:0.5rem;">
+          <div class="set-field">
+            <label for="coreVoiceFollowUp">💬 免唤醒连续追问（AI 说完自动轻听）</label>
+            <select class="night-sel" id="coreVoiceFollowUp" style="padding:0.5rem 0.625rem;">
+              <option value="5">开启 · 5 秒追问窗口（推荐）</option>
+              <option value="4">开启 · 4 秒轻快追问</option>
+              <option value="7">开启 · 7 秒充裕追问</option>
+              <option value="0">关闭（每次追问需喊唤醒词）</option>
+            </select>
+          </div>
+          <div class="set-field">
+            <label for="coreVoiceAutoDuck">🔇 唤醒自动暂避电脑媒体 (Auto-Duck)</label>
+            <select class="night-sel" id="coreVoiceAutoDuck" style="padding:0.5rem 0.625rem;">
+              <option value="1">开启（唤醒自动暂停，说完恢复）</option>
+              <option value="0">关闭（保持电脑音视频播放）</option>
+            </select>
+          </div>
+        </div>
+        <div class="set-field" style="margin-top:0.4375rem;">
+          <label for="coreVoiceMemory">🧠 短时多轮对话记忆（3 分钟内自动衔接上下文）</label>
+          <div class="city-form" style="margin-top:0.2rem;">
+            <select class="night-sel" id="coreVoiceMemory" style="flex:1;padding:0.5rem 0.625rem;">
+              <option value="1">开启（保留最近 5 轮 · 3 分钟有效）</option>
+              <option value="0">关闭（每次单轮独立回答）</option>
+            </select>
+            <button class="mini-btn" type="button" id="btnClearMemory" onclick="clearVoiceMemory()">🧹 清空记忆</button>
+          </div>
+        </div>
+
         <div class="set-field" style="margin-top:0.5rem;">
           <label for="coreVoiceTestInput">🎙️ 语音大脑快捷指令测试（支持模拟声纹身份验证）</label>
           <div class="city-form" style="margin-top:0.2rem;">
@@ -937,6 +988,7 @@
       <div class="voice-reply" id="voiceHudReply"></div>
     </div>
     <button class="voice-stop-btn" id="btnVoiceStop" type="button" onclick="cancelVoiceAssistant()" title="打断播报并退出 AI">⏹ 停止</button>
+    <div class="voice-fu-track" id="voiceFuTrack" aria-hidden="true"><div class="voice-fu-bar" id="voiceFuBar"></div></div>
   </div>
 
   <div class="hud-banner" id="hudBanner" onclick="onBannerClick()"></div>

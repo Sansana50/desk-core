@@ -1,5 +1,5 @@
 // =========================================================================
-// Desk Core v1.2.0 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + 离线声纹语音助手引擎
+// Desk Core v1.3.0 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + 离线声纹连续对话语音助手引擎
 // 零第三方依赖纯 Node.js（支持 Mi Pad 4 Termux / Linux 小盒子 / Windows / macOS）
 //
 // 核心能力：
@@ -20,7 +20,7 @@ const wol = require('./wol');
 const assistant = require('./assistant');
 const edgeTts = require('./edge-tts');
 
-const CORE_VERSION = '1.2.0';
+const CORE_VERSION = '1.3.0';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_DIR = path.join(__dirname, 'data');
@@ -29,6 +29,7 @@ const NOTIFY_FILE = path.join(DATA_DIR, 'notifications.json');
 const NOTES_FILE = path.join(DATA_DIR, 'notes.json');
 const WEATHER_CACHE_FILE = path.join(DATA_DIR, 'weather_cache.json');
 const SENSORS_FILE = path.join(DATA_DIR, 'sensors.json');
+const REMINDERS_FILE = path.join(DATA_DIR, 'reminders.json');
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -110,6 +111,12 @@ const DEFAULT_CORE_CONFIG = {
     edgeVoice: 'zh-CN-XiaoxiaoNeural',
     edgeRate: '+5%',
     edgePitch: '+0Hz'
+  },
+  voice: {
+    memoryEnabled: true,
+    followUpEnabled: true,
+    followUpSec: 5,
+    autoDuckPcMedia: true
   },
   ui: DEFAULT_UI_CONFIG
 };
@@ -224,6 +231,17 @@ function normalizeTtsConfig(raw) {
   };
 }
 
+function normalizeVoicePrefs(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const sec = parseInt(src.followUpSec, 10);
+  return {
+    memoryEnabled: src.memoryEnabled !== false,
+    followUpEnabled: src.followUpEnabled !== false,
+    followUpSec: Number.isFinite(sec) ? Math.max(3, Math.min(10, sec)) : 5,
+    autoDuckPcMedia: src.autoDuckPcMedia !== false
+  };
+}
+
 function maskSecret(s) {
   const v = String(s || '').trim();
   if (!v) return '';
@@ -240,6 +258,7 @@ function loadConfig() {
         pcNode: normalizePcNode(parsed.pcNode),
         aiRouter: normalizeAiRouter(parsed.aiRouter),
         tts: normalizeTtsConfig(parsed.tts),
+        voice: normalizeVoicePrefs(parsed.voice),
         ui: normalizeUiConfig(parsed.ui)
       };
     }
@@ -249,6 +268,7 @@ function loadConfig() {
     pcNode: { ...DEFAULT_CORE_CONFIG.pcNode },
     aiRouter: { ...DEFAULT_CORE_CONFIG.aiRouter },
     tts: normalizeTtsConfig(DEFAULT_CORE_CONFIG.tts),
+    voice: normalizeVoicePrefs(DEFAULT_CORE_CONFIG.voice),
     ui: normalizeUiConfig(DEFAULT_UI_CONFIG)
   };
   saveConfig(init);
@@ -425,7 +445,232 @@ function broadcastVoiceCancel(reason) {
     }
   }
   updateVoiceState({ state: 'idle', wakeWord: '', transcript: '', reply: '', speaker: null });
+  endPcMediaDuck('cancel').catch(() => {});
   return voiceCancelSeq;
+}
+
+function broadcastReminderSse(rem) {
+  if (!voiceSseClients.size) return;
+  const spoken = `主人，提醒时间到啦：${rem.text}。`;
+  const payload = `event: reminder\ndata: ${JSON.stringify({ id: rem.id, text: rem.text, spoken, triggerAt: rem.triggerAt, ts: Date.now() })}\n\n`;
+  for (const clientRes of Array.from(voiceSseClients)) {
+    try {
+      clientRes.write(payload);
+    } catch (_) {
+      voiceSseClients.delete(clientRes);
+    }
+  }
+}
+
+// ==================== 24h 持久化定时提醒 / 闹钟调度器 ====================
+let reminderList = loadReminders();
+
+function loadReminders() {
+  try {
+    if (fs.existsSync(REMINDERS_FILE)) {
+      const arr = JSON.parse(fs.readFileSync(REMINDERS_FILE, 'utf8'));
+      if (Array.isArray(arr)) {
+        const cutoff = Date.now() - 24 * 3600 * 1000;
+        return arr.filter(r => r && r.id && r.triggerAt && (!r.fired || r.triggerAt > cutoff)).slice(0, 60);
+      }
+    }
+  } catch (_) {}
+  return [];
+}
+
+function saveReminders() {
+  try {
+    const cutoff = Date.now() - 24 * 3600 * 1000;
+    reminderList = reminderList.filter(r => r && (!r.fired || r.triggerAt > cutoff)).slice(0, 60);
+    fs.writeFileSync(REMINDERS_FILE, JSON.stringify(reminderList, null, 2), 'utf8');
+  } catch (_) {}
+}
+
+function getActiveReminders() {
+  return reminderList
+    .filter(r => !r.fired)
+    .sort((a, b) => a.triggerAt - b.triggerAt);
+}
+
+function addReminder({ text, triggerAt, source = 'voice' }) {
+  const cleanText = String(text || '定时提醒').trim().slice(0, 80) || '定时提醒';
+  const ts = Number(triggerAt);
+  if (!Number.isFinite(ts) || ts < Date.now() + 2000) {
+    return { ok: false, msg: '提醒时间必须在当前时间之后' };
+  }
+  const item = {
+    id: 'rem-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+    text: cleanText,
+    triggerAt: Math.round(ts),
+    createdAt: Date.now(),
+    fired: false,
+    source: String(source || 'voice').slice(0, 16)
+  };
+  reminderList.push(item);
+  saveReminders();
+  return { ok: true, item };
+}
+
+function deleteReminderById(id) {
+  const target = String(id || '').trim();
+  const before = reminderList.length;
+  reminderList = reminderList.filter(r => r.id !== target);
+  if (reminderList.length !== before) {
+    saveReminders();
+    return { ok: true, removed: before - reminderList.length };
+  }
+  return { ok: false, removed: 0, msg: '未找到该提醒' };
+}
+
+function cancelRemindersByKeyword(kw) {
+  const k = String(kw || '').trim().toLowerCase();
+  const active = getActiveReminders();
+  if (!active.length) return { ok: false, removed: 0, msg: '目前没有待触发的提醒哦。' };
+  if (!k || k === 'all' || k === '全部' || k === '所有') {
+    const count = active.length;
+    reminderList = reminderList.filter(r => r.fired);
+    saveReminders();
+    return { ok: true, removed: count, msg: `已取消全部 ${count} 个定时提醒。` };
+  }
+  const matched = active.filter(r => r.text.toLowerCase().includes(k));
+  if (!matched.length) return { ok: false, removed: 0, msg: `没有找到包含「${kw}」的提醒。` };
+  const ids = new Set(matched.map(r => r.id));
+  reminderList = reminderList.filter(r => !ids.has(r.id));
+  saveReminders();
+  return { ok: true, removed: matched.length, msg: `已取消 ${matched.length} 个关于「${matched[0].text}」的提醒。` };
+}
+
+function parseReminderActionSpec(specStr) {
+  const raw = String(specStr || '').trim();
+  const sep = raw.indexOf('|');
+  const timeSpec = (sep >= 0 ? raw.slice(0, sep) : raw).trim();
+  const text = (sep >= 0 ? raw.slice(sep + 1) : '定时提醒').trim() || '定时提醒';
+  const now = Date.now();
+
+  const mRel = timeSpec.match(/^\+?\s*(\d{1,5})\s*(s|sec|秒|m|min|分|h|hr|时|小时)$/i);
+  if (mRel) {
+    const n = parseInt(mRel[1], 10);
+    const u = mRel[2].toLowerCase();
+    const mul = (u.startsWith('h') || u === '时' || u === '小时') ? 3600000
+      : ((u.startsWith('m') || u === '分') ? 60000 : 1000);
+    return { triggerAt: now + n * mul, text };
+  }
+  const mFull = timeSpec.match(/^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/);
+  if (mFull) {
+    const d = new Date(
+      parseInt(mFull[1], 10), parseInt(mFull[2], 10) - 1, parseInt(mFull[3], 10),
+      parseInt(mFull[4], 10), parseInt(mFull[5], 10), parseInt(mFull[6] || '0', 10), 0
+    );
+    return { triggerAt: d.getTime(), text };
+  }
+  const mHm = timeSpec.match(/^(\d{1,2}):(\d{2})$/);
+  if (mHm) {
+    const h = parseInt(mHm[1], 10);
+    const m = parseInt(mHm[2], 10);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      const d = new Date();
+      d.setHours(h, m, 0, 0);
+      if (d.getTime() <= now + 3000) d.setDate(d.getDate() + 1);
+      return { triggerAt: d.getTime(), text };
+    }
+  }
+  return null;
+}
+
+function checkDueReminders() {
+  const now = Date.now();
+  let changed = false;
+  for (const rem of reminderList) {
+    if (!rem.fired && now >= rem.triggerAt) {
+      rem.fired = true;
+      rem.firedAt = now;
+      changed = true;
+      const hm = new Date(rem.triggerAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+      addLocalNotification({
+        source: 'AI · 定时提醒',
+        title: `⏰ 提醒到点 (${hm})`,
+        body: rem.text
+      });
+      broadcastReminderSse(rem);
+      updateVoiceState({
+        state: 'speaking',
+        wakeWord: '⏰ 定时提醒',
+        transcript: `到点提醒 (${hm})`,
+        reply: `主人，提醒时间到啦：${rem.text}。`,
+        computeSource: 'reminder'
+      });
+    }
+  }
+  if (changed) saveReminders();
+}
+
+// ==================== PC 媒体自动暂避（Auto-Ducking） ====================
+const pcMediaDuckState = {
+  active: false,
+  startedAt: 0,
+  safetyTimer: null
+};
+
+async function beginPcMediaDuck() {
+  const prefs = normalizeVoicePrefs(appConfig.voice);
+  if (!prefs.autoDuckPcMedia || !pcState.online || !appConfig.pcNode.baseUrl) {
+    return { ok: true, ducked: false, reason: !prefs.autoDuckPcMedia ? 'disabled' : 'pc-offline' };
+  }
+  if (pcMediaDuckState.active) {
+    return { ok: true, ducked: true, already: true };
+  }
+  try {
+    let media = pcState.status && pcState.status.media;
+    // 若缓存状态超过 1.8 秒，快速向 PC 实时确认当前是否正在播放
+    if (!media || (Date.now() - pcState.lastSeenAt) > 1800) {
+      const fresh = await fetchJsonWithTimeout(appConfig.pcNode.baseUrl + '/api/status', 850, getPcHeaders());
+      if (fresh && fresh.host) {
+        pcState.status = fresh;
+        pcState.lastSeenAt = Date.now();
+        media = fresh.media;
+      }
+    }
+    if (media && media.active && media.playing) {
+      const r = await proxyPcJson('/api/action', 'POST', { action: 'media-playpause' }, 1500);
+      if (r.ok) {
+        pcMediaDuckState.active = true;
+        pcMediaDuckState.startedAt = Date.now();
+        clearTimeout(pcMediaDuckState.safetyTimer);
+        pcMediaDuckState.safetyTimer = setTimeout(() => {
+          pcMediaDuckState.active = false;
+        }, 65000);
+        return { ok: true, ducked: true, title: media.title || '' };
+      }
+    }
+  } catch (_) {}
+  return { ok: true, ducked: false, reason: 'not-playing' };
+}
+
+async function endPcMediaDuck(reason = 'done') {
+  if (!pcMediaDuckState.active) return { ok: true, restored: false };
+  const elapsed = Date.now() - pcMediaDuckState.startedAt;
+  pcMediaDuckState.active = false;
+  clearTimeout(pcMediaDuckState.safetyTimer);
+  pcMediaDuckState.safetyTimer = null;
+  if (!pcState.online || !appConfig.pcNode.baseUrl) return { ok: true, restored: false };
+  try {
+    // 若唤醒后极短时间内就结束/打断，稍等 Windows SMTC 状态回传，防止误判为未暂停
+    if (elapsed < 1000) {
+      await new Promise(r => setTimeout(r, Math.max(250, 1000 - elapsed)));
+    }
+    // 恢复前二次确认当前 PC 仍处于暂停状态，绝不误把已在播放的媒体按暂停
+    const fresh = await fetchJsonWithTimeout(appConfig.pcNode.baseUrl + '/api/status', 1100, getPcHeaders());
+    if (fresh && fresh.host) {
+      pcState.status = fresh;
+      pcState.lastSeenAt = Date.now();
+    }
+    const media = pcState.status && pcState.status.media;
+    if (media && media.active && !media.playing) {
+      const r = await proxyPcJson('/api/action', 'POST', { action: 'media-playpause' }, 1500);
+      return { ok: !!r.ok, restored: !!r.ok, reason };
+    }
+  } catch (_) {}
+  return { ok: true, restored: false, reason };
 }
 
 function updateVoiceState(patch) {
@@ -871,6 +1116,10 @@ function buildUnifiedStatus() {
       compute,
       sensors,
       voice: voiceState,
+      voicePrefs: normalizeVoicePrefs(appConfig.voice),
+      memory: assistant.getMemoryStats(),
+      reminders: getActiveReminders().slice(0, 12),
+      pcMediaDucked: pcMediaDuckState.active,
       uiCommand: latestUiCommand
     },
     updatedAt: Date.now()
@@ -1091,7 +1340,8 @@ const server = http.createServer(async (req, res) => {
         cloudKeyMask: maskSecret(appConfig.aiRouter.cloudApiKey),
         voiceprintPolicy: appConfig.aiRouter.voiceprintPolicy || 'tiered'
       },
-      tts: normalizeTtsConfig(appConfig.tts)
+      tts: normalizeTtsConfig(appConfig.tts),
+      voice: normalizeVoicePrefs(appConfig.voice)
     });
   }
   if (urlPath === '/api/core/config' && req.method === 'POST') {
@@ -1119,9 +1369,66 @@ const server = http.createServer(async (req, res) => {
     if (body.tts) {
       appConfig.tts = normalizeTtsConfig({ ...appConfig.tts, ...body.tts });
     }
+    if (body.voice) {
+      appConfig.voice = normalizeVoicePrefs({ ...appConfig.voice, ...body.voice });
+    }
     saveConfig(appConfig);
     pollPcNodeOnce();
     return sendJson(res, 200, { ok: true, msg: '中枢节点与 AI 配置已保存并立即生效' });
+  }
+
+  // 语音高级交互偏好同步（连续追问、短时记忆、唤醒自动暂避电脑媒体）
+  if (urlPath === '/api/voice/config' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, voice: normalizeVoicePrefs(appConfig.voice), memory: assistant.getMemoryStats() });
+  }
+  if (urlPath === '/api/voice/config' && req.method === 'POST') {
+    if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
+    const body = await readJsonBody(req);
+    appConfig.voice = normalizeVoicePrefs({ ...appConfig.voice, ...(body.voice || body) });
+    saveConfig(appConfig);
+    return sendJson(res, 200, { ok: true, voice: appConfig.voice, msg: '语音交互偏好已保存并同步' });
+  }
+  if (urlPath === '/api/voice/memory/clear' && req.method === 'POST') {
+    if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
+    assistant.clearConversationMemory();
+    return sendJson(res, 200, { ok: true, msg: '短时对话记忆已清空' });
+  }
+
+  // PC 媒体自动暂避（Auto-Ducking：唤醒时自动暂停正在播放的电脑音视频，说完自动恢复）
+  if (urlPath === '/api/voice/duck' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const act = String((body && body.action) || '').trim().toLowerCase();
+    if (act === 'begin' || act === 'pause') {
+      const r = await beginPcMediaDuck();
+      return sendJson(res, 200, r);
+    }
+    const r = await endPcMediaDuck((body && body.reason) || 'voice-done');
+    return sendJson(res, 200, r);
+  }
+
+  // 24h 定时提醒 / 闹钟接口
+  if (urlPath === '/api/reminders' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, items: getActiveReminders() });
+  }
+  if (urlPath === '/api/reminders' && req.method === 'POST') {
+    if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
+    const body = await readJsonBody(req);
+    let triggerAt = Number(body.triggerAt);
+    if (!Number.isFinite(triggerAt) || triggerAt <= 0) {
+      if (body.delaySec != null && Number.isFinite(Number(body.delaySec))) {
+        triggerAt = Date.now() + Math.max(3, Number(body.delaySec)) * 1000;
+      } else if (body.delayMin != null && Number.isFinite(Number(body.delayMin))) {
+        triggerAt = Date.now() + Math.max(1, Number(body.delayMin)) * 60000;
+      }
+    }
+    const r = addReminder({ text: body.text || '定时提醒', triggerAt, source: body.source || 'web' });
+    return sendJson(res, r.ok ? 200 : 400, r.ok ? { ...r, msg: '定时提醒已创建' } : r);
+  }
+  if (urlPath === '/api/reminders/delete' && req.method === 'POST') {
+    if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
+    const body = await readJsonBody(req);
+    const r = deleteReminderById(body.id);
+    return sendJson(res, r.ok ? 200 : 404, r.ok ? { ...r, msg: '提醒已取消' } : r);
   }
 
   // 拉取 OpenCode Go 官方实时对话模型目录（若已填 Key 则精准拉取当前账户已开通的模型）
@@ -1287,8 +1594,10 @@ const server = http.createServer(async (req, res) => {
     const result = await assistant.handleVoiceCommand(cmdText, {
       wakeWord,
       speaker,
+      memoryEnabled: normalizeVoicePrefs(appConfig.voice).memoryEnabled,
       getStatus: () => buildUnifiedStatus(),
       getNotifications: () => getMergedNotifications(),
+      getReminders: () => getActiveReminders(),
       getAiConfig: () => appConfig.aiRouter,
       getPcComputeInfo: () => ({
         pcOnline: pcState.online,
@@ -1309,10 +1618,47 @@ const server = http.createServer(async (req, res) => {
             return { ok: false, msg: e.message };
           }
         }
+        if (a === 'media-pause') {
+          // 若当前 PC 媒体已因唤醒 Auto-Duck 而暂停，直接取消自动恢复即可，避免误把已暂停媒体重新播放
+          if (pcMediaDuckState.active) {
+            pcMediaDuckState.active = false;
+            clearTimeout(pcMediaDuckState.safetyTimer);
+            return { ok: true, msg: '媒体已保持暂停' };
+          }
+          if (pcState.online && pcState.status && pcState.status.media && !pcState.status.media.playing) {
+            return { ok: true, msg: '当前媒体已经是暂停状态' };
+          }
+          return await proxyPcJson('/api/action', 'POST', { action: 'media-playpause' });
+        }
+        if (a === 'media-resume') {
+          if (pcMediaDuckState.active) {
+            pcMediaDuckState.active = false;
+            clearTimeout(pcMediaDuckState.safetyTimer);
+          }
+          if (pcState.online && pcState.status && pcState.status.media && pcState.status.media.playing) {
+            return { ok: true, msg: '媒体正在播放中' };
+          }
+          return await proxyPcJson('/api/action', 'POST', { action: 'media-playpause' });
+        }
         if (a.startsWith('pomo:')) {
           const mins = Math.max(1, Math.min(180, parseInt(a.slice(5), 10) || 25));
           dispatchUiCommand('start-pomo', mins);
           return { ok: true, msg: `已启动 ${mins} 分钟番茄钟` };
+        }
+        if (a.startsWith('remind-ts:')) {
+          const raw = a.slice(10).trim();
+          const sep = raw.indexOf('|');
+          const ts = Number(sep >= 0 ? raw.slice(0, sep) : raw);
+          const text = (sep >= 0 ? raw.slice(sep + 1) : '定时提醒').trim();
+          return addReminder({ text, triggerAt: ts, source: 'voice' });
+        }
+        if (a.startsWith('remind:')) {
+          const parsed = parseReminderActionSpec(a.slice(7));
+          if (!parsed) return { ok: false, msg: '未能解析提醒时间格式' };
+          return addReminder({ text: parsed.text, triggerAt: parsed.triggerAt, source: 'ai' });
+        }
+        if (a.startsWith('remind-cancel:')) {
+          return cancelRemindersByKeyword(a.slice(14));
         }
         if (a === 'test-notify') {
           const item = addLocalNotification({
@@ -1513,9 +1859,19 @@ const server = http.createServer(async (req, res) => {
         });
       }, 3800);
       setTimeout(() => {
+        updateVoiceState({
+          state: 'listening',
+          wakeWord: '💬 继续追问',
+          transcript: '可直接继续说话（5秒无声自动退回）…',
+          reply: '',
+          computeSource: route.activeRoute,
+          speaker: { provided: true, name: '主人', role: 'owner', score: 0.93, verified: true, isOwner: true, enrolledCount: 1 }
+        });
+      }, 6600);
+      setTimeout(() => {
         updateVoiceState({ state: 'idle', wakeWord: '', transcript: '', reply: '', speaker: null });
-      }, 8200);
-      return sendJson(res, 200, { ok: true, msg: '已触发 AI 语音四边流光与浮窗演示' });
+      }, 11600);
+      return sendJson(res, 200, { ok: true, msg: '已触发 AI 语音四边流光与免唤醒追问演示' });
     }
     const pr = await proxyPcJson('/api/action', 'POST', { action: act });
     return sendJson(res, pr.ok ? 200 : (pr.offline ? 503 : 400), pr);
@@ -1559,6 +1915,7 @@ const server = http.createServer(async (req, res) => {
 // ==================== 启动后台定时采样 ====================
 sampleEdgeTelemetry();
 setInterval(sampleEdgeTelemetry, 5000);
+setInterval(checkDueReminders, 1000);
 sampleWeather(false).then(ok => {
   if (!ok) setTimeout(() => sampleWeather(false), 15000);
 });

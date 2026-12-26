@@ -1,7 +1,7 @@
 {
   "name": "desk-core",
-  "version": "1.2.0",
-  "description": "Standalone 24/7 Edge Hub Shell + Offline Dual-Engine Voice Wake, CAM++ Voiceprint Pure-Listen & 24kHz Edge Neural TTS — autonomous tablet dashboard, Wake-on-LAN, ESP32 sensor bus, and seamless Desk Hub PC Compute Dock hot-mounting.",
+  "version": "1.3.0",
+  "description": "Standalone 24/7 Edge Hub Shell + Offline Dual-Engine Voice Wake, Multi-Turn Follow-Up, Pipelined 24kHz Neural TTS, PC Auto-Ducking, Scheduled Voice Reminders & 60 FPS GPU Animations — autonomous tablet dashboard, Wake-on-LAN, ESP32 sensor bus, and seamless Desk Hub PC Compute Dock hot-mounting.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

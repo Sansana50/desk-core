@@ -31,6 +31,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.min
 import kotlin.math.sin
@@ -72,6 +73,7 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
 
     @Volatile
     private var cancelSpeech = false
+    private val mp3SlotCounter = AtomicInteger(0)
 
     @Volatile
     private var activeTrack: AudioTrack? = null
@@ -487,7 +489,8 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
      */
     fun speakMp3Blocking(mp3Bytes: ByteArray): Boolean {
         if (mp3Bytes.size < 256 || cancelSpeech) return false
-        val cacheFile = File(filesDir, "tts_edge_play.mp3")
+        val slot = mp3SlotCounter.getAndIncrement() and 1
+        val cacheFile = File(filesDir, "tts_edge_play_$slot.mp3")
         var mp: MediaPlayer? = null
         return try {
             cacheFile.writeBytes(mp3Bytes)
@@ -559,6 +562,41 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
                 val t = i.toDouble() / sr
                 val env = min(1.0, i / 120.0) * (1.0 - i.toDouble() / noteLen)
                 pcm[offset + i] = (sin(2.0 * PI * f * t) * env * 0.35).toFloat()
+            }
+        }
+        playFloatPcm(pcm, sr)
+    }
+
+    /**
+     * 轻柔追问提示音（极短低音量，提示用户可直接继续说话）
+     */
+    fun playSoftFollowUpTone() {
+        val sr = 16000
+        val noteLen = (sr * 0.065).toInt()
+        val pcm = FloatArray(noteLen)
+        for (i in 0 until noteLen) {
+            val t = i.toDouble() / sr
+            val env = min(1.0, i / 100.0) * (1.0 - i.toDouble() / noteLen)
+            pcm[i] = (sin(2.0 * PI * 880.0 * t) * env * 0.16).toFloat()
+        }
+        playFloatPcm(pcm, sr)
+    }
+
+    /**
+     * 定时提醒到点悦耳三连铃音（C5 -> E5 -> G5 -> C6）
+     */
+    fun playReminderChime() {
+        val sr = 16000
+        val freqs = doubleArrayOf(523.25, 659.25, 783.99, 1046.50)
+        val noteLen = (sr * 0.11).toInt()
+        val pcm = FloatArray(noteLen * freqs.size)
+        for (idx in freqs.indices) {
+            val f = freqs[idx]
+            val offset = idx * noteLen
+            for (i in 0 until noteLen) {
+                val t = i.toDouble() / sr
+                val env = min(1.0, i / 140.0) * (1.0 - i.toDouble() / noteLen)
+                pcm[offset + i] = (sin(2.0 * PI * f * t) * env * 0.36).toFloat()
             }
         }
         playFloatPcm(pcm, sr)

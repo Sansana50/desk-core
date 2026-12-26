@@ -9,33 +9,78 @@
   let latestCore = null;
   let prevPcOnline = null;
   let lastHandledUiCmdId = 0;
+  let prevVoiceTranscript = '';
+  let prevVoiceReply = '';
+  let prevFollowUpStamp = 0;
+  let seenReminderIds = new Set();
+  let remindersFirstRender = true;
+  let lastRemindersSig = '';
 
   function el(id) { return document.getElementById(id); }
+
+  function popTextAnim(node) {
+    if (!node) return;
+    node.classList.remove('voice-txt-pop');
+    void node.offsetWidth;
+    node.classList.add('voice-txt-pop');
+  }
 
   function renderVoiceHud(voice, compute) {
     const hud = el('voiceHud');
     const aura = el('voiceAura');
+    const fuBar = el('voiceFuBar');
     if (!hud) return;
     const st = (voice && voice.state) || 'idle';
+    const allStates = ['state-listening', 'state-thinking', 'state-speaking', 'state-followup', 'state-reminder'];
     if (st === 'idle') {
-      hud.classList.remove('show', 'state-listening', 'state-thinking', 'state-speaking');
-      if (aura) aura.classList.remove('show', 'state-listening', 'state-thinking', 'state-speaking');
+      hud.classList.remove('show', ...allStates);
+      if (aura) aura.classList.remove('show', ...allStates);
+      if (fuBar) fuBar.classList.remove('counting');
+      prevVoiceTranscript = '';
+      prevVoiceReply = '';
+      prevFollowUpStamp = 0;
       return;
     }
-    hud.classList.remove('state-listening', 'state-thinking', 'state-speaking');
-    hud.classList.add('show', 'state-' + st);
+
+    const wakeStr = String(voice.wakeWord || '');
+    const isFollowUp = st === 'listening' && (wakeStr.includes('追问') || voice.mode === 'followup');
+    const isReminder = voice.computeSource === 'reminder' || wakeStr.includes('提醒');
+    const visualState = isReminder ? 'reminder' : (isFollowUp ? 'followup' : st);
+
+    hud.classList.remove(...allStates);
+    hud.classList.add('show', 'state-' + visualState);
     if (aura) {
-      aura.classList.remove('state-listening', 'state-thinking', 'state-speaking');
-      aura.classList.add('show', 'state-' + st);
+      aura.classList.remove(...allStates);
+      aura.classList.add('show', 'state-' + visualState);
+    }
+
+    // 连续追问底部 60 FPS GPU 激光倒计时条
+    if (fuBar) {
+      if (isFollowUp) {
+        const fuSec = (latestCore && latestCore.voicePrefs && Number(latestCore.voicePrefs.followUpSec)) || 5;
+        const stamp = Number(voice.updatedAt || 0) || Date.now();
+        if (stamp !== prevFollowUpStamp) {
+          prevFollowUpStamp = stamp;
+          fuBar.style.setProperty('--fu-dur', `${fuSec}s`);
+          fuBar.classList.remove('counting');
+          void fuBar.offsetWidth;
+          fuBar.classList.add('counting');
+        }
+      } else {
+        fuBar.classList.remove('counting');
+        prevFollowUpStamp = 0;
+      }
     }
 
     const stateLabels = {
       listening: '🎙️ 正在聆听',
+      followup: '💬 免唤醒追问中',
       thinking: '🧠 思考与调度中',
-      speaking: '🔊 语音回复'
+      speaking: '🔊 语音回复',
+      reminder: '⏰ 定时提醒到点'
     };
-    const wakeTxt = voice.wakeWord ? `「${voice.wakeWord}」· ` : '';
-    el('voiceHudState').textContent = wakeTxt + (stateLabels[st] || st);
+    const wakeTxt = wakeStr && !isFollowUp && !isReminder ? `「${wakeStr}」· ` : '';
+    el('voiceHudState').textContent = wakeTxt + (stateLabels[visualState] || st);
     const spkEl = el('voiceHudSpeaker');
     if (spkEl) {
       const spk = voice.speaker;
@@ -58,9 +103,23 @@
       }
     }
     el('voiceHudRoute').textContent = voice.computeSource || (compute && compute.labelZh) || '中枢路由';
-    el('voiceHudTranscript').textContent = voice.transcript || '';
-    el('voiceHudReply').textContent = voice.reply || '';
-    el('voiceHudReply').style.display = voice.reply ? '' : 'none';
+    const nextTrans = voice.transcript || '';
+    const nextReply = voice.reply || '';
+    const transEl = el('voiceHudTranscript');
+    const replyEl = el('voiceHudReply');
+    if (transEl && nextTrans !== prevVoiceTranscript) {
+      transEl.textContent = nextTrans;
+      if (nextTrans) popTextAnim(transEl);
+      prevVoiceTranscript = nextTrans;
+    }
+    if (replyEl && nextReply !== prevVoiceReply) {
+      replyEl.textContent = nextReply;
+      replyEl.style.display = nextReply ? '' : 'none';
+      if (nextReply) popTextAnim(replyEl);
+      prevVoiceReply = nextReply;
+    } else if (replyEl) {
+      replyEl.style.display = nextReply ? '' : 'none';
+    }
   }
 
   function renderAutonomousDock(d, core) {
@@ -207,10 +266,12 @@
       }
     }
 
-    // 检测状态切换并弹出友好提示
+    // 检测状态切换并弹出友好提示 + 胶囊微弹动效
     if (prevPcOnline === false && core.pcOnline === true) {
+      if (pill) { pill.classList.remove('pill-morph'); void pill.offsetWidth; pill.classList.add('pill-morph'); }
       if (typeof showToast === 'function') showToast(`🚀 主机 ${core.pcName} 已上线，算力坞热挂载完成！`);
     } else if (prevPcOnline === true && core.pcOnline === false) {
+      if (pill) { pill.classList.remove('pill-morph'); void pill.offsetWidth; pill.classList.add('pill-morph'); }
       if (typeof showToast === 'function') showToast(`🫧 主机已离线，平板已无缝切回独立自治模式`);
     }
     prevPcOnline = core.pcOnline;
@@ -223,9 +284,15 @@
       restorePcTileLabels();
     }
 
-    // 语音浮窗 + 中枢弹窗同步 + 语音触发的本机 UI 指令（如启动番茄钟）
+    // 语音浮窗 + 中枢弹窗同步 + 定时提醒列表 + 语音触发的本机 UI 指令（如启动番茄钟）
     renderVoiceHud(core.voice, core.compute);
     renderCoreModal(core);
+    renderRemindersList(core.reminders || []);
+    if (el('btnClearMemory') && core.memory) {
+      el('btnClearMemory').textContent = core.memory.turns > 0
+        ? `🧹 清空记忆 (${core.memory.turns}轮)`
+        : '🧹 清空记忆';
+    }
     if (core.uiCommand && core.uiCommand.id && core.uiCommand.id !== lastHandledUiCmdId) {
       if (lastHandledUiCmdId !== 0 && Date.now() - (core.uiCommand.ts || 0) < 30000) {
         if (core.uiCommand.cmd === 'start-pomo' && typeof setPomoPreset === 'function' && typeof togglePomo === 'function') {
@@ -235,6 +302,119 @@
       }
       lastHandledUiCmdId = core.uiCommand.id;
     }
+  };
+
+  function fmtRemClock(ts) {
+    const d = new Date(ts);
+    const now = new Date();
+    const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+  }
+
+  function fmtRemRemain(ts) {
+    const sec = Math.max(0, Math.round((ts - Date.now()) / 1000));
+    if (sec < 60) return `${sec}秒`;
+    const mins = Math.round(sec / 60);
+    if (mins < 60) return `${mins}分`;
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m ? `${h}时${m}分` : `${h}小时`;
+  }
+
+  function escRem(s) {
+    return String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function renderRemindersList(items) {
+    const box = el('reminderList');
+    const badge = el('remCountBadge');
+    if (!box) return;
+    const list = Array.isArray(items) ? items : [];
+    if (badge) {
+      badge.textContent = String(list.length);
+      badge.style.display = list.length > 0 ? 'inline-flex' : 'none';
+    }
+    if (!list.length) {
+      remindersFirstRender = false;
+      if (lastRemindersSig !== 'empty') {
+        lastRemindersSig = 'empty';
+        box.innerHTML = '<div class="rem-empty">暂无待触发提醒 · 可直接对小七说「15分钟后提醒我拿外卖」</div>';
+      }
+      return;
+    }
+    const sig = list.map(r => `${r.id}:${r.triggerAt}:${fmtRemRemain(r.triggerAt)}`).join('|');
+    if (sig === lastRemindersSig) return;
+    lastRemindersSig = sig;
+    box.innerHTML = list.map(r => {
+      const isNew = !remindersFirstRender && !seenReminderIds.has(r.id);
+      return `
+      <div class="rem-item${isNew ? ' rem-enter' : ''}" data-rem-id="${escRem(r.id)}">
+        <span class="rem-time"><span class="rem-bell">⏰</span> ${escRem(fmtRemClock(r.triggerAt))}</span>
+        <span class="rem-text" title="${escRem(r.text)}">${escRem(r.text)}</span>
+        <span class="rem-left">${escRem(fmtRemRemain(r.triggerAt))}</span>
+        <button class="mini-btn" type="button" onclick="deleteReminder('${escRem(r.id)}', this)">✕</button>
+      </div>
+    `;
+    }).join('');
+    list.forEach(r => seenReminderIds.add(r.id));
+    remindersFirstRender = false;
+  }
+
+  window.addQuickReminder = async function () {
+    const inp = el('remTextInput');
+    const sel = el('remDelaySel');
+    const text = inp ? inp.value.trim() : '';
+    const delayMin = sel ? (parseInt(sel.value, 10) || 15) : 15;
+    if (!text) {
+      if (typeof showToast === 'function') showToast('请先输入提醒内容');
+      return;
+    }
+    try {
+      const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
+      const res = await fetcher('./api/reminders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, delayMin, source: 'web' })
+      });
+      const d = await res.json();
+      if (d.ok) {
+        if (inp) inp.value = '';
+        if (typeof showToast === 'function') showToast(`⏰ 已设好 ${delayMin} 分钟后提醒：${text}`);
+        if (typeof pollStatus === 'function') setTimeout(pollStatus, 180);
+      } else {
+        if (typeof showToast === 'function') showToast(d.msg || '创建提醒失败');
+      }
+    } catch (_) {
+      if (typeof showToast === 'function') showToast('创建提醒失败');
+    }
+  };
+
+  window.deleteReminder = async function (id, btnEl) {
+    const row = btnEl && btnEl.closest ? btnEl.closest('.rem-item') : null;
+    if (row) row.classList.add('rem-exit');
+    try {
+      const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
+      const res = await fetcher('./api/reminders/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id })
+      });
+      const d = await res.json();
+      if (typeof showToast === 'function') showToast(d.ok ? '已取消该定时提醒' : (d.msg || '取消失败'));
+      lastRemindersSig = '';
+      if (typeof pollStatus === 'function') setTimeout(pollStatus, 230);
+    } catch (_) {}
+  };
+
+  window.clearVoiceMemory = async function () {
+    try {
+      const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
+      const res = await fetcher('./api/voice/memory/clear', { method: 'POST' });
+      const d = await res.json();
+      if (el('btnClearMemory')) el('btnClearMemory').textContent = '🧹 清空记忆';
+      if (typeof showToast === 'function') showToast(d.ok ? '🧹 已清空短时对话记忆' : '清空失败');
+    } catch (_) {}
   };
 
   let cachedGoModels = [];
@@ -448,6 +628,12 @@
         const tts = d.tts || {};
         if (el('coreTtsProvider')) el('coreTtsProvider').value = tts.provider || 'edge';
         if (el('coreTtsRate')) el('coreTtsRate').value = tts.edgeRate || '+5%';
+        const vp = d.voice || {};
+        if (el('coreVoiceFollowUp')) {
+          el('coreVoiceFollowUp').value = vp.followUpEnabled === false ? '0' : String([4, 5, 7].includes(Number(vp.followUpSec)) ? Number(vp.followUpSec) : 5);
+        }
+        if (el('coreVoiceAutoDuck')) el('coreVoiceAutoDuck').value = vp.autoDuckPcMedia === false ? '0' : '1';
+        if (el('coreVoiceMemory')) el('coreVoiceMemory').value = vp.memoryEnabled === false ? '0' : '1';
         window.loadEdgeTtsVoices(tts.edgeVoice || 'zh-CN-XiaoxiaoNeural');
         window.onCoreAiProviderChange();
         window.refreshOpenCodeGoModels(false);
@@ -486,6 +672,12 @@
         provider: el('coreTtsProvider') ? el('coreTtsProvider').value : 'edge',
         edgeVoice: el('coreTtsVoice') ? el('coreTtsVoice').value : 'zh-CN-XiaoxiaoNeural',
         edgeRate: el('coreTtsRate') ? el('coreTtsRate').value : '+5%'
+      },
+      voice: {
+        memoryEnabled: !el('coreVoiceMemory') || el('coreVoiceMemory').value !== '0',
+        followUpEnabled: !el('coreVoiceFollowUp') || el('coreVoiceFollowUp').value !== '0',
+        followUpSec: el('coreVoiceFollowUp') && parseInt(el('coreVoiceFollowUp').value, 10) > 0 ? parseInt(el('coreVoiceFollowUp').value, 10) : 5,
+        autoDuckPcMedia: !el('coreVoiceAutoDuck') || el('coreVoiceAutoDuck').value !== '0'
       }
     };
     if (goKeyVal) payload.aiRouter.opencodeGoApiKey = goKeyVal;
@@ -613,6 +805,12 @@
           if (data && data.voice) {
             renderVoiceHud(data.voice, data.compute || (latestCore && latestCore.compute));
           }
+        } catch (_) {}
+      });
+      es.addEventListener('reminder', function (ev) {
+        try {
+          if (typeof pollStatus === 'function') setTimeout(pollStatus, 120);
+          if (typeof fetchNotifications === 'function') setTimeout(fetchNotifications, 180);
         } catch (_) {}
       });
       es.onerror = function () {

@@ -1,15 +1,15 @@
 # Desk Core
 
 <p align="center">
-  <strong>24/7 Standalone Edge Hub Shell + On-Demand PC Compute Dock + Offline Voiceprint &amp; Neural TTS Assistant</strong><br/>
+  <strong>24/7 Standalone Edge Hub Shell + On-Demand PC Compute Dock + Continuous Multi-Turn Voiceprint Assistant</strong><br/>
   Zero-dependency pure Node.js central hub built for repurposed Android tablets (Termux) and low-power Linux SBCs
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.2.0-0ea5e9?style=flat-square" alt="Version v1.2.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.0-0ea5e9?style=flat-square" alt="Version v1.3.0" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/Android-Desk%20Voice%20(Sherpa--ONNX)-6366f1?style=flat-square" alt="Android Desk Voice" />
-  <img src="https://img.shields.io/badge/TTS-Edge%2024kHz%20%2B%20Offline%20VITS-8b5cf6?style=flat-square" alt="Edge Neural TTS" />
+  <img src="https://img.shields.io/badge/TTS-Pipelined%20Edge%2024kHz%20%2B%20VITS-8b5cf6?style=flat-square" alt="Pipelined Edge Neural TTS" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
 
@@ -21,15 +21,15 @@
 
 ---
 
-## What's New in v1.2.0
+## What's New in v1.3.0
 
-- **Dual-Engine Bilingual Offline Wake Word + 1-Tap Acoustic Calibration**: Powered by **Sherpa-ONNX 2.0.4** running Chinese/mixed wake words on `zh-en-3M` alongside a dedicated pure-English BPE engine (`gigaspeech-3.3M`, 5.2 MB) for English wake words (`Gemini`, `Hey Gemini`, `Jarvis`, `Claude`, `DeepSeek`, `Kimi`, `Hey Siri`) with zero tone/stress competition, `~0.5s` hot-reload, 1-tap dual-engine acoustic pronunciation calibration (`🎙️ 校准发音`), and `~0.4%` idle CPU via an RMS pre-roll gate.
-- **On-Device CAM++ Voiceprint Verification & Pure-Listen Background Filtering**: Extracts 192-dim speaker embeddings locally (never uploaded) with 3 policies (`tiered` / `strict` / `identify`). With **Pure-Listen (`仅听已录入声纹`)** enabled, real-time CAM++ early-stop + post-recording adaptive sliding-window purification strips out background TV/video playback and non-enrolled voices before ASR transcription.
-- **Zero-Dependency 24 kHz Microsoft Edge Neural TTS (`edge-tts.js`)**: Pure Node.js `tls` + `crypto` implementation of `Sec-MS-GEC v2` with automatic server clock-skew correction and a 32-phrase LRU cache (`<65ms` cached hits). Offers **16 curated natural Chinese, dialect, and bilingual voices** with 5 speed presets and automatic fallback to on-device offline VITS when disconnected.
-- **Dual-Track AI Brain, Millisecond SSE Voice Aura & 4-Way Instant Interrupt**:
-  - **Track 1 Fast-Track (`<50ms`)**: Offline instant execution for Wake-on-LAN, media & volume control, lock/display-off, Pomodoro, weather/hardware queries, test notifications, custom reminders, quick notes, and `<10ms` voice exit phrases.
-  - **Track 2 Smart AI Router**: Automatically routes across **PC Local GPU (Ollama)** → **OpenCode Go Direct API** (Chat Completions / Anthropic Messages / OpenAI Responses + workspace model catalog) → **Local Termux OpenCode CLI** → **Generic OpenAI-Compatible Cloud API**.
-  - **Zero-Drain Visual HUD & `<30ms` Interrupt**: `/api/voice/stream` drives a pure-GPU 4-edge neon breathing aura + 7-bar audio HUD even during StandBy; interrupt anytime from the HUD stop button, Android app/notification, or `Esc`.
+- **Short-Term Multi-Turn Memory + Hands-Free Follow-Up Window**: Maintains a sliding **3-minute / 5-turn** conversation history across OpenCode Go, OpenAI Chat Completions, Anthropic Messages, OpenAI Responses, and OpenCode CLI. After speaking a reply, `Desk Voice` gently opens a configurable **5-second hands-free follow-up window** (up to 4 chained turns) accompanied by a **60 FPS GPU `scaleX` laser countdown bar** on the floating HUD.
+- **Pipelined Sentence-Level 24 kHz Microsoft Edge Neural TTS (`edge-tts.js`)**: Zero-dependency `Sec-MS-GEC v2` client with 16 curated voices and 32-phrase LRU cache. Multi-sentence replies are automatically split and **prefetched 2-wide in parallel** so sentence #1 plays immediately while subsequent sentences synthesize in the background, slashing time-to-first-audio; instant interrupt aborts all in-flight fetches and offline VITS seamlessly takes over when disconnected.
+- **Automatic PC Media Ducking (`Auto-Ducking`)**: When your Windows PC Compute Dock is online and playing audio/video via SMTC, waking the assistant pauses PC playback automatically and verifies paused state before resuming once the full conversation (including follow-ups) ends — with smart conflict prevention if you explicitly ask to pause or resume playback.
+- **24/7 Persistent Natural-Language Reminders & Voice Alarms**: Say phrases like *"remind me in 15 minutes to grab dinner"* or *"remind me at 10:30 PM to sleep"*, list or cancel reminders by voice, or manage them from the control drawer with spring slide-in/slide-out transitions. Due reminders trigger a highlighted card, amber-gold edge aura, 4-note chime, and live neural voice announcement via SSE `event: reminder`.
+- **Dual-Engine Bilingual Wake Word, CAM++ Pure-Listen & Silky 60 FPS GPU Animations**:
+  - **Sherpa-ONNX 2.0.4** runs `zh-en-3M` alongside pure-English BPE `gigaspeech-3.3M` with 1-tap acoustic calibration (`~0.4%` idle CPU) and on-device **CAM++** voiceprint pure-listen filtering.
+  - Pure-GPU `transform`/`opacity` 5-state voice aura (`listening` / `followup` / `thinking` / `speaking` / `reminder`), spring modals, smooth cockpit morphing, and `prefers-reduced-motion` support with zero idle wakeups.
 
 ---
 
@@ -42,12 +42,12 @@
   │  • ESP32-S3 Nodes (Temp/Humidity/Radar/Light)  │
   └──────────────────────┬─────────────────────────┘
                          ▼
-  ┌──────── Desk Core v1.2.0 (24/7 Tablet / SBC) ──┐
-  │  • Autonomous Clock, Weather, Pomodoro, Notes  │
+  ┌──────── Desk Core v1.3.0 (24/7 Tablet / SBC) ──┐
+  │  • Autonomous Clock, Weather, Notes, Reminders │
   │  • 24h Phone Notification Inbox + OTP Extract  │
   │  • Native UDP Wake-on-LAN Magic Packet Sender  │
-  │  • Dual-Track AI Brain + 24kHz Edge Neural TTS │
-  │  • Millisecond SSE Voice Aura & Policy Sync    │
+  │  • Multi-Turn AI Brain + Pipelined 24kHz TTS   │
+  │  • SSE 5-State Aura, Alarms & PC Auto-Ducking  │
   └──────────────────────┬─────────────────────────┘
                          │ Auto-Heartbeat (Hot-Mount)
                          ▼
@@ -118,10 +118,15 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/ai/opencode-go/models` | `GET` | Proxies live OpenCode Go chat model catalog (workspace-scoped when API key is set) |
 | `/api/ai/test` | `POST` | Tests active AI provider connectivity and end-to-end latency |
 | `/api/assistant/command` | `POST` | Dual-track voice command processor with speaker voiceprint guard & action execution |
-| `/api/voice/stream` | `GET` | Millisecond SSE stream for voice HUD (`event: voice`) and instant cancel (`event: cancel`) |
+| `/api/voice/stream` | `GET` | Millisecond SSE stream (`event: voice`, `event: cancel`, `event: reminder`) |
 | `/api/voice/state` | `GET` / `POST` | Read/push AI voice HUD state (`listening` / `thinking` / `speaking` / `idle`) |
-| `/api/voice/cancel` | `POST` | Broadcasts cancel event to abort TTS/HTTP and dismiss the voice aura immediately |
+| `/api/voice/cancel` | `POST` | Broadcasts cancel event to abort TTS/HTTP, dismiss aura, and restore ducked PC media |
+| `/api/voice/config` | `GET` / `POST` | Two-way sync of multi-turn memory, follow-up window seconds, and PC auto-ducking |
+| `/api/voice/memory/clear` | `POST` | Clears the active 3-minute sliding multi-turn conversation memory |
+| `/api/voice/duck` | `POST` | Auto-ducks/restores Windows PC SMTC media (`{ action: "begin" \| "end" }`) |
 | `/api/voice/policy` | `GET` / `POST` | Two-way sync of voiceprint security policy (`tiered` / `strict` / `identify`) |
+| `/api/reminders` | `GET` / `POST` | Lists upcoming reminders or creates a persistent scheduled voice reminder |
+| `/api/reminders/delete` | `POST` | Deletes/cancels a scheduled reminder by ID |
 | `/api/tts/voices` | `GET` | Lists the 16 curated 24 kHz Microsoft Edge neural voices and current TTS config |
 | `/api/tts/config` | `GET` / `POST` | Two-way sync of TTS provider (`edge` / `offline`), voice, and speech rate |
 | `/api/tts/synthesize` | `GET` / `POST` | Synthesizes 24 kHz `audio/mpeg` speech via Edge TTS with in-memory LRU cache |
