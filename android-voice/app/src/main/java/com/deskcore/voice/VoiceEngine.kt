@@ -42,6 +42,7 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
     companion object {
         private const val TAG = "DeskVoiceEngine"
         const val SAMPLE_RATE = 16000
+        private const val KWS_MODEL_VERSION = "zh-en-3M-2025-12-20"
     }
 
     private val kwsLock = Any()
@@ -63,14 +64,20 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
     private fun ensureKwsDir(): File {
         val kwsDir = File(filesDir, "kws")
         if (!kwsDir.exists()) kwsDir.mkdirs()
+        val verFile = File(kwsDir, ".model_ver")
+        val needRefresh = !verFile.exists() || runCatching { verFile.readText(Charsets.UTF_8).trim() }.getOrDefault("") != KWS_MODEL_VERSION
         val files = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt")
         for (name in files) {
             val dst = File(kwsDir, name)
-            if (!dst.exists() || dst.length() < 100) {
+            if (needRefresh || !dst.exists() || dst.length() < 100) {
                 assets.open("models/kws/$name").use { inp ->
                     FileOutputStream(dst).use { out -> inp.copyTo(out) }
                 }
             }
+        }
+        if (needRefresh) {
+            verFile.writeText(KWS_MODEL_VERSION, Charsets.UTF_8)
+            Log.i(TAG, "Updated on-disk KWS model assets to $KWS_MODEL_VERSION")
         }
         return kwsDir
     }

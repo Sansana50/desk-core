@@ -14,7 +14,7 @@ if ($Proxy) { $curlExtra = @('--proxy', $Proxy) }
 
 $downloads = @(
     @{ name = 'sherpa-onnx-2.0.4.aar'; url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar' },
-    @{ name = 'kws-mobile.tar.bz2'; url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01-mobile.tar.bz2' },
+    @{ name = 'kws-zh-en-3M.tar.bz2'; url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2' },
     @{ name = 'silero_vad.int8.onnx'; url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.int8.onnx' },
     @{ name = '3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx'; url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx' },
     @{ name = 'paraformer-zh-small.tar.bz2'; url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2' },
@@ -29,16 +29,17 @@ foreach ($d in $downloads) {
     }
 }
 
-tar.exe -xjf "$tmp\kws-mobile.tar.bz2" -C $mod
+tar.exe -xjf "$tmp\kws-zh-en-3M.tar.bz2" -C $mod
 tar.exe -xjf "$tmp\paraformer-zh-small.tar.bz2" -C $mod
 tar.exe -xjf "$tmp\vits-zh-aishell3.tar.bz2" -C $mod
 
 Copy-Item "$tmp\sherpa-onnx-2.0.4.aar" "$root\app\libs\sherpa-onnx-2.0.4.aar" -Force
-$kws = "$mod\sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01-mobile"
-Copy-Item "$kws\encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" "$root\app\src\main\assets\models\kws\encoder.onnx" -Force
-Copy-Item "$kws\decoder-epoch-12-avg-2-chunk-16-left-64.onnx" "$root\app\src\main\assets\models\kws\decoder.onnx" -Force
-Copy-Item "$kws\joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx" "$root\app\src\main\assets\models\kws\joiner.onnx" -Force
+$kws = "$mod\sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
+Copy-Item "$kws\encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx" "$root\app\src\main\assets\models\kws\encoder.onnx" -Force
+Copy-Item "$kws\decoder-epoch-13-avg-2-chunk-16-left-64.onnx" "$root\app\src\main\assets\models\kws\decoder.onnx" -Force
+Copy-Item "$kws\joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx" "$root\app\src\main\assets\models\kws\joiner.onnx" -Force
 Copy-Item "$kws\tokens.txt" "$root\app\src\main\assets\models\kws\tokens.txt" -Force
+Copy-Item "$kws\en.phone" "$root\app\src\main\assets\models\kws\en.phone" -Force
 Copy-Item "$tmp\silero_vad.int8.onnx" "$root\app\src\main\assets\models\vad\silero_vad.int8.onnx" -Force
 Copy-Item "$tmp\3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx" "$root\app\src\main\assets\models\speaker\campplus.onnx" -Force
 $asr = "$mod\sherpa-onnx-paraformer-zh-small-2024-03-09"
