@@ -372,6 +372,7 @@ let voiceState = {
   updatedAt: 0
 };
 let voiceAutoClearTimer = null;
+let voiceCancelSeq = 0;
 const voiceSseClients = new Set();
 
 function broadcastVoiceSse(vs) {
@@ -384,6 +385,20 @@ function broadcastVoiceSse(vs) {
       voiceSseClients.delete(clientRes);
     }
   }
+}
+
+function broadcastVoiceCancel(reason) {
+  voiceCancelSeq += 1;
+  const payload = `event: cancel\ndata: ${JSON.stringify({ seq: voiceCancelSeq, reason: String(reason || 'user'), ts: Date.now() })}\n\n`;
+  for (const clientRes of Array.from(voiceSseClients)) {
+    try {
+      clientRes.write(payload);
+    } catch (_) {
+      voiceSseClients.delete(clientRes);
+    }
+  }
+  updateVoiceState({ state: 'idle', wakeWord: '', transcript: '', reply: '', speaker: null });
+  return voiceCancelSeq;
 }
 
 function updateVoiceState(patch) {
@@ -1165,6 +1180,13 @@ const server = http.createServer(async (req, res) => {
     const body = await readJsonBody(req);
     const vs = updateVoiceState(body);
     return sendJson(res, 200, { ok: true, voice: vs });
+  }
+
+  // 一键打断 / 退出当前 AI 语音交互（实时广播 cancel 事件通知 Desk Voice 秒掐播报并收起浮窗）
+  if (urlPath === '/api/voice/cancel' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const seq = broadcastVoiceCancel((body && body.reason) || 'ui');
+    return sendJson(res, 200, { ok: true, seq, msg: '已打断并退出语音助手' });
   }
 
   // 测试 AI 引擎连通性（支持携带刚填写但尚未保存的临时 Key/模型立即验证）

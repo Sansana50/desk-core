@@ -121,6 +121,9 @@ class MainActivity : AppCompatActivity() {
         val btnManual = makeBtn("🎙️ 直接说指令", "#6366f1") {
             startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_MANUAL_TRIGGER })
         }
+        val btnInterrupt = makeBtn("⏹ 打断", "#dc2626") {
+            startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_INTERRUPT })
+        }
         val btnSpeak = makeBtn("🔊 测试语音", "#10b981") {
             startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_SPEAK_TEST })
         }
@@ -128,7 +131,7 @@ class MainActivity : AppCompatActivity() {
             val url = etCoreUrl.text.toString().trim().ifEmpty { VoiceWakeService.DEFAULT_CORE_URL }
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         }
-        listOf(btnToggle, btnManual, btnSpeak, btnOpenCore).forEachIndexed { idx, b ->
+        listOf(btnToggle, btnManual, btnInterrupt, btnSpeak, btnOpenCore).forEachIndexed { idx, b ->
             btnRow.addView(b, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
                 if (idx > 0) leftMargin = dp(8)
             })

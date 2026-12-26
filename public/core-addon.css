@@ -457,6 +457,25 @@ body.core-autonomous .pc-only-btn {
   color: #cbd5e1;
   line-height: 1.38;
 }
+.voice-stop-btn {
+  flex: 0 0 auto;
+  align-self: center;
+  height: 2.125rem;
+  padding: 0 0.72rem;
+  border-radius: 0.72rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #fecaca;
+  background: rgba(220, 38, 38, 0.24);
+  border: 1px solid rgba(248, 113, 113, 0.48);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform .14s ease, background .18s ease;
+}
+.voice-stop-btn:active {
+  transform: scale(0.93);
+  background: rgba(220, 38, 38, 0.44);
+}
 
 /* 中枢节点管理弹窗内网格 */
 .core-stat-grid {

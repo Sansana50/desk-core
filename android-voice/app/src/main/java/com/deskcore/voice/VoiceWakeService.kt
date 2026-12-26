@@ -55,6 +55,7 @@ class VoiceWakeService : Service() {
         const val ACTION_ENROLL_CANCEL = "com.deskcore.voice.ENROLL_CANCEL"
         const val ACTION_SYNC_POLICY = "com.deskcore.voice.SYNC_POLICY"
         const val ACTION_UPDATE_KEYWORDS = "com.deskcore.voice.UPDATE_KEYWORDS"
+        const val ACTION_INTERRUPT = "com.deskcore.voice.INTERRUPT"
 
         const val EXTRA_TEXT = "text"
         const val EXTRA_SPEAKER_NAME = "speaker_name"
@@ -119,8 +120,14 @@ class VoiceWakeService : Service() {
     private val loopActive = AtomicBoolean(false)
     private val manualTrigger = AtomicBoolean(false)
     private val enrollCancel = AtomicBoolean(false)
+    private val interruptRequested = AtomicBoolean(false)
     private val pendingEnroll = AtomicReference<EnrollRequest?>(null)
     private var workerThread: Thread? = null
+    private var cancelSseThread: Thread? = null
+    @Volatile
+    private var activeHttpConn: HttpURLConnection? = null
+    @Volatile
+    private var activeSseConn: HttpURLConnection? = null
     private var engine: VoiceEngine? = null
     private var keywordConverter: PinyinKeywordConverter? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -154,12 +161,17 @@ class VoiceWakeService : Service() {
                 Thread {
                     val eng = engine
                     if (eng != null && eng.isReady) {
+                        eng.resetSpeechCancel()
                         addLog("🔊 测试播报：$txt")
                         eng.speakBlocking(txt, getSpeakerId())
                     } else {
                         addLog("⚠️ 离线引擎尚未就绪，请先启动监听")
                     }
                 }.start()
+                return START_STICKY
+            }
+            ACTION_INTERRUPT -> {
+                triggerInterrupt("手动按钮/通知栏", notifyCore = true)
                 return START_STICKY
             }
             ACTION_RUN_TEXT -> {
@@ -284,21 +296,90 @@ class VoiceWakeService : Service() {
         }
     }
 
-    private fun startForegroundCompat(contentText: String) {
+    private fun triggerInterrupt(source: String, notifyCore: Boolean) {
+        interruptRequested.set(true)
+        enrollCancel.set(true)
+        engine?.stopSpeaking()
+        try { activeHttpConn?.disconnect() } catch (_: Exception) {}
+        activeHttpConn = null
+        addLog("⏹ 已打断当前语音交互（来源：$source）")
+        val cnt = VoiceprintStore.loadAll(this).size
+        if (running) {
+            updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
+        }
+        if (notifyCore) {
+            Thread {
+                try {
+                    httpPostJson("${getCoreUrl()}/api/voice/state", JSONObject().apply { put("state", "idle") }, 2000)
+                } catch (_: Exception) {}
+            }.start()
+        }
+    }
+
+    /**
+     * 零 CPU 后台 SSE 订阅：监听网页端点击「⏹ 停止」按钮下发的 cancel 事件，20ms 内掐断本机播报
+     */
+    private fun startCancelSseWatcher() {
+        cancelSseThread = Thread({
+            while (loopActive.get()) {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL("${getCoreUrl()}/api/voice/stream").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 4000
+                        readTimeout = 0 // 阻塞等待 SSE 推送，空闲 0 CPU
+                        setRequestProperty("Accept", "text/event-stream")
+                    }
+                    activeSseConn = conn
+                    if (conn.responseCode in 200..299) {
+                        BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
+                            while (loopActive.get()) {
+                                val line = br.readLine() ?: break
+                                if (line.trim() == "event: cancel") {
+                                    triggerInterrupt("桌面浮窗停止按钮", notifyCore = false)
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try { conn?.disconnect() } catch (_: Exception) {}
+                    if (activeSseConn === conn) activeSseConn = null
+                }
+                if (loopActive.get()) {
+                    try { Thread.sleep(3000L) } catch (_: Exception) {}
+                }
+            }
+        }, "DeskVoiceCancelSse").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun buildServiceNotification(contentText: String): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val stopPending = PendingIntent.getService(
+            this, 1,
+            Intent(this, VoiceWakeService::class.java).apply { action = ACTION_INTERRUPT },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("小七语音 · 24h 离线唤醒与声纹")
             .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_media_pause, "⏹ 打断播报", stopPending)
             .build()
+    }
 
+    private fun startForegroundCompat(contentText: String) {
+        val notif = buildServiceNotification(contentText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         } else {
@@ -308,20 +389,7 @@ class VoiceWakeService : Service() {
 
     private fun updateNotification(contentText: String) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val openIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("小七语音 · 24h 离线唤醒与声纹")
-            .setContentText(contentText)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setOngoing(true)
-            .setSilent(true)
-            .setContentIntent(openIntent)
-            .build()
-        nm.notify(NOTIF_ID, notif)
+        nm.notify(NOTIF_ID, buildServiceNotification(contentText))
     }
 
     private fun createNotificationChannel() {
@@ -405,6 +473,7 @@ class VoiceWakeService : Service() {
             }
 
             syncPolicyFromCore()
+            startCancelSseWatcher()
 
             val sr = VoiceEngine.SAMPLE_RATE
             val minBuf = AudioRecord.getMinBufferSize(
@@ -510,6 +579,8 @@ class VoiceWakeService : Service() {
                         ringFrames.clear()
                         kwsBatch.clear()
                         kwsActive = false
+                        interruptRequested.set(false)
+                        eng.resetSpeechCancel()
 
                         // 瞬间触发点亮屏幕 + SSE 四边流光聆听动画
                         wakeScreenBriefly()
@@ -525,14 +596,17 @@ class VoiceWakeService : Service() {
                         recorder.startRecording()
 
                         val recorded = recordCommandWithVad(recorder, eng, chunkSamples, 4500L, 8500L)
-                        if (recorded != null && recorded.size >= sr / 4) {
+                        if (interruptRequested.get()) {
+                            addLog("⏹ 聆听已手动中止")
+                            postVoiceState("idle", detectedKw, "", "", null)
+                        } else if (recorded != null && recorded.size >= sr / 4) {
                             recorder.stop()
                             eng.playChime(false)
 
                             val policy = syncPolicyFromCore()
                             val enrolledList = VoiceprintStore.loadAll(this)
                             var matchResult: VoiceprintStore.MatchResult? = null
-                            if (eng.speakerReady && enrolledList.isNotEmpty()) {
+                            if (eng.speakerReady && enrolledList.isNotEmpty() && !interruptRequested.get()) {
                                 updateState("🛡️ 正在比对离线声纹...")
                                 val tSpk = System.currentTimeMillis()
                                 val combinedForVp = buildVoiceprintAudio(wakeSnippet, recorded)
@@ -548,7 +622,11 @@ class VoiceWakeService : Service() {
                                 addLog("🛡️ 声纹(${spkMs}ms)：$badge (${pct}%, 策略=$policy)")
                             }
 
-                            if (policy == "strict" && matchResult != null && matchResult.enrolledCount > 0 && !matchResult.isOwner) {
+                            if (interruptRequested.get()) {
+                                postVoiceState("idle", detectedKw, "", "", null)
+                                eng.resetKws()
+                                recorder.startRecording()
+                            } else if (policy == "strict" && matchResult != null && matchResult.enrolledCount > 0 && !matchResult.isOwner) {
                                 addLog("🔒 严格模式：非主人声音，已静默忽略")
                                 postVoiceState("idle", detectedKw, "", "", matchResult)
                                 eng.resetKws()
@@ -560,10 +638,10 @@ class VoiceWakeService : Service() {
                                 val asrMs = System.currentTimeMillis() - t0
                                 addLog("📝 识别(${asrMs}ms)：$transcript")
 
-                                if (transcript.isNotBlank()) {
+                                if (transcript.isNotBlank() && !interruptRequested.get()) {
                                     handleTranscriptAndSpeak(transcript, detectedKw, matchResult, eng)
                                 } else {
-                                    addLog("🫧 未识别到有效指令")
+                                    if (transcript.isBlank()) addLog("🫧 未识别到有效指令")
                                     postVoiceState("idle", detectedKw, "", "", matchResult)
                                 }
                                 eng.resetKws()
@@ -625,6 +703,8 @@ class VoiceWakeService : Service() {
             return
         }
         enrolling = true
+        interruptRequested.set(false)
+        eng.resetSpeechCancel()
         val wk = primaryWakeLabel()
         val prompts = listOf(
             "$wk，今天天气怎么样",
@@ -722,7 +802,7 @@ class VoiceWakeService : Service() {
         var speechStartMs = startMs
         var lastSpeechMs = startMs
 
-        while (loopActive.get() && !enrollCancel.get()) {
+        while (loopActive.get() && !enrollCancel.get() && !interruptRequested.get()) {
             val now = System.currentTimeMillis()
             val elapsed = now - startMs
             if (!speechStarted && elapsed > noSpeechTimeoutMs) return null
@@ -768,6 +848,14 @@ class VoiceWakeService : Service() {
         eng: VoiceEngine?
     ) {
         val res = postAssistantCommand(transcript, wakeWord, speaker)
+        if (interruptRequested.get()) {
+            postVoiceState("idle", wakeWord, "", "", null)
+            return
+        }
+        if (res.optBoolean("canceled", false)) {
+            addLog("👋 收到退出指令，已安静退回待机")
+            return
+        }
         if (res.optBoolean("silent", false)) {
             addLog("🔒 中枢已按严格声纹策略静默拦截")
             return
@@ -778,8 +866,13 @@ class VoiceWakeService : Service() {
             addLog("🤖 [$route] $reply")
             updateState("🔊 播报中：$reply")
             eng?.speakBlocking(reply, getSpeakerId())
-            // 播报结束后留 1.5 秒给用户扫一眼字幕，再优雅收起四边流光与语音浮窗
-            try { Thread.sleep(1500L) } catch (_: Exception) {}
+            // 若未被中途打断，留 1.4 秒给用户扫一眼字幕再优雅收起四边流光与语音浮窗
+            if (!interruptRequested.get()) {
+                val endWait = System.currentTimeMillis() + 1400L
+                while (System.currentTimeMillis() < endWait && !interruptRequested.get()) {
+                    try { Thread.sleep(60L) } catch (_: Exception) {}
+                }
+            }
             postVoiceState("idle", wakeWord, "", "", null)
         } else {
             addLog("⚠️ Desk Core 无回复")
@@ -863,7 +956,7 @@ class VoiceWakeService : Service() {
                 put("wakeWord", wakeWord)
                 if (speaker != null) put("speaker", speaker.toJson())
             }
-            val resp = httpPostJson("${getCoreUrl()}/api/assistant/command", payload, 38000)
+            val resp = httpPostJson("${getCoreUrl()}/api/assistant/command", payload, 38000, trackForInterrupt = true)
             JSONObject(resp)
         } catch (e: Exception) {
             addLog("❌ 连接 Desk Core 失败：${e.message}")
@@ -875,7 +968,7 @@ class VoiceWakeService : Service() {
         }
     }
 
-    private fun httpPostJson(urlStr: String, body: JSONObject, timeoutMs: Int): String {
+    private fun httpPostJson(urlStr: String, body: JSONObject, timeoutMs: Int, trackForInterrupt: Boolean = false): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 4000
@@ -883,19 +976,26 @@ class VoiceWakeService : Service() {
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
         }
+        if (trackForInterrupt) activeHttpConn = conn
         try {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
             val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
             return BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
         } finally {
+            if (trackForInterrupt && activeHttpConn === conn) activeHttpConn = null
             conn.disconnect()
         }
     }
 
     private fun stopLoop() {
         loopActive.set(false)
+        interruptRequested.set(true)
+        engine?.stopSpeaking()
+        try { activeHttpConn?.disconnect() } catch (_: Exception) {}
+        try { activeSseConn?.disconnect() } catch (_: Exception) {}
         try { workerThread?.join(1500) } catch (_: Exception) {}
         workerThread = null
+        cancelSseThread = null
         try { wakeLock?.release() } catch (_: Exception) {}
         wakeLock = null
         running = false

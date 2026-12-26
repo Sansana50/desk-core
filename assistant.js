@@ -254,6 +254,11 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     return null;
   }
 
+  // 0. 语音退出 / 取消口令（误唤醒时秒级安静退场，不耗 AI、不播报）
+  if (/^(算了|没事|没事了|没啥事|退下|退下吧|取消|不用|不用了|退出|停止|闭嘴|停下|别说了|安静|走开|拜拜|再见|滚|cancel|stop|exit|nevermind|bye)$/i.test(clean)) {
+    return { handled: true, canceled: true, silent: true, route: 'fast-cancel', actions: [], reply: '' };
+  }
+
   // 身份查询（“我是谁 / 认识我的声音吗”）
   if (/^(我是谁|你认识我吗|听出我是谁|猜猜我是谁|声纹状态)$/.test(clean)) {
     if (!speaker.provided || speaker.enrolledCount <= 0) {
@@ -730,9 +735,28 @@ async function handleVoiceCommand(rawText, ctx) {
     speaker
   });
 
-  // 1) 优先走本地快车道（<50ms，带声纹权限保护）
+  // 1) 优先走本地快车道（<50ms，带声纹权限保护与语音退出指令）
   const fast = await tryFastTrack(text, ctx, speaker, policy);
   if (fast && fast.handled) {
+    if (fast.silent || fast.canceled) {
+      ctx.setVoiceState({
+        state: 'idle',
+        wakeWord: ctx.wakeWord || '小七小七',
+        transcript: '',
+        reply: '',
+        speaker: null
+      });
+      return {
+        ok: true,
+        canceled: !!fast.canceled,
+        silent: true,
+        transcript: text,
+        reply: '',
+        actions: [],
+        route: fast.route,
+        speaker
+      };
+    }
     const spoken = sanitizeForSpeech(fast.reply);
     ctx.setVoiceState({
       state: 'speaking',

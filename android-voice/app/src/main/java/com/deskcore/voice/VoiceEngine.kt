@@ -61,6 +61,33 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
     var speakerReady = false
         private set
 
+    @Volatile
+    private var cancelSpeech = false
+
+    @Volatile
+    private var activeTrack: AudioTrack? = null
+
+    fun resetSpeechCancel() {
+        cancelSpeech = false
+    }
+
+    /**
+     * 立即打断当前语音合成或正在播放的 AudioTrack（~40ms 内静音退场）
+     */
+    fun stopSpeaking() {
+        cancelSpeech = true
+        val t = activeTrack
+        if (t != null) {
+            try {
+                if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    t.pause()
+                    t.flush()
+                    t.stop()
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
     private fun ensureKwsDir(): File {
         val kwsDir = File(filesDir, "kws")
         if (!kwsDir.exists()) kwsDir.mkdirs()
@@ -304,14 +331,15 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
     }
 
     /**
-     * 离线中文语音合成并通过平板扬声器同步播放
+     * 离线中文语音合成并通过平板扬声器同步播放（支持 stopSpeaking() 40ms 内随时打断）
      */
     fun speakBlocking(text: String, speakerId: Int = 10, speed: Float = 1.08f) {
         val engine = tts ?: return
         val clean = text.trim()
-        if (clean.isEmpty()) return
+        if (clean.isEmpty() || cancelSpeech) return
         try {
             val audio = engine.generate(text = clean, sid = speakerId, speed = speed)
+            if (cancelSpeech) return
             if (audio.samples.isNotEmpty()) {
                 playFloatPcm(audio.samples, audio.sampleRate)
             }
@@ -369,14 +397,25 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
             .setTransferMode(AudioTrack.MODE_STATIC)
             .build()
         try {
+            activeTrack = track
+            if (cancelSpeech) return
             track.write(shorts, 0, shorts.size)
             track.play()
-            val durationMs = (samples.size * 1000L / sampleRate) + 120L
-            Thread.sleep(durationMs)
-            track.stop()
+            val endAt = System.currentTimeMillis() + (samples.size * 1000L / sampleRate) + 100L
+            while (System.currentTimeMillis() < endAt && !cancelSpeech) {
+                Thread.sleep(40L)
+            }
+            try {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                    track.flush()
+                }
+                track.stop()
+            } catch (_: Exception) {}
         } catch (e: Exception) {
             Log.e(TAG, "AudioTrack play error: ${e.message}")
         } finally {
+            if (activeTrack === track) activeTrack = null
             track.release()
         }
     }

@@ -463,6 +463,28 @@
     }
   };
 
+  window.cancelVoiceAssistant = async function () {
+    // 先本地秒收起动效，零等待手感
+    renderVoiceHud({ state: 'idle' }, latestCore && latestCore.compute);
+    try {
+      const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
+      await fetcher('./api/voice/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'ui-stop' })
+      });
+    } catch (_) {}
+  };
+
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape') {
+      const hud = el('voiceHud');
+      if (hud && hud.classList.contains('show')) {
+        window.cancelVoiceAssistant();
+      }
+    }
+  });
+
   window.triggerVoiceHudDemo = async function () {
     if (el('modalCore')) el('modalCore').classList.remove('open');
     if (typeof doAction === 'function') await doAction('demo-voice');
