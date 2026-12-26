@@ -22,6 +22,9 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            isDebuggable = false
+            // 沿用本机 debug 签名，方便直接覆盖升级且免除 Android 16 对可调试包的 16KB 弹窗警告
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
@@ -39,6 +42,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // 压缩打包原生 .so，既缩小 APK 体积又避免 Android 16 未压缩库 16KB zip-offset 对齐警告
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
