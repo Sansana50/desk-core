@@ -1,7 +1,7 @@
 {
   "name": "desk-core",
-  "version": "1.0.0",
-  "description": "Standalone 24/7 Edge Hub Shell for repurposed tablets & Linux SBCs — autonomous dashboard, Wake-on-LAN, ESP32 sensor/voice bus, and seamless Desk Hub PC Compute Dock hot-mounting.",
+  "version": "1.2.0",
+  "description": "Standalone 24/7 Edge Hub Shell + Offline Dual-Engine Voice Wake, CAM++ Voiceprint Pure-Listen & 24kHz Edge Neural TTS — autonomous tablet dashboard, Wake-on-LAN, ESP32 sensor bus, and seamless Desk Hub PC Compute Dock hot-mounting.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

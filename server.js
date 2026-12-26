@@ -1,5 +1,5 @@
 // =========================================================================
-// Desk Core v1.0.0 — 24 小时独立边缘中枢壳 + PC 无线算力坞引擎
+// Desk Core v1.2.0 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + 离线声纹语音助手引擎
 // 零第三方依赖纯 Node.js（支持 Mi Pad 4 Termux / Linux 小盒子 / Windows / macOS）
 //
 // 核心能力：
@@ -20,7 +20,7 @@ const wol = require('./wol');
 const assistant = require('./assistant');
 const edgeTts = require('./edge-tts');
 
-const CORE_VERSION = '1.0.0';
+const CORE_VERSION = '1.2.0';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_DIR = path.join(__dirname, 'data');
