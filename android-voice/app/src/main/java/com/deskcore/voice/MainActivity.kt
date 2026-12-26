@@ -200,7 +200,7 @@ class MainActivity : AppCompatActivity() {
             refreshUi()
         }
         threshRow.addView(tvThreshold, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        threshRow.addView(btnWakeScreen, LinearLayout.LayoutParams(dp(122), dp(30)).apply { leftMargin = dp(8) })
+        threshRow.addView(btnWakeScreen, LinearLayout.LayoutParams(dp(132), dp(34)).apply { leftMargin = dp(8) })
         kwCard.addView(threshRow)
 
         val seek = SeekBar(this).apply {
@@ -393,6 +393,9 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             textSize = 12.5f
             isAllCaps = false
+            setPadding(dp(8), 0, dp(8), 0)
+            minHeight = 0
+            minimumHeight = 0
             background = cardBg(Color.parseColor(colorHex), Color.parseColor("#44ffffff"))
             setOnClickListener { onClick() }
         }
