@@ -240,7 +240,7 @@ class VoiceWakeService : Service() {
                 val cnt = VoiceprintStore.loadAll(this).size
                 updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
                 updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
-                addLog("🎯 唤醒词已热更新生效：$activeWakeWordsDisplay")
+                addLog("🎯 唤醒词已热更新生效：$activeWakeWordsDisplay（共 ${res.totalRulesCount} 组音素规则）")
                 val preview = res.keywordsFileContent.lines().joinToString(" | ")
                 Log.i(TAG, "Active KWS tokens: $preview")
             } else {
@@ -389,6 +389,7 @@ class VoiceWakeService : Service() {
                 if (kwRes.activeDisplayWords.isNotEmpty()) {
                     activeWakeWordsDisplay = kwRes.activeDisplayWords.joinToString(" / ")
                 }
+                Log.i(TAG, "Init KWS rules (${kwRes.totalRulesCount}): ${kwRes.keywordsFileContent.lines().joinToString(" | ")}")
                 eng.initAll(kwRes.keywordsFileContent, getKwsThreshold()) { step ->
                     updateState(step)
                     updateNotification(step)

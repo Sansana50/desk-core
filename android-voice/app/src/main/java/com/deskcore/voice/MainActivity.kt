@@ -146,7 +146,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         kwCard.addView(TextView(this).apply {
-            text = "🎯 自定义离线唤醒词（直接输入汉字，逗号分隔，保存后 1 秒热生效）"
+            text = "🎯 自定义离线唤醒词（支持中文与 Gemini/Jarvis/Claude 等英文名，保存后 1 秒热生效）"
             setTextColor(Color.parseColor("#7dd3fc"))
             textSize = 13.5f
             setPadding(0, 0, 0, dp(4))
