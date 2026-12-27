@@ -1,12 +1,13 @@
 {
   "name": "desk-core",
-  "version": "1.3.3",
-  "description": "Standalone 24/7 Edge Hub Shell + Offline Dual-Engine Voice Wake, Multi-Prototype Self-Evolving Voiceprint, Shared DeskMemory (Muse Sync), Pipelined 24kHz Neural TTS, Scheduled Voice Reminders & 60 FPS GPU Animations.",
+  "version": "1.4.0",
+  "description": "Standalone 24/7 Edge Hub Shell + Wireless PC Compute Dock, Streaming LLM Sentence-Prewarmed 24kHz Neural TTS, Offline Dual-Engine Voice Wake, Self-Evolving Voiceprint, ESP32 Presence Automation & JSON Widgets.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "test": "node --test test/*.test.js",
-    "check": "node --check server.js && node --check assistant.js && node --check edge-tts.js && node --check src/config.js && node --check src/reminders.js && node --check src/voice-duck.js && node --check src/pc-dock.js && node --check src/life-memory.js && node --check src/ai/actions.js && node --check src/ai/memory.js && node --check public/core-addon.js"
+    "sync-ui": "node scripts/sync-shared-ui.js",
+    "check": "node --check server.js && node --check assistant.js && node --check edge-tts.js && node --check src/security.js && node --check src/config-schema.js && node --check src/config.js && node --check src/otp.js && node --check src/weather.js && node --check src/widgets.js && node --check src/reminders.js && node --check src/voice-duck.js && node --check src/pc-dock.js && node --check src/life-memory.js && node --check src/ai/actions.js && node --check src/ai/memory.js && node --check public/app.js && node --check public/core-addon.js"
   },
   "engines": {
     "node": ">=18.0.0"
@@ -23,6 +24,8 @@
     "termux",
     "wake-on-lan",
     "esp32",
+    "sherpa-onnx",
+    "voice-assistant",
     "dashboard",
     "tablet",
     "zero-dependency",

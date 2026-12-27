@@ -6,23 +6,29 @@
 
 const fs = require('fs');
 const edgeTts = require('../edge-tts');
+const {
+  isLoopbackIP,
+  isAllowedIP,
+  timingSafeTokenMatch,
+  isRequestAuthorized: baseIsRequestAuthorized,
+  validateExternalHttpUrl,
+  isSafeAppTarget,
+  guardCustomActionsWrite,
+  writeJsonAtomicSync,
+  readJsonBody
+} = require('./security');
+const {
+  DEFAULT_UI_CONFIG: BASE_UI_CONFIG,
+  normalizeServiceMode,
+  normalizeLunarMode,
+  normalizeCustomActions,
+  normalizeCustomWidgets,
+  normalizeUiConfig: baseNormalizeUiConfig
+} = require('./config-schema');
 
 const DEFAULT_UI_CONFIG = {
-  title: '桌面中枢',
-  lang: 'auto',
-  theme: 'ocean',
-  clock24h: true,
-  showSeconds: true,
-  showLunar: 'auto',
-  primaryDrive: 'auto',
-  highlightKeywords: ['Claude', 'AI', 'Bot', 'Antigravity'],
-  ignorePeers: [],
-  sunshinePort: 47990,
-  diskWarnGB: 25,
-  diskHotGB: 12,
-  services: { tailscale: 'auto', spacedesk: 'auto', sunshine: 'auto', rdp: 'auto' },
-  quickCities: ['北京', '上海', '广州', '深圳', '杭州', '成都'],
-  customActions: []
+  ...BASE_UI_CONFIG,
+  title: '桌面中枢'
 };
 
 const DEFAULT_CORE_CONFIG = {
@@ -60,25 +66,15 @@ const DEFAULT_CORE_CONFIG = {
     memoryEnabled: true,
     followUpEnabled: true,
     followUpSec: 5,
-    // 默认关闭，避免唤醒语音助手时打断正在播放的电脑音乐；用户可在设置中按需开启
-    autoDuckPcMedia: false
+    autoDuckPcMedia: false,
+    knownEnrolledCount: 0
+  },
+  sensorAutomation: {
+    wakeOnPresence: true,
+    standbyOnLeaveSec: 0
   },
   ui: DEFAULT_UI_CONFIG
 };
-
-// 仅放行本机、常见局域网私网与 Tailscale (100.64.0.0/10)
-function isAllowedIP(rawIp) {
-  if (!rawIp) return false;
-  const ip = String(rawIp).replace(/^::ffff:/, '');
-  if (ip === '127.0.0.1' || ip === '::1' || ip === 'localhost') return true;
-  if (ip.startsWith('192.168.') || ip.startsWith('10.')) return true;
-  const parts = ip.split('.').map(Number);
-  if (parts.length === 4 && parts.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
-  }
-  return false;
-}
 
 function getAuthToken() {
   return String(process.env.DESK_CORE_TOKEN || process.env.DESK_HUB_TOKEN || '').trim();
@@ -86,70 +82,11 @@ function getAuthToken() {
 
 function isRequestAuthorized(req, parsedUrl, tokenOverride) {
   const token = tokenOverride !== undefined ? String(tokenOverride || '').trim() : getAuthToken();
-  if (!token) return true;
-  const h = String((req && req.headers && (req.headers['x-deskhub-token'] || req.headers['authorization'])) || '')
-    .replace(/^Bearer\s+/i, '').trim();
-  const q = parsedUrl && parsedUrl.searchParams ? String(parsedUrl.searchParams.get('token') || '').trim() : '';
-  return h === token || q === token;
-}
-
-function normalizeServiceMode(v) {
-  if (v === 'show' || v === 'hide' || v === 'auto') return v;
-  if (v === true) return 'auto';
-  if (v === false) return 'hide';
-  return 'auto';
-}
-
-function normalizeCustomActions(arr) {
-  if (!Array.isArray(arr)) return [];
-  const out = [];
-  for (const raw of arr) {
-    if (!raw || typeof raw !== 'object') continue;
-    const type = ['webhook', 'key', 'app', 'url', 'pc-url'].includes(raw.type) ? raw.type : 'webhook';
-    const label = String(raw.label || '').trim().slice(0, 20);
-    const target = String(raw.target || '').trim().slice(0, 300);
-    if (!label || !target) continue;
-    const icon = String(raw.icon || '⚡').trim().slice(0, 4) || '⚡';
-    const id = String(raw.id || ('act-' + out.length + '-' + Date.now().toString(36))).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
-    out.push({ id, icon, label, type, target });
-    if (out.length >= 6) break;
-  }
-  return out;
+  return baseIsRequestAuthorized(req, parsedUrl, token);
 }
 
 function normalizeUiConfig(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const toList = (v, fallback) => {
-    if (Array.isArray(v)) return v.map(x => String(x || '').trim()).filter(Boolean).slice(0, 24);
-    if (typeof v === 'string') return v.split(/[,，\n]/).map(x => x.trim()).filter(Boolean).slice(0, 24);
-    return fallback;
-  };
-  const svc = src.services && typeof src.services === 'object' ? src.services : {};
-  const validThemes = new Set(['ocean', 'oled', 'amber', 'aurora', 'cyber']);
-  const validLangs = new Set(['auto', 'zh', 'en']);
-  const validLunar = new Set(['auto', 'show', 'hide']);
-  return {
-    title: String(src.title || DEFAULT_UI_CONFIG.title).trim().slice(0, 32) || DEFAULT_UI_CONFIG.title,
-    lang: validLangs.has(src.lang) ? src.lang : DEFAULT_UI_CONFIG.lang,
-    theme: validThemes.has(src.theme) ? src.theme : DEFAULT_UI_CONFIG.theme,
-    clock24h: src.clock24h !== false,
-    showSeconds: src.showSeconds !== false,
-    showLunar: validLunar.has(src.showLunar) ? src.showLunar : DEFAULT_UI_CONFIG.showLunar,
-    primaryDrive: String(src.primaryDrive || 'auto').toUpperCase().slice(0, 4),
-    highlightKeywords: toList(src.highlightKeywords, DEFAULT_UI_CONFIG.highlightKeywords),
-    ignorePeers: toList(src.ignorePeers, DEFAULT_UI_CONFIG.ignorePeers),
-    sunshinePort: Math.max(1, Math.min(65535, parseInt(src.sunshinePort, 10) || DEFAULT_UI_CONFIG.sunshinePort)),
-    diskWarnGB: Math.max(1, Math.min(5000, parseInt(src.diskWarnGB, 10) || DEFAULT_UI_CONFIG.diskWarnGB)),
-    diskHotGB: Math.max(1, Math.min(5000, parseInt(src.diskHotGB, 10) || DEFAULT_UI_CONFIG.diskHotGB)),
-    services: {
-      tailscale: normalizeServiceMode(svc.tailscale),
-      spacedesk: normalizeServiceMode(svc.spacedesk),
-      sunshine: normalizeServiceMode(svc.sunshine),
-      rdp: normalizeServiceMode(svc.rdp)
-    },
-    quickCities: toList(src.quickCities, DEFAULT_UI_CONFIG.quickCities),
-    customActions: normalizeCustomActions(src.customActions)
-  };
+  return baseNormalizeUiConfig(raw, DEFAULT_UI_CONFIG.title);
 }
 
 function normalizePcNode(raw) {
@@ -206,11 +143,22 @@ function normalizeTtsConfig(raw) {
 function normalizeVoicePrefs(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const sec = parseInt(src.followUpSec, 10);
+  const enrolled = parseInt(src.knownEnrolledCount, 10);
   return {
     memoryEnabled: src.memoryEnabled !== false,
     followUpEnabled: src.followUpEnabled !== false,
     followUpSec: Number.isFinite(sec) ? Math.max(3, Math.min(10, sec)) : 5,
-    autoDuckPcMedia: src.autoDuckPcMedia === true
+    autoDuckPcMedia: src.autoDuckPcMedia === true,
+    knownEnrolledCount: Number.isFinite(enrolled) && enrolled >= 0 ? Math.min(50, enrolled) : 0
+  };
+}
+
+function normalizeSensorAutomation(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const leave = parseInt(src.standbyOnLeaveSec, 10);
+  return {
+    wakeOnPresence: src.wakeOnPresence !== false,
+    standbyOnLeaveSec: Number.isFinite(leave) && leave > 0 ? Math.max(15, Math.min(3600, leave)) : 0
   };
 }
 
@@ -222,9 +170,7 @@ function maskSecret(s) {
 }
 
 function saveConfig(filePath, cfg) {
-  try {
-    fs.writeFileSync(filePath, JSON.stringify(cfg, null, 2), 'utf8');
-  } catch (_) {}
+  writeJsonAtomicSync(filePath, cfg);
 }
 
 function loadConfig(filePath) {
@@ -237,6 +183,7 @@ function loadConfig(filePath) {
         aiRouter: normalizeAiRouter(parsed.aiRouter),
         tts: normalizeTtsConfig(parsed.tts),
         voice: normalizeVoicePrefs(parsed.voice),
+        sensorAutomation: normalizeSensorAutomation(parsed.sensorAutomation),
         ui: normalizeUiConfig(parsed.ui)
       };
     }
@@ -247,6 +194,7 @@ function loadConfig(filePath) {
     aiRouter: { ...DEFAULT_CORE_CONFIG.aiRouter },
     tts: normalizeTtsConfig(DEFAULT_CORE_CONFIG.tts),
     voice: normalizeVoicePrefs(DEFAULT_CORE_CONFIG.voice),
+    sensorAutomation: normalizeSensorAutomation(DEFAULT_CORE_CONFIG.sensorAutomation),
     ui: normalizeUiConfig(DEFAULT_UI_CONFIG)
   };
   saveConfig(filePath, init);
@@ -256,16 +204,26 @@ function loadConfig(filePath) {
 module.exports = {
   DEFAULT_UI_CONFIG,
   DEFAULT_CORE_CONFIG,
+  isLoopbackIP,
   isAllowedIP,
+  timingSafeTokenMatch,
   getAuthToken,
   isRequestAuthorized,
+  validateExternalHttpUrl,
+  isSafeAppTarget,
+  guardCustomActionsWrite,
+  writeJsonAtomicSync,
+  readJsonBody,
   normalizeServiceMode,
+  normalizeLunarMode,
   normalizeCustomActions,
+  normalizeCustomWidgets,
   normalizeUiConfig,
   normalizePcNode,
   normalizeAiRouter,
   normalizeTtsConfig,
   normalizeVoicePrefs,
+  normalizeSensorAutomation,
   maskSecret,
   loadConfig,
   saveConfig

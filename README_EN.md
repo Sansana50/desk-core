@@ -6,11 +6,11 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.3-0ea5e9?style=flat-square" alt="Version v1.3.3" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.4.0-0ea5e9?style=flat-square" alt="Version v1.4.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.4.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
-  <img src="https://img.shields.io/badge/Android-Desk%20Voice%20(Sherpa--ONNX)-6366f1?style=flat-square" alt="Android Desk Voice" />
-  <img src="https://img.shields.io/badge/TTS-Pipelined%20Edge%2024kHz%20%2B%20VITS-8b5cf6?style=flat-square" alt="Pipelined Edge Neural TTS" />
+  <img src="https://img.shields.io/badge/TTS-Stream--Prewarmed%20Edge%2024kHz%20%2B%20VITS-8b5cf6?style=flat-square" alt="Stream-Prewarmed Edge Neural TTS" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
 
@@ -22,8 +22,12 @@
 
 ---
 
-## What's New in v1.3.x
+## What's New in v1.4.0
 
+- **Streaming LLM + Server-Side First-Sentence TTS Cache Prewarming**: Streams LLM tokens over SSE across OpenAI-compatible, Anthropic Messages, and OpenAI Responses protocols, **asynchronously pre-synthesizing sentence #1 into the in-memory Edge TTS LRU cache the instant it closes** — delivering `<5ms` cache-hit audio to `Desk Voice` and cutting time-to-first-speech roughly in half.
+- **ESP32-S3 Millimeter-Wave Radar Firmware & Presence Automation (`hardware/esp32-desk-sensor/`)**: Ships zero-external-lib Arduino firmware (`esp32_desk_sensor.ino`) and ESPHome YAML (`esphome-desk-sensor.yaml`) for `HLK-LD2410` + `SHT30` + `BH1750` — automatically waking the tablet from StandBy via SSE `event: ui-cmd` within `<100ms` when you sit down.
+- **24/7 Custom JSON Data Widgets + Automated APK Releases**: Configure up to 4 server-cached JSON metric tiles (`GET /api/widgets`) with safe dot-path extraction; new `.github/workflows/android-apk.yml` automatically builds and attaches `DeskVoice-arm64-release.apk` to GitHub Releases.
+- **End-to-End Security & Token Hardening**: Full `DESK_CORE_TOKEN` support across `Desk Voice v1.4.0` and web SSE, origin-aware voiceprint anti-spoofing (`sanitizeSpeakerByOrigin`), indirect prompt-injection intent verification (`verifyHighRiskActionIntent`), atomic JSON writes, and 36 automated unit & HTTP integration tests.
 - **Short-Term Multi-Turn Memory + Hands-Free Follow-Up Window**: Maintains a sliding **3-minute / 5-turn** conversation history across OpenCode Go, OpenAI Chat Completions, Anthropic Messages, OpenAI Responses, and OpenCode CLI. After speaking a reply, `Desk Voice` gently opens a configurable **5-second hands-free follow-up window** (up to 4 chained turns) accompanied by a **60 FPS GPU `scaleX` laser countdown bar** on the floating HUD.
 - **Pipelined Sentence-Level 24 kHz Microsoft Edge Neural TTS (`edge-tts.js`)**: Zero-dependency `Sec-MS-GEC v2` client with 16 curated voices and 32-phrase LRU cache. Multi-sentence replies are automatically split and **prefetched 2-wide in parallel** so sentence #1 plays immediately while subsequent sentences synthesize in the background, slashing time-to-first-audio; instant interrupt aborts all in-flight fetches and offline VITS seamlessly takes over when disconnected.
 - **Optional PC Media Ducking (`Auto-Ducking`, Serialized & Race-Free)**: Off by default so waking the assistant never interrupts your music; when enabled in settings, pauses active Windows SMTC playback on wake and safely resumes after SMTC state verification once the turn completes.
@@ -98,9 +102,9 @@ Open `http://127.0.0.1:8890/`, click the top **Core status pill**, and configure
    powershell -ExecutionPolicy Bypass -File .\deploy-to-pad.ps1 -Target <TABLET_IP>:<ADB_PORT>
    ```
 
-### Option C: Build the Desk Voice Android Companion (`android-voice/`)
+### Option C: Install or Build the Desk Voice Android Companion (`android-voice/`)
 
-Model binaries (`.onnx` / `.aar`) are excluded from Git. Fetch all 6 offline models automatically before building:
+Download the prebuilt `DeskVoice-arm64-release.apk` directly from **[GitHub Releases](https://github.com/Sansana50/desk-core/releases)** (built automatically via `.github/workflows/android-apk.yml`), or fetch all 6 offline models to build locally:
 
 ```powershell
 cd android-voice
@@ -135,7 +139,8 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/tts/config` | `GET` / `POST` | Two-way sync of TTS provider (`edge` / `offline`), voice, and speech rate |
 | `/api/tts/synthesize` | `GET` / `POST` | Synthesizes 24 kHz `audio/mpeg` speech via Edge TTS with in-memory LRU cache |
 | `/api/notify` | `GET` / `POST` | 24h notification intake (SmsForwarder / MacroDroid / Webhooks) with OTP extraction |
-| `/api/sensor/report` | `POST` | ESP32 / IoT sensor telemetry (`{ device, label, tempC, humidity, presence }`) |
+| `/api/widgets` | `GET` | Evaluates custom JSON data widgets with dot-path extraction & server-side TTL cache |
+| `/api/sensor/report` | `POST` | ESP32 / IoT sensor telemetry (`{ device, label, tempC, humidity, presence, lightLux }`) with presence wake |
 
 ---
 

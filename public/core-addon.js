@@ -9,6 +9,7 @@
   let latestCore = null;
   let prevPcOnline = null;
   let lastHandledUiCmdId = 0;
+  let uiCmdBootstrapped = false;
   let prevVoiceTranscript = '';
   let prevVoiceReply = '';
   let prevFollowUpStamp = 0;
@@ -17,6 +18,25 @@
   let lastRemindersSig = '';
   let localCancelGuardUntil = 0;
   let localCancelTs = 0;
+
+  function getFetcher() {
+    return typeof apiFetch === 'function' ? apiFetch : fetch;
+  }
+
+  function executeUiCommandPayload(cmdObj) {
+    if (!cmdObj || !cmdObj.id || cmdObj.id === lastHandledUiCmdId) return;
+    lastHandledUiCmdId = cmdObj.id;
+    if (Date.now() - (cmdObj.ts || 0) >= 30000) return;
+    if (cmdObj.cmd === 'start-pomo' && typeof setPomoPreset === 'function' && typeof togglePomo === 'function') {
+      if (typeof exitStandby === 'function') exitStandby();
+      setPomoPreset(Number(cmdObj.arg) || 25);
+      togglePomo();
+    } else if (cmdObj.cmd === 'wake-standby' && typeof exitStandby === 'function') {
+      exitStandby();
+    } else if (cmdObj.cmd === 'enter-standby' && typeof enterStandby === 'function') {
+      enterStandby();
+    }
+  }
 
   function el(id) { return document.getElementById(id); }
 
@@ -329,14 +349,11 @@
         ? `🧹 清空记忆 (${core.memory.turns}轮)`
         : '🧹 清空记忆';
     }
-    if (core.uiCommand && core.uiCommand.id && core.uiCommand.id !== lastHandledUiCmdId) {
-      if (lastHandledUiCmdId !== 0 && Date.now() - (core.uiCommand.ts || 0) < 30000) {
-        if (core.uiCommand.cmd === 'start-pomo' && typeof setPomoPreset === 'function' && typeof togglePomo === 'function') {
-          setPomoPreset(Number(core.uiCommand.arg) || 25);
-          togglePomo();
-        }
-      }
-      lastHandledUiCmdId = core.uiCommand.id;
+    if (!uiCmdBootstrapped) {
+      uiCmdBootstrapped = true;
+      lastHandledUiCmdId = (core.uiCommand && core.uiCommand.id) ? core.uiCommand.id : 0;
+    } else if (core.uiCommand && core.uiCommand.id && core.uiCommand.id !== lastHandledUiCmdId) {
+      executeUiCommandPayload(core.uiCommand);
     }
   };
 
@@ -475,7 +492,7 @@
   window.loadEdgeTtsVoices = async function (currentVoice) {
     try {
       if (!cachedTtsVoices.length) {
-        const r = await fetch('./api/tts/voices', { cache: 'no-store' });
+        const r = await getFetcher()('./api/tts/voices', { cache: 'no-store' });
         const d = await r.json();
         if (d && Array.isArray(d.voices)) cachedTtsVoices = d.voices;
       }
@@ -495,7 +512,7 @@
         voice,
         rate
       });
-      const res = await fetch('./api/tts/synthesize?' + q.toString(), { cache: 'no-store' });
+      const res = await getFetcher()('./api/tts/synthesize?' + q.toString(), { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -542,7 +559,7 @@
     const btn = el('btnRefreshGoModels');
     if (btn) btn.textContent = '⏳ 拉取中...';
     try {
-      const r = await fetch('./api/ai/opencode-go/models' + (force ? '?refresh=1' : ''), { cache: 'no-store' });
+      const r = await getFetcher()('./api/ai/opencode-go/models' + (force ? '?refresh=1' : ''), { cache: 'no-store' });
       const d = await r.json();
       if (d && Array.isArray(d.models)) {
         cachedGoModels = d.models;
@@ -569,6 +586,23 @@
     const p = el('coreAiProvider') ? el('coreAiProvider').value : 'opencode';
     const goBox = el('coreGoPanel');
     if (goBox) goBox.classList.toggle('active-go', p === 'opencode-go');
+  };
+
+  window.clearPcNodeToken = async function () {
+    try {
+      const res = await getFetcher()('./api/core/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pcNode: { clearToken: true } })
+      });
+      const d = await res.json();
+      if (el('corePcToken')) el('corePcToken').value = '';
+      if (el('corePcTokenBadge')) {
+        el('corePcTokenBadge').textContent = '未配置';
+        el('corePcTokenBadge').classList.remove('ok');
+      }
+      if (typeof showToast === 'function') showToast(d.ok ? '已清除主力机访问口令' : '清除失败');
+    } catch (_) {}
   };
 
   window.clearOpenCodeGoKey = async function () {
@@ -634,15 +668,24 @@
     else if (el('modalCore')) el('modalCore').classList.add('open');
     if (latestCore) renderCoreModal(latestCore);
     try {
-      const res = await fetch('./api/core/config', { cache: 'no-store' });
+      const res = await getFetcher()('./api/core/config', { cache: 'no-store' });
       const d = await res.json();
       if (d && d.ok) {
         const ai = d.aiRouter || {};
-        if (el('corePcName')) el('corePcName').value = (d.pcNode && d.pcNode.name) || '';
-        if (el('corePcUrl')) el('corePcUrl').value = (d.pcNode && d.pcNode.baseUrl) || '';
-        if (el('corePcMac')) el('corePcMac').value = (d.pcNode && d.pcNode.mac) || '';
-        if (el('corePcBcast')) el('corePcBcast').value = (d.pcNode && d.pcNode.broadcast) || '';
-        if (el('corePcComputeUrl')) el('corePcComputeUrl').value = (d.pcNode && d.pcNode.computeUrl) || '';
+        const pc = d.pcNode || {};
+        if (el('corePcName')) el('corePcName').value = pc.name || '';
+        if (el('corePcUrl')) el('corePcUrl').value = pc.baseUrl || '';
+        if (el('corePcMac')) el('corePcMac').value = pc.mac || '';
+        if (el('corePcBcast')) el('corePcBcast').value = pc.broadcast || '';
+        if (el('corePcComputeUrl')) el('corePcComputeUrl').value = pc.computeUrl || '';
+        if (el('corePcToken')) el('corePcToken').value = '';
+        if (el('corePcTokenBadge')) {
+          el('corePcTokenBadge').textContent = pc.hasToken ? `已保存 (${pc.tokenMask || '****'})` : '未配置';
+          el('corePcTokenBadge').classList.toggle('ok', !!pc.hasToken);
+        }
+        const sa = d.sensorAutomation || {};
+        if (el('coreSensorWake')) el('coreSensorWake').value = sa.wakeOnPresence === false ? '0' : '1';
+        if (el('coreSensorLeave')) el('coreSensorLeave').value = String([60, 180, 300, 600].includes(Number(sa.standbyOnLeaveSec)) ? Number(sa.standbyOnLeaveSec) : 0);
         if (el('coreAiProvider')) el('coreAiProvider').value = ai.provider || 'opencode';
         if (el('coreVpPolicy')) el('coreVpPolicy').value = ai.voiceprintPolicy || 'tiered';
         if (el('coreGoKey')) el('coreGoKey').value = '';
@@ -714,8 +757,14 @@
         followUpEnabled: !el('coreVoiceFollowUp') || el('coreVoiceFollowUp').value !== '0',
         followUpSec: el('coreVoiceFollowUp') && parseInt(el('coreVoiceFollowUp').value, 10) > 0 ? parseInt(el('coreVoiceFollowUp').value, 10) : 5,
         autoDuckPcMedia: !!(el('coreVoiceAutoDuck') && el('coreVoiceAutoDuck').value === '1')
+      },
+      sensorAutomation: {
+        wakeOnPresence: !el('coreSensorWake') || el('coreSensorWake').value !== '0',
+        standbyOnLeaveSec: el('coreSensorLeave') ? (parseInt(el('coreSensorLeave').value, 10) || 0) : 0
       }
     };
+    const pcTokVal = el('corePcToken') ? el('corePcToken').value.trim() : '';
+    if (pcTokVal) payload.pcNode.token = pcTokVal;
     if (goKeyVal) payload.aiRouter.opencodeGoApiKey = goKeyVal;
     const keyVal = el('coreCloudKey') ? el('coreCloudKey').value.trim() : '';
     if (keyVal) payload.aiRouter.cloudApiKey = keyVal;
@@ -849,7 +898,9 @@
     if (document.visibilityState === 'hidden') return;
     stopVoiceSse();
     try {
-      const es = new EventSource('./api/voice/stream?role=ui');
+      const savedTok = localStorage.getItem('deskHub_token') || '';
+      const url = './api/voice/stream?role=ui' + (savedTok ? ('&token=' + encodeURIComponent(savedTok)) : '');
+      const es = new EventSource(url);
       voiceSse = es;
       es.addEventListener('voice', function (ev) {
         try {
@@ -857,6 +908,13 @@
           if (data && data.voice) {
             renderVoiceHud(data.voice, data.compute || (latestCore && latestCore.compute), false);
           }
+        } catch (_) {}
+      });
+      es.addEventListener('ui-cmd', function (ev) {
+        try {
+          const cmdObj = JSON.parse(ev.data || '{}');
+          uiCmdBootstrapped = true;
+          executeUiCommandPayload(cmdObj);
         } catch (_) {}
       });
       es.addEventListener('cancel', function () {
@@ -879,6 +937,9 @@
     } catch (_) {}
   }
 
+  window.onAuthTokenChanged = function () {
+    startVoiceSse();
+  };
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'hidden') stopVoiceSse();
     else startVoiceSse();

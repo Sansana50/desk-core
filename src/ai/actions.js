@@ -1,5 +1,5 @@
 // =========================================================================
-// Desk Core · 声纹权限网关、语音文本清洗、Track 1 本地快车道 & AI 动作标签执行器 (src/ai/actions.js)
+// Desk Core · 声纹权限网关、防伪造/防注入校验、TTS 分句对齐、Track 1 快车道 & 动作执行器 (src/ai/actions.js)
 // =========================================================================
 
 'use strict';
@@ -120,13 +120,41 @@ function normalizeSpeaker(raw) {
 }
 
 /**
+ * 来源可信度声纹净化：
+ * 当未配置全局口令且请求并非来自平板本机 (127.0.0.1 / ::1) 时，禁止外部局域网设备伪造 owner 声纹或通过省略 speaker 绕过已启用声纹库
+ */
+function sanitizeSpeakerByOrigin(rawSpeaker, { isTrustedOrigin = true, knownEnrolledCount = 0 } = {}) {
+  const norm = normalizeSpeaker(rawSpeaker);
+  if (isTrustedOrigin) {
+    return norm;
+  }
+  const effEnrolled = Math.max(Number(knownEnrolledCount) || 0, norm.enrolledCount);
+  if (effEnrolled > 0 || norm.provided) {
+    return {
+      provided: true,
+      name: '局域网访客',
+      role: 'guest',
+      score: 0,
+      verified: false,
+      isOwner: false,
+      enrolledCount: Math.max(1, effEnrolled)
+    };
+  }
+  return norm;
+}
+
+function isHighRiskOwnerAction(actionName) {
+  const act = String(actionName || '').trim();
+  return OWNER_ONLY_ACTIONS.has(act) || OWNER_ONLY_PREFIXES.some(r => act.startsWith(r.prefix));
+}
+
+/**
  * 校验某项动作在当前声纹策略下是否允许执行
  */
 function checkActionPermission(actionName, speaker, policy) {
   const act = String(actionName || '').trim();
   const prefixRule = OWNER_ONLY_PREFIXES.find(r => act.startsWith(r.prefix));
   if (!OWNER_ONLY_ACTIONS.has(act) && !prefixRule) return { allowed: true };
-  // 尚未录入任何声纹、或请求未携带声纹信息、或处于 identify 仅识别模式：全部放行
   if (!speaker || !speaker.provided || speaker.enrolledCount <= 0 || policy === 'identify') {
     return { allowed: true };
   }
@@ -136,6 +164,50 @@ function checkActionPermission(actionName, speaker, policy) {
     allowed: false,
     reason: `抱歉，${label}属于主机安全控制，仅限主人声纹执行哦。`
   };
+}
+
+/**
+ * 间接 Prompt Injection 纵深防御（用户原句意图交叉核验）：
+ * 若用户语音仅在询问通知/天气/时间/课表，而 LLM 被外部通知正文诱导吐出了高危控机标签，直接拦截
+ */
+function verifyHighRiskActionIntent(actionName, userTranscript) {
+  const act = String(actionName || '').trim();
+  if (!isHighRiskOwnerAction(act)) return { allowed: true };
+  const u = String(userTranscript || '').trim();
+  if (!u) return { allowed: false, reason: '缺少用户意图上下文' };
+
+  if (act === 'wol' || act === 'wol-pc') {
+    if (/(开|启动|唤醒|叫醒|点亮|连).{0,8}(电脑|主机|台式机|机器|算力)|开机|wol/i.test(u)) return { allowed: true };
+    return { allowed: false, reason: '用户原句不包含远程开机意图' };
+  }
+  if (act === 'lock-pc') {
+    if (/(锁|离开|走开|出门|不在|安全|lock)/i.test(u)) return { allowed: true };
+    return { allowed: false, reason: '用户原句不包含锁屏意图' };
+  }
+  if (act === 'display-off') {
+    if (/(息屏|熄屏|关屏|黑屏|关显示器|关屏幕|睡觉|晚安|休息|sleep)/i.test(u)) return { allowed: true };
+    return { allowed: false, reason: '用户原句不包含息屏意图' };
+  }
+  if (act === 'spacedesk-toggle') {
+    if (/(副屏|拓展屏|扩展屏|屏幕|spacedesk)/i.test(u)) return { allowed: true };
+    return { allowed: false, reason: '用户原句不包含副屏控制意图' };
+  }
+  if (act === 'clear-notify') {
+    if (/(清|删|移除|全已读|干净|clear)/i.test(u)) return { allowed: true };
+    return { allowed: false, reason: '用户原句不包含清空通知意图' };
+  }
+  if (act.startsWith('open-url:') || act.startsWith('launch-app:') || act.startsWith('custom-action:')) {
+    // 纯读取通知/报时/问天气但无任何打开/搜索/运行/切换动作词时阻断
+    const isPureReadOnlyQuery = /^(看看|念一下|读一下|播报|有什么|有哪些|查一下)?(最新|新|未读)?(通知|消息|短信|提醒|闹钟|天气|气温|时间|几点|课表)(怎么样|如何|了|吗)?[？?。！!]*$/.test(u);
+    if (isPureReadOnlyQuery) {
+      return { allowed: false, reason: '纯查询指令禁止附带外部网页或软件拉起动作' };
+    }
+    if (/(打开|启动|运行|执行|触发|进入|去|看|搜|查|找|播|放|听|打开一下|开一下|唤起|截图|计算器|浏览器|网页|网站|灯|开关|宏|http|www\.|\.com|b站|知乎|百度|谷歌|油管|github|steam|vscode|muse)/i.test(u)) {
+      return { allowed: true };
+    }
+    return { allowed: false, reason: '用户原句未体现打开网页、应用或快捷宏的意图' };
+  }
+  return { allowed: true };
 }
 
 /**
@@ -162,32 +234,90 @@ function sanitizeForSpeech(text) {
 }
 
 /**
+ * 与安卓 VoiceWakeService.kt 严格 100% 算法对齐的分句函数，确保服务端流式预热的句子在客户端请求时精准命中内存缓存
+ */
+function splitSentencesForTts(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return [];
+  if (text.length <= 28) return [text];
+
+  const pieces = [];
+  let sb = '';
+  const endChars = new Set(['。', '！', '？', '!', '?', '\n', '；', ';']);
+  for (const ch of text) {
+    sb += ch;
+    if (endChars.has(ch) && sb.length >= 10) {
+      const seg = sb.trim();
+      if (seg) pieces.push(seg);
+      sb = '';
+    }
+  }
+  const tail = sb.trim();
+  if (tail) pieces.push(tail);
+
+  const refined = [];
+  for (const p of pieces) {
+    if (p.length <= 52) {
+      refined.push(p);
+    } else {
+      let start = 0;
+      while (start < p.length) {
+        const maxEnd = Math.min(p.length, start + 38);
+        if (maxEnd === p.length) {
+          refined.push(p.slice(start).trim());
+          break;
+        }
+        let splitAt = -1;
+        const minIdx = Math.min(p.length - 1, start + 14);
+        for (let i = maxEnd; i >= minIdx; i--) {
+          if (p[i] === '，' || p[i] === ',' || p[i] === '、') {
+            splitAt = i + 1;
+            break;
+          }
+        }
+        if (splitAt <= start) splitAt = maxEnd;
+        const sub = p.slice(start, splitAt).trim();
+        if (sub) refined.push(sub);
+        start = splitAt;
+      }
+    }
+  }
+
+  const merged = [];
+  for (const seg of refined) {
+    if (merged.length > 0 && seg.length < 8) {
+      merged[merged.length - 1] += seg;
+    } else if (merged.length > 0 && merged[merged.length - 1].length < 8) {
+      merged[merged.length - 1] += seg;
+    } else {
+      merged.push(seg);
+    }
+  }
+  return merged.length === 0 ? [text] : merged;
+}
+
+/**
  * 轨道 1：本地快车道秒级意图匹配（<50ms，不消耗任何模型请求）
- * 仅对明确、无歧义的单一控制或查询口令直通执行；复杂复合句自动交由 Track 2 AI 大脑处理
  */
 async function tryFastTrack(rawText, ctx, speaker, policy) {
   const text = String(rawText || '').trim();
   const clean = text.replace(/[，。！？、,.!? ]+/g, '');
   if (!clean) return null;
 
-  // 复合长句（包含多个意图如“顺便/而且/并且/然后”且较长）直接交由 AI 车道处理
   if (clean.length > 18 && /(顺便|并且|而且|然后|同时|再帮我)/.test(clean)) {
     return null;
   }
 
-  // 0. 语音退出 / 取消口令（误唤醒时秒级安静退场，不耗 AI、不播报，顺便重置短时记忆）
   if (/^(算了|没事|没事了|没啥事|退下|退下吧|取消|不用|不用了|退出|停止|闭嘴|停下|别说了|安静|走开|拜拜|再见|滚|cancel|stop|exit|nevermind|bye)$/i.test(clean)) {
     clearConversationMemory();
     return { handled: true, canceled: true, silent: true, followUpEligible: false, route: 'fast-cancel', actions: [], reply: '' };
   }
 
-  // 0.5 清除对话记忆口令
   if (/^(清除|清空|忘掉|忘记|重置)(对话|聊天)?记忆$|^(重新开始|开启新对话|新话题)$/.test(clean)) {
     clearConversationMemory();
     return { handled: true, followUpEligible: true, route: 'fast-local', actions: [], reply: '好的，刚才的对话记忆已经清空，我们重新开始吧。' };
   }
 
-  // 身份查询（“我是谁 / 认识我的声音吗”）
   if (/^(我是谁|你认识我吗|听出我是谁|猜猜我是谁|声纹状态)$/.test(clean)) {
     if (!speaker.provided || speaker.enrolledCount <= 0) {
       return { handled: true, route: 'fast-local', actions: [], reply: '目前还没有录入声纹哦，可以在平板的小七语音应用里点录入声纹。' };
@@ -213,14 +343,12 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     };
   };
 
-  // 1. 远程开机 (WOL) —— 受声纹分级保护
   if (/^(帮我|请|给我)?(把|下|一下)?(主力)?(电脑|主机|台式机)?(开机|唤醒|打开电脑|启动电脑|叫醒主机)$/.test(clean) ||
       /^(帮我|请|给我)?(开|打开|启动|唤醒)(一下|下)?(主力)?(电脑|主机|台式机)$/.test(clean) ||
       /(唤醒|打开|启动|开一下)(主力)?(电脑|主机|台式机)/.test(clean)) {
     return await runGuarded('wol', '好的，已经给台式机发送开机魔术包，请稍等几秒上线。', '远程开机失败：');
   }
 
-  // 2. 媒体播放控制
   if (/(下一首|切歌|换一首|下首歌)/.test(clean)) {
     const r = await ctx.executeAction('media-next');
     return { handled: true, route: 'fast-local', actions: ['media-next'], reply: r.ok ? '已切到下一首。' : (r.msg || '主机离线，无法切歌。') };
@@ -250,7 +378,6 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     return { handled: true, route: 'fast-local', actions: ['vol-mute'], reply: r.ok ? '已切换静音状态。' : (r.msg || '主机离线。') };
   }
 
-  // 3. 主机息屏 / 锁屏 / 副屏 —— 受声纹分级保护
   if (/(电脑|主机|屏幕|显示器)?(息屏|熄屏|关屏|黑屏)/.test(clean) && !/(平板|怎么|为什么)/.test(clean)) {
     return await runGuarded('display-off', '好的，主机显示器已息屏。', '');
   }
@@ -261,14 +388,12 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     return await runGuarded('spacedesk-toggle', (r) => r.msg || '已切换副屏服务状态。', '');
   }
 
-  // 4. 番茄钟
   if (/(番茄钟|专注倒计时|倒计时|开始专注)/.test(clean)) {
     const mins = parseMinutesFromText(clean);
     await ctx.executeAction('pomo:' + mins);
     return { handled: true, route: 'fast-local', actions: ['pomo:' + mins], reply: `好的，已为你开启 ${mins} 分钟番茄专注倒计时。` };
   }
 
-  // 5. 时间查询
   if (/^(现在)?几点(了|钟)?$|现在时间|报时/.test(clean)) {
     const now = new Date();
     const h = now.getHours();
@@ -278,7 +403,6 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     return { handled: true, route: 'fast-local', actions: [], reply: `现在是${period} ${h12} 点 ${m === 0 ? '整' : m + ' 分'}。` };
   }
 
-  // 6. 天气查询
   if (/^(今天)?(天气|气温)(怎么样|如何|几度)?$|外面(冷不冷|热不热|下雨吗|几度)/.test(clean)) {
     const st = ctx.getStatus();
     const w = st.weather;
@@ -290,7 +414,6 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     return { handled: true, route: 'fast-local', actions: [], reply: '天气数据还在刷新中，请稍后再问我。' };
   }
 
-  // 7. 电脑硬件 / 显卡温度 / 算力状态查询
   if (/(显卡|电脑|主机|CPU|GPU)(温度|状态|多少度|负载|在线吗)/i.test(clean)) {
     const st = ctx.getStatus();
     if (!st.core.pcOnline) {
@@ -307,7 +430,6 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     };
   }
 
-  // 8. 发送测试推送 / 读取 / 清空通知
   if (/(发|推|推送|发送|来|测试)(个|一条|条|一下|下)?(测试)?(推送|通知|消息)(测试)?/.test(clean) && /(测试|试试|弹窗|卡片)/.test(clean)) {
     const r = await ctx.executeAction('test-notify');
     return { handled: true, route: 'fast-local', actions: ['test-notify'], reply: r.ok ? '好的，已经往桌面推送了一条测试通知卡片，看看顶部弹出来没。' : ('推送测试失败：' + (r.msg || '请稍后重试')) };
@@ -324,7 +446,6 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     return { handled: true, route: 'fast-local', actions: [], reply: `共有 ${list.length} 条通知。最新的是${top}。` };
   }
 
-  // 9. 定时提醒 / 闹钟（新建、查询、取消）
   const parsedRem = parseReminderFromText(text);
   if (parsedRem) {
     const r = await ctx.executeAction(`remind-ts:${parsedRem.triggerAt}|${parsedRem.text}`);
@@ -368,7 +489,6 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     };
   }
 
-  // 9.5 双向共享备忘写入（平板本地留存 + 自动同步至电脑 DeskMemory\memo.md 供 Muse 读取）
   const mMemo = text.match(/^(?:帮我|请|给我)?(?:记一下|记下来|记录一下|记到备忘录|备忘录记一下|写进备忘录|写进记忆|同步给muse记一下)(?:[：:，,\s]*)?(.+)$/i);
   if (mMemo && mMemo[1]) {
     const memoBody = mMemo[1].replace(/[，。！？、,.!?\s]+$/g, '').trim();
@@ -383,8 +503,6 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     }
   }
 
-  // 10. 电脑端安全打开网页 / 站内搜索 / 白名单工具与软件 / 自定义快捷宏 —— 均受主人声纹保护
-  // 10a. 站内搜索（如「去B站搜一下周杰伦」「百度搜天气」「谷歌搜Node.js」）
   const searchRules = [
     { re: /(?:去|在|打开|用)?(?:b站|哔哩哔哩|bilibili)\s*(?:里|上)?(?:搜一下|搜索一下|搜一搜|搜索|搜|找一下|查一下)\s*(.+)$/i, build: q => `https://search.bilibili.com/all?keyword=${encodeURIComponent(q)}`, site: 'B 站' },
     { re: /(?:去|在|打开|用)?(?:百度)\s*(?:里|上)?(?:搜一下|搜索一下|搜一搜|搜索|搜|一下|查一下)\s*(.+)$/i, build: q => `https://www.baidu.com/s?wd=${encodeURIComponent(q)}`, site: '百度' },
@@ -402,12 +520,10 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
     }
   }
 
-  // 10b. 快捷截图口令
   if (/^(?:帮我|请|给电脑|电脑)?(?:截个图|截图|截一下图|打开截图|唤起截图)$/.test(clean)) {
     return await runGuarded('launch-app:snip', '好的，已在电脑唤起截图工具。', '');
   }
 
-  // 10c. 触发已配置的自定义快捷宏（按按钮名称匹配）或常用安全网站/白名单系统应用
   const mOpen = clean.match(/^(?:帮我|请|给我)?(?:在电脑上|在主机上|让电脑|电脑)?(?:打开|开一下|启动|运行|执行|触发|进入|去|唤起)(?:一下|下)?(.+)$/);
   if (mOpen && mOpen[1]) {
     const rawTarget = mOpen[1].trim();
@@ -435,11 +551,12 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
 }
 
 /**
- * 从 AI 回复中提取并执行 [[ACTION:...]] 控制标签（二次硬校验声纹权限）
+ * 从 AI 回复中提取并执行 [[ACTION:...]] 控制标签（二次硬校验声纹权限 + 用户原句意图防注入交叉守卫）
  */
-async function executeTaggedActions(aiText, ctx, speaker, policy) {
+async function executeTaggedActions(aiText, ctx, speaker, policy, userTranscript = '') {
   const actions = [];
   const blockedActions = [];
+  const intentBlockedActions = [];
   const re = /\[\[ACTION:([^\]]+)\]\]/gi;
   let m;
   while ((m = re.exec(String(aiText || ''))) !== null) {
@@ -450,10 +567,17 @@ async function executeTaggedActions(aiText, ctx, speaker, policy) {
       blockedActions.push(act);
       continue;
     }
+    if (userTranscript) {
+      const intentCheck = verifyHighRiskActionIntent(act, userTranscript);
+      if (!intentCheck.allowed) {
+        intentBlockedActions.push(act);
+        continue;
+      }
+    }
     actions.push(act);
     try { await ctx.executeAction(act); } catch (_) {}
   }
-  return { actions, blockedActions };
+  return { actions, blockedActions, intentBlockedActions };
 }
 
 module.exports = {
@@ -461,8 +585,12 @@ module.exports = {
   TERMINAL_ACTIONS,
   ACTION_LABELS_ZH,
   normalizeSpeaker,
+  sanitizeSpeakerByOrigin,
+  isHighRiskOwnerAction,
   checkActionPermission,
+  verifyHighRiskActionIntent,
   sanitizeForSpeech,
+  splitSentencesForTts,
   tryFastTrack,
   executeTaggedActions
 };

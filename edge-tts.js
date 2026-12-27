@@ -484,12 +484,12 @@ function synthesizeOnce(text, opts) {
   });
 }
 
-// 内存 LRU 缓存（缓存最近 32 条常用短句回复，如「已切到下一首」「音量已调大」，二次命中 <5ms）
+// 内存 LRU 缓存（缓存最近 48 条短句与流式预热分句回复，<=120 字均纳入缓存，命中 <5ms 秒出音频）
 const ttsCache = new Map();
-const TTS_CACHE_MAX = 32;
+const TTS_CACHE_MAX = 48;
 
 /**
- * 合成微软 Edge 24kHz 自然神经语音 MP3（含短句内存缓存，遇 403 自动根据服务器 Date 校时重试一次）
+ * 合成微软 Edge 24kHz 自然神经语音 MP3（含短句/流式预热内存缓存，遇 403 自动根据服务器 Date 校时重试一次）
  */
 async function synthesizeEdgeTts(text, opts = {}) {
   const clean = String(text || '').trim().slice(0, 600);
@@ -497,7 +497,7 @@ async function synthesizeEdgeTts(text, opts = {}) {
   const voice = String(opts.voice || 'zh-CN-XiaoxiaoNeural').trim();
   const rate = String(opts.rate || '+5%').trim();
   const pitch = String(opts.pitch || '+0Hz').trim();
-  const cacheKey = clean.length <= 60 ? `${voice}|${rate}|${pitch}|${clean}` : '';
+  const cacheKey = clean.length <= 120 ? `${voice}|${rate}|${pitch}|${clean}` : '';
 
   if (cacheKey && ttsCache.has(cacheKey)) {
     const hit = ttsCache.get(cacheKey);

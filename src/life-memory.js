@@ -9,6 +9,7 @@
 'use strict';
 
 const fs = require('fs');
+const { writeJsonAtomicSync } = require('./security');
 
 const MAX_MUSE_FEED = 15;
 const MAX_PENDING_MEMOS = 30;
@@ -66,16 +67,12 @@ function createLifeMemoryStore({ filePath, museFeedPath, nowFn = () => Date.now(
 
   function saveState() {
     if (!filePath) return;
-    try {
-      fs.writeFileSync(filePath, JSON.stringify(state, null, 2), 'utf8');
-    } catch (_) {}
+    writeJsonAtomicSync(filePath, state);
   }
 
   function saveMuseFeed() {
     if (!museFeedPath) return;
-    try {
-      fs.writeFileSync(museFeedPath, JSON.stringify(museFeed, null, 2), 'utf8');
-    } catch (_) {}
+    writeJsonAtomicSync(museFeedPath, museFeed);
   }
 
   function applyPcSnapshot(snap) {

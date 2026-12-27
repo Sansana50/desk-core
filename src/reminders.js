@@ -5,6 +5,7 @@
 'use strict';
 
 const fs = require('fs');
+const { writeJsonAtomicSync } = require('./security');
 
 /**
  * 中文数字转阿拉伯整数（支持 0~99）
@@ -219,9 +220,7 @@ function createReminderStore({ filePath, onDue, nowFn = () => Date.now() }) {
     const cutoff = nowFn() - 24 * 3600 * 1000;
     reminderList = reminderList.filter(r => r && (!r.fired || r.triggerAt > cutoff)).slice(0, 60);
     if (!filePath) return;
-    try {
-      fs.writeFileSync(filePath, JSON.stringify(reminderList, null, 2), 'utf8');
-    } catch (_) {}
+    writeJsonAtomicSync(filePath, reminderList);
   }
 
   function getActive() {

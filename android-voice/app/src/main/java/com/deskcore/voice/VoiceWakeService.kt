@@ -72,6 +72,7 @@ class VoiceWakeService : Service() {
         const val ACTION_CALIBRATE_WAKE_WORD = "com.deskcore.voice.CALIBRATE_WAKE_WORD"
         const val ACTION_CLEAR_LEARNED_KW = "com.deskcore.voice.CLEAR_LEARNED_KW"
         const val ACTION_INTERRUPT = "com.deskcore.voice.INTERRUPT"
+        const val ACTION_RECONNECT_CORE = "com.deskcore.voice.RECONNECT_CORE"
 
         const val EXTRA_TEXT = "text"
         const val EXTRA_SPEAKER_NAME = "speaker_name"
@@ -82,6 +83,7 @@ class VoiceWakeService : Service() {
 
         const val PREFS_NAME = "desk_voice_prefs"
         const val KEY_CORE_URL = "core_url"
+        const val KEY_CORE_TOKEN = "core_token"
         const val KEY_THRESHOLD = "kws_threshold"
         const val KEY_SPEAKER_ID = "tts_speaker_id"
         const val KEY_TTS_PROVIDER = "tts_provider"
@@ -386,6 +388,17 @@ class VoiceWakeService : Service() {
                 Thread { applyKeywordsHotReload(getRawWakeWords()) }.start()
                 return START_STICKY
             }
+            ACTION_RECONNECT_CORE -> {
+                if (running) {
+                    Thread {
+                        try { activeSseConn?.disconnect() } catch (_: Exception) {}
+                        syncPolicyFromCore()
+                        syncTtsFromCore()
+                        syncVoicePrefsFromCore()
+                    }.start()
+                }
+                return START_STICKY
+            }
         }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -550,6 +563,7 @@ class VoiceWakeService : Service() {
                 requestMethod = "GET"
                 connectTimeout = 300
                 readTimeout = 400
+                applyCoreAuth(this)
             }
             if (conn.responseCode in 200..299) {
                 val txt = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
@@ -610,9 +624,13 @@ class VoiceWakeService : Service() {
                         setRequestProperty("Accept", "text/event-stream")
                         setRequestProperty("Accept-Encoding", "identity")
                         setRequestProperty("Cache-Control", "no-cache")
+                        applyCoreAuth(this)
                     }
                     activeSseConn = conn
-                    if (conn.responseCode in 200..299) {
+                    if (conn.responseCode == 401) {
+                        addLog("🔐 SSE 连接被拒 (401)：请在底部填写正确的 DESK_CORE_TOKEN")
+                        try { Thread.sleep(6000L) } catch (_: Exception) {}
+                    } else if (conn.responseCode in 200..299) {
                         Log.i(TAG, "Cancel/Reminder SSE connected to ${getCoreUrl()}")
                         BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
                             var currentEvent = ""
@@ -708,6 +726,18 @@ class VoiceWakeService : Service() {
     private fun getCoreUrl(): String {
         val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         return (sp.getString(KEY_CORE_URL, DEFAULT_CORE_URL) ?: DEFAULT_CORE_URL).trimEnd('/')
+    }
+
+    private fun getCoreToken(): String {
+        val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        return (sp.getString(KEY_CORE_TOKEN, "") ?: "").trim()
+    }
+
+    private fun applyCoreAuth(conn: HttpURLConnection) {
+        val tok = getCoreToken()
+        if (tok.isNotEmpty()) {
+            conn.setRequestProperty("X-DeskHub-Token", tok)
+        }
     }
 
     private fun getKwsThreshold(): Float {
@@ -896,6 +926,7 @@ class VoiceWakeService : Service() {
                 readTimeout = 8000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                applyCoreAuth(this)
             }
             activeHttpConns.add(conn)
             val payload = JSONObject().apply {
@@ -2135,6 +2166,7 @@ class VoiceWakeService : Service() {
                 requestMethod = "GET"
                 connectTimeout = 450
                 readTimeout = 550
+                applyCoreAuth(this)
             }
             try {
                 if (conn.responseCode in 200..299) {
@@ -2191,6 +2223,7 @@ class VoiceWakeService : Service() {
                 requestMethod = "GET"
                 connectTimeout = 900
                 readTimeout = 1000
+                applyCoreAuth(this)
             }
             try {
                 if (conn.responseCode in 200..299) {
@@ -2237,6 +2270,7 @@ class VoiceWakeService : Service() {
                 requestMethod = "GET"
                 connectTimeout = 450
                 readTimeout = 550
+                applyCoreAuth(this)
             }
             try {
                 if (conn.responseCode in 200..299) {
@@ -2306,31 +2340,57 @@ class VoiceWakeService : Service() {
                 put("wakeWord", wakeWord)
                 if (speaker != null) put("speaker", speaker.toJson())
             }
-            val resp = httpPostJson("${getCoreUrl()}/api/assistant/command", payload, 38000, trackForInterrupt = true)
-            JSONObject(resp)
+            val resp = httpPostJson("${getCoreUrl()}/api/assistant/command", payload, 38000, trackForInterrupt = true, throwOnHttpError = false)
+            val obj = if (resp.isNotBlank()) JSONObject(resp) else JSONObject()
+            if (obj.optBoolean("authError", false)) {
+                addLog("🔐 Desk Core 访问口令无效 (401)，请在底部填写正确的 DESK_CORE_TOKEN")
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("followUpEligible", false)
+                    put("reply", "中枢访问口令校验失败，请在小七语音底部填写正确的口令。")
+                    put("route", "auth-error")
+                }
+            }
+            obj
         } catch (e: Exception) {
             addLog("❌ 连接 Desk Core 失败：${e.message}")
             JSONObject().apply {
                 put("ok", false)
+                put("followUpEligible", false)
                 put("reply", "连接本机桌面中枢失败，请检查 Desk Core 是否已运行。")
                 put("route", "offline")
             }
         }
     }
 
-    private fun httpPostJson(urlStr: String, body: JSONObject, timeoutMs: Int, trackForInterrupt: Boolean = false): String {
+    private fun httpPostJson(
+        urlStr: String,
+        body: JSONObject,
+        timeoutMs: Int,
+        trackForInterrupt: Boolean = false,
+        throwOnHttpError: Boolean = true
+    ): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 4000
             readTimeout = timeoutMs
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            applyCoreAuth(this)
         }
         if (trackForInterrupt) activeHttpConns.add(conn)
         try {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
-            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-            return BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = if (stream != null) {
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+            } else ""
+            if (throwOnHttpError && code !in 200..299) {
+                if (code == 401) throw IllegalStateException("HTTP 401 访问口令无效")
+                throw IllegalStateException("HTTP $code ${text.take(80)}")
+            }
+            return text
         } finally {
             if (trackForInterrupt) activeHttpConns.remove(conn)
             conn.disconnect()

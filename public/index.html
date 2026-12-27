@@ -313,6 +313,14 @@
           </div>
         </div>
 
+        <div id="customWidgetsSection" style="display:none;">
+          <div class="ctrl-head-row">
+            <div class="ctrl-section-title" data-i18n="customWidgetSection">📊 实时数据小组件 (JSON Widgets)</div>
+            <button class="mini-btn" onclick="refreshCustomWidgetsNow()" title="刷新数据">↻</button>
+          </div>
+          <div class="widget-grid-2x2" id="customWidgetGrid"></div>
+        </div>
+
         <div id="customActionsSection">
           <div class="ctrl-head-row">
             <div class="ctrl-section-title" data-i18n="customMacroSection">⚡ 自定义快捷宏 (Stream Deck)</div>
@@ -587,15 +595,7 @@
               <input class="city-input" id="cfgSunshinePort" type="number" min="1" max="65535" placeholder="47990" />
             </div>
           </div>
-          <div class="set-field" style="margin-top:0.4375rem;">
-          <label>📚 与电脑 Muse 共享生活记忆 (DeskMemory · 电脑关机 24h 本地可读)</label>
-          <div class="city-form" style="margin-top:0.2rem;align-items:center;">
-            <div class="setting-desc" id="coreLifeMemDesc" style="flex:1;margin:0;">等待首次同步 Documents\DeskMemory…</div>
-            <button class="mini-btn cyan" type="button" id="btnSyncLifeMem" onclick="syncLifeMemoryNow()">🔄 立即同步</button>
-          </div>
-        </div>
-
-        <div class="set-field" style="margin-top:0.5rem;">
+          <div class="set-field" style="margin-top:0.5rem;">
             <label for="cfgQuickCities" data-i18n="lblQuickCities">快捷切换城市（逗号分隔）</label>
             <input class="city-input" id="cfgQuickCities" type="text" placeholder="北京, 上海, 广州, 深圳, 杭州, 成都" />
           </div>
@@ -637,6 +637,7 @@
               <select class="night-sel" id="mType" style="padding:0.45rem 0.5rem;">
                 <option value="webhook">Webhook (POST)</option>
                 <option value="key">主机快捷指令</option>
+                <option value="pc-url">主机浏览器打开网页</option>
                 <option value="app">启动主机应用/路径</option>
                 <option value="url">平板打开网页</option>
               </select>
@@ -650,6 +651,24 @@
               <button class="mini-btn" onclick="quickAddPresetMacro('sound-settings')">🎧 声音输出</button>
               <button class="mini-btn" onclick="quickAddPresetMacro('calc')">🧮 计算器</button>
               <button class="mini-btn" onclick="quickAddPresetMacro('taskmgr')">📊 任务管理器</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row" style="flex-direction:column;align-items:stretch;">
+          <div class="setting-title" data-i18n="setWidgetsTitle">📊 自定义 JSON 数据小组件（最多 4 个 · 24h 服务端防跨域缓存拉取）</div>
+          <div class="setting-desc" data-i18n="setWidgetsDesc">填入任意 HTTP JSON 接口与点路径（如 stargazers_count 或 data.temp），在控台实时展示</div>
+          <div class="macro-list" id="widgetConfigList"></div>
+          <div class="macro-add-box">
+            <div class="macro-form-row">
+              <input class="city-input" id="wgtIcon" type="text" style="flex:0 0 3.2rem;text-align:center;" value="📊" maxlength="4" />
+              <input class="city-input" id="wgtLabel" type="text" style="flex:1.1;" placeholder="名称（如 GitHub Stars）" />
+              <input class="city-input" id="wgtUnit" type="text" style="flex:0 0 4.8rem;" placeholder="单位(★/°C)" maxlength="12" />
+            </div>
+            <div class="macro-form-row">
+              <input class="city-input" id="wgtUrl" type="text" style="flex:1.4;" placeholder="https://api.github.com/repos/Sansana50/desk-core" />
+              <input class="city-input" id="wgtPath" type="text" style="flex:0.9;" placeholder="字段路径 (stargazers_count)" />
+              <button class="mini-btn accent" type="button" onclick="addCustomWidgetFromForm()" data-i18n="btnAddMacro">+ 添加</button>
             </div>
           </div>
         </div>
@@ -807,9 +826,37 @@
             <input class="city-input" id="corePcBcast" type="text" placeholder="192.168.1.255" />
           </div>
         </div>
-        <div class="set-field" style="margin-top:0.4375rem;">
-          <label for="corePcComputeUrl">主机本地 AI / GPU 算力端口（可选，如 Ollama 11434）</label>
-          <input class="city-input" id="corePcComputeUrl" type="text" placeholder="http://192.168.1.100:11434" />
+        <div class="set-grid-2" style="margin-top:0.4375rem;">
+          <div class="set-field">
+            <label for="corePcComputeUrl">主机本地 AI / GPU 算力端口（如 Ollama 11434）</label>
+            <input class="city-input" id="corePcComputeUrl" type="text" placeholder="http://192.168.1.100:11434" />
+          </div>
+          <div class="set-field">
+            <label for="corePcToken">主力机访问口令 DESK_HUB_TOKEN <span id="corePcTokenBadge" class="key-status-badge">未配置</span></label>
+            <div class="city-form" style="margin-top:0;">
+              <input class="city-input" id="corePcToken" type="password" autocomplete="off" placeholder="留空保持已存口令" />
+              <button class="mini-btn" type="button" onclick="clearPcNodeToken()">清除</button>
+            </div>
+          </div>
+        </div>
+        <div class="set-grid-2" style="margin-top:0.4375rem;">
+          <div class="set-field">
+            <label for="coreSensorWake">🏃 ESP32 毫米波雷达落座自动亮屏</label>
+            <select class="night-sel" id="coreSensorWake" style="padding:0.5rem 0.625rem;">
+              <option value="1">开启（检测到有人落座自动退出屏保）</option>
+              <option value="0">关闭</option>
+            </select>
+          </div>
+          <div class="set-field">
+            <label for="coreSensorLeave">🌙 雷达离座自动进入护屏屏保</label>
+            <select class="night-sel" id="coreSensorLeave" style="padding:0.5rem 0.625rem;">
+              <option value="0">默认（跟随常规 3 分钟无操作屏保）</option>
+              <option value="60">离座 1 分钟自动进屏保</option>
+              <option value="180">离座 3 分钟自动进屏保</option>
+              <option value="300">离座 5 分钟自动进屏保</option>
+              <option value="600">离座 10 分钟自动进屏保</option>
+            </select>
+          </div>
         </div>
       </div>
 

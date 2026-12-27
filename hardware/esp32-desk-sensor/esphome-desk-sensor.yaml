@@ -1,0 +1,82 @@
+# =========================================================================
+# Desk Core · ESPHome 一键传感器节点配置 (ESP32-S3 + LD2410 毫米波雷达 + SHT3X + BH1750)
+# 适用：已部署 ESPHome / Home Assistant 的极客桌搭玩家，直接编译刷入即可向 Desk Core 实时上报
+# =========================================================================
+
+substitutions:
+  device_name: esp32-desk
+  friendly_name: "书桌雷达节点"
+  desk_core_url: "http://192.168.1.88:8890/api/sensor/report"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: arduino
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+
+http_request:
+  useragent: DeskCore-ESPHome/1.4
+  timeout: 3s
+
+i2c:
+  sda: GPIO8
+  scl: GPIO9
+  scan: true
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO4
+      mode: INPUT_PULLDOWN
+    name: "Desk Presence"
+    id: desk_presence
+    device_class: occupancy
+    filters:
+      - delayed_on: 300ms
+      - delayed_off: 1500ms
+    on_state:
+      - script.execute: push_to_desk_core
+
+sensor:
+  - platform: sht3xd
+    address: 0x44
+    update_interval: 30s
+    temperature:
+      name: "Desk Temperature"
+      id: desk_temp
+    humidity:
+      name: "Desk Humidity"
+      id: desk_hum
+      on_value:
+        - script.execute: push_to_desk_core
+
+  - platform: bh1750
+    address: 0x23
+    name: "Desk Illuminance"
+    id: desk_lux
+    update_interval: 30s
+
+script:
+  - id: push_to_desk_core
+    mode: restart
+    then:
+      - http_request.post:
+          url: ${desk_core_url}
+          headers:
+            Content-Type: application/json
+          json: |-
+            root["device"] = "${device_name}";
+            root["label"] = "${friendly_name}";
+            root["presence"] = id(desk_presence).state;
+            if (!isnan(id(desk_temp).state)) root["tempC"] = roundf(id(desk_temp).state * 10.0f) / 10.0f;
+            if (!isnan(id(desk_hum).state)) root["humidity"] = (int)roundf(id(desk_hum).state);
+            if (!isnan(id(desk_lux).state)) root["lightLux"] = (int)roundf(id(desk_lux).state);

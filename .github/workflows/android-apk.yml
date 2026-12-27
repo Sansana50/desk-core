@@ -1,0 +1,111 @@
+name: Build Android Desk Voice APK
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Cache Sherpa-ONNX 2.0.4 AAR & offline voice/speaker models
+        id: cache-models
+        uses: actions/cache@v4
+        with:
+          path: |
+            android-voice/app/libs/sherpa-onnx-2.0.4.aar
+            android-voice/app/src/main/assets/models
+          key: desk-voice-models-v2.0.4-zh-en-bpe-campplus
+
+      - name: Download Sherpa-ONNX models on cache miss
+        if: steps.cache-models.outputs.cache-hit != 'true'
+        working-directory: android-voice
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          MOD_DIR="$TMP_DIR/extracted"
+          mkdir -p "$MOD_DIR" app/libs \
+            app/src/main/assets/models/{kws,kws_en,vad,speaker,asr,tts}
+
+          curl -fSL -o "$TMP_DIR/sherpa-onnx-2.0.4.aar" \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar"
+          curl -fSL -o "$TMP_DIR/kws-zh-en-3M.tar.bz2" \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2"
+          curl -fSL -o "$TMP_DIR/kws-gigaspeech-3.3M.tar.bz2" \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
+          curl -fSL -o "$TMP_DIR/silero_vad.int8.onnx" \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.int8.onnx"
+          curl -fSL -o "$TMP_DIR/campplus.onnx" \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+          curl -fSL -o "$TMP_DIR/paraformer-zh-small.tar.bz2" \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2"
+          curl -fSL -o "$TMP_DIR/vits-zh-aishell3.tar.bz2" \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-icefall-zh-aishell3.tar.bz2"
+
+          tar -xjf "$TMP_DIR/kws-zh-en-3M.tar.bz2" -C "$MOD_DIR"
+          tar -xjf "$TMP_DIR/kws-gigaspeech-3.3M.tar.bz2" -C "$MOD_DIR"
+          tar -xjf "$TMP_DIR/paraformer-zh-small.tar.bz2" -C "$MOD_DIR"
+          tar -xjf "$TMP_DIR/vits-zh-aishell3.tar.bz2" -C "$MOD_DIR"
+
+          cp "$TMP_DIR/sherpa-onnx-2.0.4.aar" app/libs/sherpa-onnx-2.0.4.aar
+          KWS="$MOD_DIR/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
+          cp "$KWS/encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx" app/src/main/assets/models/kws/encoder.onnx
+          cp "$KWS/decoder-epoch-13-avg-2-chunk-16-left-64.onnx" app/src/main/assets/models/kws/decoder.onnx
+          cp "$KWS/joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx" app/src/main/assets/models/kws/joiner.onnx
+          cp "$KWS/tokens.txt" app/src/main/assets/models/kws/tokens.txt
+          cp "$KWS/en.phone" app/src/main/assets/models/kws/en.phone
+
+          KWS_EN="$MOD_DIR/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+          cp "$KWS_EN/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" app/src/main/assets/models/kws_en/encoder.onnx
+          cp "$KWS_EN/decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" app/src/main/assets/models/kws_en/decoder.onnx
+          cp "$KWS_EN/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx" app/src/main/assets/models/kws_en/joiner.onnx
+          cp "$KWS_EN/tokens.txt" app/src/main/assets/models/kws_en/tokens.txt
+
+          cp "$TMP_DIR/silero_vad.int8.onnx" app/src/main/assets/models/vad/silero_vad.int8.onnx
+          cp "$TMP_DIR/campplus.onnx" app/src/main/assets/models/speaker/campplus.onnx
+
+          ASR="$MOD_DIR/sherpa-onnx-paraformer-zh-small-2024-03-09"
+          cp "$ASR/model.int8.onnx" app/src/main/assets/models/asr/model.int8.onnx
+          cp "$ASR/tokens.txt" app/src/main/assets/models/asr/tokens.txt
+
+          TTS="$MOD_DIR/vits-icefall-zh-aishell3"
+          for f in model.onnx lexicon.txt tokens.txt date.fst number.fst phone.fst new_heteronym.fst; do
+            cp "$TTS/$f" "app/src/main/assets/models/tts/$f"
+          done
+          rm -rf "$TMP_DIR"
+
+      - name: Assemble Release APK
+        working-directory: android-voice
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../DeskVoice-arm64-release.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeskVoice-arm64-release-apk
+          path: DeskVoice-arm64-release.apk
+
+      - name: Attach APK to GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: DeskVoice-arm64-release.apk
+          generate_release_notes: true

@@ -17,6 +17,7 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.text.InputType
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -45,6 +46,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvVpThreshold: TextView
     private lateinit var tvLogs: TextView
     private lateinit var etCoreUrl: EditText
+    private lateinit var etCoreToken: EditText
     private lateinit var etWakeWords: EditText
     private lateinit var etMemberName: EditText
     private lateinit var spTtsVoice: Spinner
@@ -557,12 +559,15 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
 
-        // ==================== 中枢地址卡片 ====================
+        // ==================== 中枢地址与访问口令卡片 ====================
         val cfgCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             background = cardBg(Color.parseColor("#0d1528"), Color.parseColor("#243656"))
             setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        val urlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
         etCoreUrl = EditText(this).apply {
             setText(sp.getString(VoiceWakeService.KEY_CORE_URL, VoiceWakeService.DEFAULT_CORE_URL))
@@ -570,14 +575,55 @@ class MainActivity : AppCompatActivity() {
             setHintTextColor(Color.parseColor("#64748b"))
             hint = "http://127.0.0.1:8890"
             textSize = 13.5f
+            setSingleLine(true)
         }
-        val btnSave = makeBtn("保存中枢地址", "#0284c7") {
-            sp.edit().putString(VoiceWakeService.KEY_CORE_URL, etCoreUrl.text.toString().trim()).apply()
-            VoiceWakeService.addLog("💾 已保存 Desk Core 地址：${etCoreUrl.text}")
+        val tokRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        etCoreToken = EditText(this).apply {
+            setText(sp.getString(VoiceWakeService.KEY_CORE_TOKEN, ""))
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748b"))
+            hint = "访问口令 DESK_CORE_TOKEN（可选，未设留空）"
+            textSize = 13f
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val btnSave = makeBtn("保存中枢配置", "#0284c7") {
+            val cleanUrl = etCoreUrl.text.toString().trim().ifEmpty { VoiceWakeService.DEFAULT_CORE_URL }
+            val cleanTok = etCoreToken.text.toString().trim()
+            etCoreUrl.setText(cleanUrl)
+            sp.edit()
+                .putString(VoiceWakeService.KEY_CORE_URL, cleanUrl)
+                .putString(VoiceWakeService.KEY_CORE_TOKEN, cleanTok)
+                .apply()
+            val tokHint = if (cleanTok.isNotEmpty()) "（已启用口令鉴权）" else "（无口令）"
+            VoiceWakeService.addLog("💾 已保存 Desk Core 地址：$cleanUrl $tokHint")
+            if (VoiceWakeService.running) {
+                startService(Intent(this, VoiceWakeService::class.java).apply {
+                    action = VoiceWakeService.ACTION_RECONNECT_CORE
+                })
+            }
             refreshUi()
         }
-        cfgCard.addView(etCoreUrl, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        cfgCard.addView(btnSave, LinearLayout.LayoutParams(dp(106), dp(36)).apply { leftMargin = dp(8) })
+        val btnClearTok = makeBtn("清口令", "#334155") {
+            etCoreToken.setText("")
+            sp.edit().putString(VoiceWakeService.KEY_CORE_TOKEN, "").apply()
+            VoiceWakeService.addLog("🧹 已清空本地访问口令")
+            if (VoiceWakeService.running) {
+                startService(Intent(this, VoiceWakeService::class.java).apply {
+                    action = VoiceWakeService.ACTION_RECONNECT_CORE
+                })
+            }
+        }
+        urlRow.addView(etCoreUrl, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        urlRow.addView(btnSave, LinearLayout.LayoutParams(dp(106), dp(36)).apply { leftMargin = dp(8) })
+        tokRow.addView(etCoreToken, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        tokRow.addView(btnClearTok, LinearLayout.LayoutParams(dp(72), dp(34)).apply { leftMargin = dp(8) })
+        cfgCard.addView(urlRow)
+        cfgCard.addView(tokRow)
         root.addView(cfgCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })

@@ -6,11 +6,11 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.3-0ea5e9?style=flat-square" alt="Version v1.3.3" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.4.0-0ea5e9?style=flat-square" alt="Version v1.4.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.4.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
-  <img src="https://img.shields.io/badge/Android-Desk%20Voice%20(Sherpa--ONNX)-6366f1?style=flat-square" alt="Android Desk Voice" />
-  <img src="https://img.shields.io/badge/TTS-Pipelined%20Edge%2024kHz%20%2B%20VITS-8b5cf6?style=flat-square" alt="Pipelined Edge Neural TTS" />
+  <img src="https://img.shields.io/badge/TTS-Stream--Prewarmed%20Edge%2024kHz%20%2B%20VITS-8b5cf6?style=flat-square" alt="Stream-Prewarmed Edge Neural TTS" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
 
@@ -22,10 +22,13 @@
 
 ---
 
-## v1.3.x 核心亮点
+## v1.4.0 核心亮点
 
+- **🚀 流式 LLM 首句 TTS 内存预热 + 分句流水线 24kHz 自然神经语音**：服务端以 SSE 流式接收模型回复，**第一句话刚闭合瞬间立即在后台预合成 MP3 写入内存 LRU 缓存**，配合 `Desk Voice` 双路并行分句流水线，首句音频 `<5ms` 缓存命中即刻出声（内置晓晓、晓伊、云希、东北话晓北、台湾腔晓臻、粤语晓曼等 16 套免费免 Key 音色，断网无感回退离线 VITS）。
+- **🏃 ESP32-S3 毫米波雷达开源固件 & 桌前存在感知联动（`hardware/esp32-desk-sensor/`）**：提供零第三方库 Arduino 固件与 ESPHome 配置，接上 `LD2410` 人体存在雷达 + `SHT30` 温湿度后，**人坐到书桌前 `<100ms` 自动唤醒平板退出屏保**，离开超时自动护屏，电脑关机时 24h 显示真实书房温湿度。
+- **📊 24h 自定义 JSON 数据小组件 + 同源跨平台算力坞（`Desk Hub v3.8.0+`）**：支持配置最多 4 个服务端防跨域缓存拉取的实时 JSON 指标卡（点路径提取如 GitHub Stars / NAS / 传感器）；联动支持 Windows（`<5ms` 常驻守护）/ macOS / Linux 主机热挂载。
+- **🛡️ 纵深安全加固与全链路 Token 闭环**：内置声纹来源防伪造（阻断非本机伪造 `owner` 或省略 `speaker` 绕过）、外部通知间接 Prompt 注入意图交叉守卫、原子 JSON 落盘与 SSRF 防护；平板 `Desk Voice v1.4.0` 与网页 SSE 完整支持 `DESK_CORE_TOKEN`，GitHub Actions 支持自动构建发布 Release APK。
 - **💬 短时多轮对话记忆 + 5 秒免唤醒连续追问**：保留最近 **3 分钟 / 5 轮**对话上下文（兼容 OpenCode Go / OpenAI / Anthropic / Responses / CLI），AI 说完后自动开启轻听追问窗口，悬浮 HUD 底部实时呈现 **60 FPS GPU 激光倒计时进度条**，直接接着说就能连聊 4 轮，无声自动安静退回待机。
-- **⚡ 分句流水线 24kHz 自然神经语音（免 Key · 16 套音色 · 断网兜底）**：内置零依赖微软 Edge 神经语音引擎（`edge-tts.js`，`Sec-MS-GEC v2` + 自动校时 + LRU 缓存），支持晓晓、晓伊、云希、云健、东北话晓北、台湾腔晓臻、粤语晓曼等 16 套自然音色；长回复自动按句切分并 **双路并行预合成**，首句到达即刻开播，大幅压低首字等待，断网自动无感回退离线 VITS。
 - **🔇 可选电脑媒体暂避（Auto-Ducking · 串行防竞态）**：默认保持电脑音乐流畅播放不打断；若在设置中按需开启，唤醒命中瞬间会自动暂停 PC 正在播放的音视频，整轮对话结束或打断后经 SMTC 二次校验自动恢复，语音主动说「暂停音乐」时智能解除恢复不冲突。
 - **⏰ 24h 持久化自然语言定时提醒 / 闹钟**：直接说「15 分钟后提醒我拿外卖」「晚上 10 点半提醒我睡觉」「我有哪些提醒」「取消拿外卖的提醒」，持久化保存至本地；到点自动弹出高亮特效卡片并亮起琥珀金流光，同步推送 `Desk Voice` 响悦耳三连铃音 + 自然语音播报；右侧控台抽屉支持可视化增删与弹性滑入/滑出动画。
 - **📚 与桌面助手（如 Muse）双向共享生活记忆（`DeskMemory`）**：通过 `Desk Hub v3.7.0+` 自动同步电脑 `Documents\DeskMemory\` 中的课表/偏好/备忘 Markdown 到平板本地持久缓存，**电脑关机也能 24h 查课表**；口头让小七「记一下 XXX」支持双向回写并带断网排队补写；同步沉淀 Muse 近期推送动态且支持语音唤起 Muse。
@@ -98,9 +101,9 @@ node server.js
    powershell -ExecutionPolicy Bypass -File .\deploy-to-pad.ps1 -Target <平板IP>:<ADB端口>
    ```
 
-### 方式三：编译安装 Desk Voice 安卓离线语音伴侣 (`android-voice/`)
+### 方式三：安装或自行编译 Desk Voice 安卓离线语音伴侣 (`android-voice/`)
 
-仓库不包含任何大体积 `.onnx` / `.aar` 二进制模型文件，首次编译前运行一键拉取脚本即可自动就位全部 6 套离线模型（`zh-en-3M`、`gigaspeech-3.3M`、`Silero VAD`、`3D-Speaker CAM++`、`Paraformer int8`、`VITS aishell3`）：
+可直接从本仓库 **[GitHub Releases](https://github.com/Sansana50/desk-core/releases)**（或 Actions 构建产物）下载预编译好的 `DeskVoice-arm64-release.apk` 安装；若需本地自行编译，仓库不包含大体积 `.onnx` / `.aar` 二进制文件，运行一键拉取脚本即可自动就位全部 6 套离线模型：
 
 ```powershell
 cd android-voice
@@ -141,7 +144,8 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/tts/config` | `GET` / `POST` | 语音播报引擎、音色与语速双向同步 |
 | `/api/tts/synthesize` | `GET` / `POST` | 实时合成 24kHz `audio/mpeg` 自然神经语音（含短句 LRU 缓存） |
 | `/api/notify` | `GET` / `POST` | 24h 通用通知写入（兼容短信转发器 / MacroDroid / Webhook，自动提取验证码） |
-| `/api/sensor/report` | `POST` | ESP32 / IoT 传感器上报（`{ device, label, tempC, humidity, presence }`） |
+| `/api/widgets` | `GET` | 拉取并按点路径评估自定义 JSON 数据小组件（带服务端 TTL 缓存与 SSRF 防护） |
+| `/api/sensor/report` | `POST` | ESP32 / IoT 传感器上报（`{ device, label, tempC, humidity, presence, lightLux }`，支持落座亮屏联动） |
 
 ---
 

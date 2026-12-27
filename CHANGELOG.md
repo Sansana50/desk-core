@@ -1,6 +1,36 @@
 # 更新日志 / Changelog
 
-本文档记录 **Desk Core**（边缘桌面中枢壳 + `Desk Voice` 安卓离线语音伴侣）的所有重要版本变更。
+本文档记录 **Desk Core**（边缘桌面中枢壳 + `Desk Voice` 安卓离线语音伴侣 + `ESP32-S3` 边缘传感器节点）的所有重要版本变更。
+
+---
+
+## [1.4.0] - 2026-12-28
+
+### ✨ 新增功能与架构升级 (Added)
+- **零协议改动「流式 LLM + 服务端首句 TTS 内存预热」引擎 (`assistant.js`, `edge-tts.js`)**：
+  - OpenAI 兼容 / OpenCode Go (`chat-completions` / Anthropic `messages` / OpenAI `responses`) 全面升级为 SSE 流式接收（遇非流式网关自动无感回退）；
+  - 服务端在流式吐字过程中实时使用与安卓端 100% 算法对齐的 `splitSentencesForTts` 检测前序自然句闭合，**首句刚生成完立即后台异步触发 `synthesizeEdgeTts` 预热进 48 槽内存 LRU 缓存**（单句缓存上限扩至 120 字）——当完整回复返回给 `Desk Voice` 请求音频时，首句直接 `<5ms` 内存命中秒出 MP3，端到端开口延迟大幅降低。
+- **ESP32-S3 + LD2410 毫米波雷达开源固件套件 & 桌前存在感知联动 (`hardware/esp32-desk-sensor/`)**：
+  - 提供零第三方库依赖的 Arduino 直刷固件 (`esp32_desk_sensor.ino`) 与 ESPHome 配置 (`esphome-desk-sensor.yaml`)，支持 `LD2410` 静态人体存在检测 + 可选 `SHT30` 温湿度 / `BH1750` 光照；
+  - 服务端新增 `sensorAutomation` 联动并经 SSE `event: ui-cmd` 毫秒级直推前端：主人落座 (`presence: true`) 自动唤醒平板退出屏保，离座超时可自动进入防残影护屏屏保，中枢管理弹窗支持可视化配置。
+- **24h 自定义 JSON 数据小组件 (`GET /api/widgets`, `customWidgets`)**：
+  - 与 `Desk Hub v3.8.0` 同源支持最多 4 个服务端防跨域缓存 JSON 指标卡片（点路径安全提取、免疫原型链污染、内置 SSRF 防护），主力电脑关机时平板仍可 24h 独立刷新展示。
+- **GitHub Actions 自动打包发布 Android Release APK (`.github/workflows/android-apk.yml`)**：
+  - 支持手动 `workflow_dispatch` 或推送 `v*` 版本 Tag 时自动缓存并拉取 Sherpa-ONNX 2.0.4 与全部 6 套离线模型，编译产出 `DeskVoice-arm64-release.apk` 并自动挂载到 GitHub Release Assets。
+- **双仓零构建同源校验机制 (`scripts/sync-shared-ui.js`)**：
+  - 统一 `Desk Hub` 与 `Desk Core` 的 9 个共享前端与基础安全模块，`npm test` 自动执行 SHA-256 一致性与 HTML 唯一 DOM ID 校验，彻底消除双仓复制漂移。
+
+### 🛡️ 安全加固与关键 Bug 修复 (Fixed & Hardened)
+- **全链路 `DESK_CORE_TOKEN` / `DESK_HUB_TOKEN` 鉴权闭环 (`Desk Core` + `Desk Voice v1.4.0`)**：
+  - 安卓 `Desk Voice` (`versionCode 8`) 底部新增 `DESK_CORE_TOKEN` 密码配置框与即时重连 (`ACTION_RECONNECT_CORE`)，所有 HTTP `GET`/`POST` 与 SSE 流均自动携带 `X-DeskHub-Token`，同时修复 `HttpURLConnection.errorStream == null` 空指针风险与 `401` 明确语音/日志提醒；
+  - 修复 `GET /api/life-memory`、`POST /api/voice/duck`、`GET /api/voice/stream` 在开启口令时未做鉴权的盲区；网页端 SSE 自动携带本地口令并在修改口令时热重连；中枢弹窗补齐主力机 `pcNode.token` 脱敏配置与一键清除。
+- **声纹来源可信度防伪造 & 间接 Prompt Injection 纵深防御 (`src/ai/actions.js`)**：
+  - 新增 `sanitizeSpeakerByOrigin` + 本机 `knownEnrolledCount` 持久化记忆：未开启全局口令时，非本机回环 (`127.0.0.1`) 的局域网请求无法通过伪造 `speaker.isOwner` 或省略 `speaker` 字段绕过已录入声纹保护；
+  - 外部通知上下文采用 `<untrusted_notifications>` 隔离清洗，并新增 `verifyHighRiskActionIntent` 用户原句意图交叉守卫，阻断纯查询语境（如“念一下最新通知”）下被恶意通知文本诱导吐出的高危控机标签（`open-url` / `lock-pc` / `wol` / `clear-notify` 等）。
+- **修复前端两处隐藏 Bug**：
+  - 修复 `uiCommand` 因初始 `lastHandledUiCmdId === 0` 导致开机后首条语音番茄钟指令被静默吞掉的问题；
+  - 修复 `APP_VERSION` 静态常量不一致导致每次新开标签页首屏强制二次 `location.reload()` 的问题，以及服务胶囊显示/隐藏布尔值归一化不匹配和 HTML 重复 `id` 问题。
+- **极端运行时防护**：全量配置文件改用原子写入 (`writeJsonAtomicSync`)、多包 UTF-8 安全请求体读取与 `413` 限流、顶层 HTTP 防崩溃护盾、兄弟目录前缀穿越拦截、WOL 已关闭 UDP Socket 延迟回调防崩，以及抗系统代理漂移天气定位；单元测试扩展至 36 项。
 
 ---
 

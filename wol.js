@@ -50,13 +50,22 @@ function sendWakeOnLan(mac, opts = {}) {
     const socket = dgram.createSocket('udp4');
     const sent = [];
     const errors = [];
+    let closed = false;
+
+    function safeClose() {
+      if (closed) return;
+      closed = true;
+      try { socket.close(); } catch (_) {}
+    }
 
     socket.on('error', (err) => {
-      try { socket.close(); } catch (_) {}
-      reject(err);
+      const wasClosed = closed;
+      safeClose();
+      if (!wasClosed) reject(err);
     });
 
     socket.bind(0, () => {
+      if (closed) return;
       try {
         socket.setBroadcast(true);
       } catch (e) {
@@ -74,28 +83,39 @@ function sendWakeOnLan(mac, opts = {}) {
 
       let remaining = tasks.length;
       if (remaining === 0) {
-        socket.close();
+        safeClose();
         return resolve({ ok: true, mac, sent, errors });
       }
 
       for (const t of tasks) {
         setTimeout(() => {
-          socket.send(packet, 0, packet.length, t.port, t.addr, (err) => {
-            if (err) {
-              errors.push(`${t.addr}:${t.port} -> ${err.message}`);
-            } else {
-              sent.push(`${t.addr}:${t.port}`);
-            }
-            remaining--;
-            if (remaining === 0) {
-              try { socket.close(); } catch (_) {}
-              if (sent.length > 0) {
-                resolve({ ok: true, mac, sent, errors });
+          if (closed) return;
+          try {
+            socket.send(packet, 0, packet.length, t.port, t.addr, (err) => {
+              if (err) {
+                errors.push(`${t.addr}:${t.port} -> ${err.message}`);
               } else {
-                reject(new Error(errors.join('; ') || 'WOL 发送失败'));
+                sent.push(`${t.addr}:${t.port}`);
               }
+              remaining--;
+              if (remaining === 0 && !closed) {
+                safeClose();
+                if (sent.length > 0) {
+                  resolve({ ok: true, mac, sent, errors });
+                } else {
+                  reject(new Error(errors.join('; ') || 'WOL 发送失败'));
+                }
+              }
+            });
+          } catch (e) {
+            errors.push(`${t.addr}:${t.port} -> ${e.message}`);
+            remaining--;
+            if (remaining === 0 && !closed) {
+              safeClose();
+              if (sent.length > 0) resolve({ ok: true, mac, sent, errors });
+              else reject(new Error(errors.join('; ') || 'WOL 发送失败'));
             }
-          });
+          }
         }, t.delay);
       }
     });
