@@ -632,7 +632,7 @@
         if (el('coreVoiceFollowUp')) {
           el('coreVoiceFollowUp').value = vp.followUpEnabled === false ? '0' : String([4, 5, 7].includes(Number(vp.followUpSec)) ? Number(vp.followUpSec) : 5);
         }
-        if (el('coreVoiceAutoDuck')) el('coreVoiceAutoDuck').value = vp.autoDuckPcMedia === false ? '0' : '1';
+        if (el('coreVoiceAutoDuck')) el('coreVoiceAutoDuck').value = vp.autoDuckPcMedia === true ? '1' : '0';
         if (el('coreVoiceMemory')) el('coreVoiceMemory').value = vp.memoryEnabled === false ? '0' : '1';
         window.loadEdgeTtsVoices(tts.edgeVoice || 'zh-CN-XiaoxiaoNeural');
         window.onCoreAiProviderChange();
@@ -677,7 +677,7 @@
         memoryEnabled: !el('coreVoiceMemory') || el('coreVoiceMemory').value !== '0',
         followUpEnabled: !el('coreVoiceFollowUp') || el('coreVoiceFollowUp').value !== '0',
         followUpSec: el('coreVoiceFollowUp') && parseInt(el('coreVoiceFollowUp').value, 10) > 0 ? parseInt(el('coreVoiceFollowUp').value, 10) : 5,
-        autoDuckPcMedia: !el('coreVoiceAutoDuck') || el('coreVoiceAutoDuck').value !== '0'
+        autoDuckPcMedia: !!(el('coreVoiceAutoDuck') && el('coreVoiceAutoDuck').value === '1')
       }
     };
     if (goKeyVal) payload.aiRouter.opencodeGoApiKey = goKeyVal;

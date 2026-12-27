@@ -4,6 +4,25 @@
 
 ---
 
+## [1.3.1] - 2026-12-27
+
+### 🐛 体验修复 (Fixed)
+- **彻底修复“唤醒词命中后还没开口说指令就早退”的问题 (`VoiceWakeService.kt`)**：
+  - 播放唤醒提示音 / 追问提示音后新增 **160ms / 110ms 声学回振等待**，并在重开麦克风瞬间主动丢弃前 4~6 帧硬件瞬态与提示音尾波（`drainWarmupFrames`），杜绝提示音回声误触发 Silero VAD。
+  - 新增 **连续语音帧门限（≥5 帧 / ~160ms）+ 384ms 预缓冲**：单帧噪声/点击不再错误锁定“已开始说话”并触发提前静音截断。
+  - 修复纯净听写模式下 `<0.6s` 短片段跳过声纹校验直接退出的漏洞：背景音乐、外放视频或短促噪声若未命中已录入声纹，会静默丢弃并重置 VAD，继续在充裕的 **6.8s** 聆听窗口内安心等待主人开口；自然停顿容忍度提升至 `1.25s~1.30s`。
+- **彻底解决“唤醒语音助手中断电脑音乐播放”的问题**：
+  - `autoDuckPcMedia`（唤醒自动暂停电脑媒体）默认改为 **关闭**（保持当前音乐/视频流畅播放；有需要时可在网页中枢或平板 App 一键按需开启）。
+  - 重构 `src/voice-duck.js` 串行化状态机与 `Desk Voice` 单线程 `duckExecutor`：杜绝 `begin` / `end` 并发竞态与 Windows SMTC 轮询同步延迟导致音乐停住不恢复的问题。
+- **修复 `sanitizeForSpeech` 在动作标签换行后残留尾逗号的问题**。
+
+### 🏗️ 工程架构加固与自动化 CI (Refactor & CI)
+- **后端按职责模块化拆分 (`src/`)**：将 `server.js` 与 `assistant.js` 的核心子系统清晰拆分为 `src/config.js`、`src/reminders.js`、`src/voice-duck.js`、`src/pc-dock.js`、`src/ai/actions.js`、`src/ai/memory.js`，保持零第三方依赖与 100% HTTP 接口兼容。
+- **固化零依赖自动化测试 (`npm test` / `node --test`)**：新增 `test/` 套件（26 项用例），覆盖中文提醒解析与持久化、Track 1 语音路由与声纹权限、Auto-Ducking 防竞态与 SMTC 补偿、IP 白名单及源码敏感凭证防泄漏扫描。
+- **新增 GitHub Actions CI (`.github/workflows/ci.yml`)**：每次 push / PR 自动在 Node 20 & 22 下执行全量语法检查与单元测试。
+
+---
+
 ## [1.3.0] - 2026-12-27
 
 ### ✨ 新增功能 (Added)

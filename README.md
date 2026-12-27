@@ -6,7 +6,8 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.0-0ea5e9?style=flat-square" alt="Version v1.3.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.1-0ea5e9?style=flat-square" alt="Version v1.3.1" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/Android-Desk%20Voice%20(Sherpa--ONNX)-6366f1?style=flat-square" alt="Android Desk Voice" />
   <img src="https://img.shields.io/badge/TTS-Pipelined%20Edge%2024kHz%20%2B%20VITS-8b5cf6?style=flat-square" alt="Pipelined Edge Neural TTS" />
@@ -21,12 +22,13 @@
 
 ---
 
-## v1.3.0 核心亮点
+## v1.3.x 核心亮点
 
 - **💬 短时多轮对话记忆 + 5 秒免唤醒连续追问**：保留最近 **3 分钟 / 5 轮**对话上下文（兼容 OpenCode Go / OpenAI / Anthropic / Responses / CLI），AI 说完后自动开启轻听追问窗口，悬浮 HUD 底部实时呈现 **60 FPS GPU 激光倒计时进度条**，直接接着说就能连聊 4 轮，无声自动安静退回待机。
 - **⚡ 分句流水线 24kHz 自然神经语音（免 Key · 16 套音色 · 断网兜底）**：内置零依赖微软 Edge 神经语音引擎（`edge-tts.js`，`Sec-MS-GEC v2` + 自动校时 + LRU 缓存），支持晓晓、晓伊、云希、云健、东北话晓北、台湾腔晓臻、粤语晓曼等 16 套自然音色；长回复自动按句切分并 **双路并行预合成**，首句到达即刻开播，大幅压低首字等待，断网自动无感回退离线 VITS。
-- **🔇 唤醒自动暂避电脑媒体（Auto-Ducking）**：PC 算力坞在线且 Windows 正在播放音乐/视频时，唤醒命中瞬间自动暂停电脑媒体，待整轮对话（含追问）结束或打断后二次确认状态并自动恢复；语音主动说「暂停音乐」时智能取消恢复不冲突。
+- **🔇 可选电脑媒体暂避（Auto-Ducking · 串行防竞态）**：默认保持电脑音乐流畅播放不打断；若在设置中按需开启，唤醒命中瞬间会自动暂停 PC 正在播放的音视频，整轮对话结束或打断后经 SMTC 二次校验自动恢复，语音主动说「暂停音乐」时智能解除恢复不冲突。
 - **⏰ 24h 持久化自然语言定时提醒 / 闹钟**：直接说「15 分钟后提醒我拿外卖」「晚上 10 点半提醒我睡觉」「我有哪些提醒」「取消拿外卖的提醒」，持久化保存至本地；到点自动弹出高亮特效卡片并亮起琥珀金流光，同步推送 `Desk Voice` 响悦耳三连铃音 + 自然语音播报；右侧控台抽屉支持可视化增删与弹性滑入/滑出动画。
+- **🏗️ 模块化后端 + 零依赖自动化测试 & CI**：核心后端按职责拆分为 `src/config.js`、`src/reminders.js`、`src/voice-duck.js`、`src/pc-dock.js`、`src/ai/actions.js`、`src/ai/memory.js`，内置 `npm test`（Node 原生 `node --test`，覆盖中文提醒解析、语音路由与声纹权限、Auto-Duck 状态机及隐私防泄漏扫描）并接入 GitHub Actions CI。
 - **🎙️ 24h 低功耗离线双语唤醒 + 声纹纯净听写 + 60 FPS GPU 丝滑动效**：
   - 基于 `Sherpa-ONNX 2.0.4` 双引擎——中文走 `zh-en-3M`，纯英文唤醒词（`Gemini`、`Hey Gemini`、`Jarvis`、`Claude`、`DeepSeek`、`Kimi` 等）走独立纯英文 BPE 模型 `gigaspeech-3.3M`，支持 0.5 秒热生效与 **「🎙️ 校准发音」**；安静待机总 CPU 仅 **~0.4%**。
   - 本地运行 **3D-Speaker CAM++** 192 维离线声纹，开启「仅听已录入声纹」后通过 **实时早停 + 滑动窗口提纯** 自动过滤周围外放视频与路人声音。

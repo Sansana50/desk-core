@@ -6,7 +6,8 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.0-0ea5e9?style=flat-square" alt="Version v1.3.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.1-0ea5e9?style=flat-square" alt="Version v1.3.1" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/Android-Desk%20Voice%20(Sherpa--ONNX)-6366f1?style=flat-square" alt="Android Desk Voice" />
   <img src="https://img.shields.io/badge/TTS-Pipelined%20Edge%2024kHz%20%2B%20VITS-8b5cf6?style=flat-square" alt="Pipelined Edge Neural TTS" />
@@ -21,11 +22,12 @@
 
 ---
 
-## What's New in v1.3.0
+## What's New in v1.3.x
 
 - **Short-Term Multi-Turn Memory + Hands-Free Follow-Up Window**: Maintains a sliding **3-minute / 5-turn** conversation history across OpenCode Go, OpenAI Chat Completions, Anthropic Messages, OpenAI Responses, and OpenCode CLI. After speaking a reply, `Desk Voice` gently opens a configurable **5-second hands-free follow-up window** (up to 4 chained turns) accompanied by a **60 FPS GPU `scaleX` laser countdown bar** on the floating HUD.
 - **Pipelined Sentence-Level 24 kHz Microsoft Edge Neural TTS (`edge-tts.js`)**: Zero-dependency `Sec-MS-GEC v2` client with 16 curated voices and 32-phrase LRU cache. Multi-sentence replies are automatically split and **prefetched 2-wide in parallel** so sentence #1 plays immediately while subsequent sentences synthesize in the background, slashing time-to-first-audio; instant interrupt aborts all in-flight fetches and offline VITS seamlessly takes over when disconnected.
-- **Automatic PC Media Ducking (`Auto-Ducking`)**: When your Windows PC Compute Dock is online and playing audio/video via SMTC, waking the assistant pauses PC playback automatically and verifies paused state before resuming once the full conversation (including follow-ups) ends — with smart conflict prevention if you explicitly ask to pause or resume playback.
+- **Optional PC Media Ducking (`Auto-Ducking`, Serialized & Race-Free)**: Off by default so waking the assistant never interrupts your music; when enabled in settings, pauses active Windows SMTC playback on wake and safely resumes after SMTC state verification once the turn completes.
+- **Modular Backend Architecture + Zero-Dependency Tests & CI**: Core backend cleanly decomposed into `src/config.js`, `src/reminders.js`, `src/voice-duck.js`, `src/pc-dock.js`, `src/ai/actions.js`, and `src/ai/memory.js`, backed by built-in `npm test` (`node --test` covering reminder parsing, voice routing/permissions, ducking state machine, and privacy leak scanning) and GitHub Actions CI.
 - **24/7 Persistent Natural-Language Reminders & Voice Alarms**: Say phrases like *"remind me in 15 minutes to grab dinner"* or *"remind me at 10:30 PM to sleep"*, list or cancel reminders by voice, or manage them from the control drawer with spring slide-in/slide-out transitions. Due reminders trigger a highlighted card, amber-gold edge aura, 4-note chime, and live neural voice announcement via SSE `event: reminder`.
 - **Dual-Engine Bilingual Wake Word, CAM++ Pure-Listen & Silky 60 FPS GPU Animations**:
   - **Sherpa-ONNX 2.0.4** runs `zh-en-3M` alongside pure-English BPE `gigaspeech-3.3M` with 1-tap acoustic calibration (`~0.4%` idle CPU) and on-device **CAM++** voiceprint pure-listen filtering.

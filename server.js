@@ -1,12 +1,14 @@
 // =========================================================================
-// Desk Core v1.3.0 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + 离线声纹连续对话语音助手引擎
+// Desk Core v1.3.1 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + 离线声纹连续对话语音助手引擎
 // 零第三方依赖纯 Node.js（支持 Mi Pad 4 Termux / Linux 小盒子 / Windows / macOS）
 //
-// 核心能力：
-//   1. 24h 本地自治：实时天气、独立通知收件箱、本地便签、ESP32 传感器接入、AI 语音浮窗总线
-//   2. PC 无线算力坞：自动心跳探测主力 PC（Desk Hub 节点），在线瞬间热挂载 CPU/GPU/音乐/剪贴板/遥控
-//   3. 硬件级远程开机：原生 UDP 魔术包 Wake-on-LAN，一键从平板唤醒有线台式机并自动切换上线
-//   4. 智能算力路由：PC 在线时优先标记/路由至 RTX 5060 本地算力，离线优雅降级至云端/边缘模式
+// 模块分层：
+//   - src/config.js      : 配置规范化、持久化、IP 白名单与 Token 鉴权
+//   - src/reminders.js   : 24h 持久化定时提醒调度与中文自然语言时间解析
+//   - src/voice-duck.js  : 串行化 PC 媒体自动暂避状态机（防竞态与 SMTC 同步延迟补偿）
+//   - src/pc-dock.js     : PC 无线算力坞心跳探测、代理与算力路由计算
+//   - src/ai/actions.js  : 声纹权限网关、Track 1 本地快车道与 [[ACTION:...]] 执行器
+//   - src/ai/memory.js   : 3 分钟 / 5 轮短时多轮对话滑动记忆
 // =========================================================================
 
 'use strict';
@@ -20,7 +22,25 @@ const wol = require('./wol');
 const assistant = require('./assistant');
 const edgeTts = require('./edge-tts');
 
-const CORE_VERSION = '1.3.0';
+const {
+  DEFAULT_CORE_CONFIG,
+  isAllowedIP,
+  getAuthToken,
+  isRequestAuthorized,
+  normalizeUiConfig,
+  normalizePcNode,
+  normalizeAiRouter,
+  normalizeTtsConfig,
+  normalizeVoicePrefs,
+  maskSecret,
+  loadConfig,
+  saveConfig
+} = require('./src/config');
+const { createReminderStore, parseReminderActionSpec } = require('./src/reminders');
+const { createVoiceDuckController } = require('./src/voice-duck');
+const { createPcDockController } = require('./src/pc-dock');
+
+const CORE_VERSION = '1.3.1';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_DIR = path.join(__dirname, 'data');
@@ -35,258 +55,27 @@ if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-// ==================== 安全校验（仅放行本机、常见私网与 Tailscale） ====================
-function isAllowedIP(rawIp) {
-  if (!rawIp) return false;
-  const ip = rawIp.replace(/^::ffff:/, '');
-  if (ip === '127.0.0.1' || ip === '::1' || ip === 'localhost') return true;
-  if (ip.startsWith('192.168.') || ip.startsWith('10.')) return true;
-  const parts = ip.split('.').map(Number);
-  if (parts.length === 4 && parts.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
-  }
-  return false;
-}
+let appConfig = loadConfig(CONFIG_FILE);
 
-function getAuthToken() {
-  return String(process.env.DESK_CORE_TOKEN || process.env.DESK_HUB_TOKEN || '').trim();
-}
-
-function isRequestAuthorized(req, parsedUrl) {
-  const token = getAuthToken();
-  if (!token) return true;
-  const h = String((req.headers && (req.headers['x-deskhub-token'] || req.headers['authorization'])) || '')
-    .replace(/^Bearer\s+/i, '').trim();
-  const q = parsedUrl ? String(parsedUrl.searchParams.get('token') || '').trim() : '';
-  return h === token || q === token;
-}
-
-// ==================== 配置读写与规范化 ====================
-const DEFAULT_UI_CONFIG = {
-  title: '桌面中枢',
-  lang: 'auto',
-  theme: 'ocean',
-  clock24h: true,
-  showSeconds: true,
-  showLunar: 'auto',
-  primaryDrive: 'auto',
-  highlightKeywords: ['Claude', 'AI', 'Bot', 'Antigravity'],
-  ignorePeers: [],
-  sunshinePort: 47990,
-  diskWarnGB: 25,
-  diskHotGB: 12,
-  services: { tailscale: 'auto', spacedesk: 'auto', sunshine: 'auto', rdp: 'auto' },
-  quickCities: ['北京', '上海', '广州', '深圳', '杭州', '成都'],
-  customActions: []
-};
-
-const DEFAULT_CORE_CONFIG = {
-  weather: { auto: true, city: '', lat: null, lon: null },
-  pcNode: {
-    enabled: true,
-    name: 'My-PC',
-    baseUrl: 'http://192.168.1.100:8899',
-    mac: '',
-    broadcast: '255.255.255.255',
-    token: '',
-    computeUrl: ''
-  },
-  aiRouter: {
-    provider: 'opencode',
-    preferPcCompute: true,
-    opencodeGoApiKey: '',
-    opencodeGoModel: 'deepseek-v4.1-flash',
-    opencodeGoBaseUrl: '',
-    opencodeModel: 'opencode/deepseek-v4.1-flash-free',
-    opencodeServerUrl: '',
-    pcAiModel: '',
-    cloudApiBase: '',
-    cloudModel: '',
-    cloudApiKey: '',
-    voiceprintPolicy: 'tiered'
-  },
-  tts: {
-    provider: 'edge',
-    edgeVoice: 'zh-CN-XiaoxiaoNeural',
-    edgeRate: '+5%',
-    edgePitch: '+0Hz'
-  },
-  voice: {
-    memoryEnabled: true,
-    followUpEnabled: true,
-    followUpSec: 5,
-    autoDuckPcMedia: true
-  },
-  ui: DEFAULT_UI_CONFIG
-};
-
-function normalizeServiceMode(v) {
-  if (v === 'show' || v === 'hide' || v === 'auto') return v;
-  if (v === true) return 'auto';
-  if (v === false) return 'hide';
-  return 'auto';
-}
-
-function normalizeCustomActions(arr) {
-  if (!Array.isArray(arr)) return [];
-  const out = [];
-  for (const raw of arr) {
-    if (!raw || typeof raw !== 'object') continue;
-    const type = ['webhook', 'key', 'app', 'url'].includes(raw.type) ? raw.type : 'webhook';
-    const label = String(raw.label || '').trim().slice(0, 20);
-    const target = String(raw.target || '').trim().slice(0, 300);
-    if (!label || !target) continue;
-    const icon = String(raw.icon || '⚡').trim().slice(0, 4) || '⚡';
-    const id = String(raw.id || ('act-' + out.length + '-' + Date.now().toString(36))).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
-    out.push({ id, icon, label, type, target });
-    if (out.length >= 6) break;
-  }
-  return out;
-}
-
-function normalizeUiConfig(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const toList = (v, fallback) => {
-    if (Array.isArray(v)) return v.map(x => String(x || '').trim()).filter(Boolean).slice(0, 24);
-    if (typeof v === 'string') return v.split(/[,，\n]/).map(x => x.trim()).filter(Boolean).slice(0, 24);
-    return fallback;
-  };
-  const svc = src.services && typeof src.services === 'object' ? src.services : {};
-  const validThemes = new Set(['ocean', 'oled', 'amber', 'aurora', 'cyber']);
-  const validLangs = new Set(['auto', 'zh', 'en']);
-  const validLunar = new Set(['auto', 'show', 'hide']);
-  return {
-    title: String(src.title || DEFAULT_UI_CONFIG.title).trim().slice(0, 32) || DEFAULT_UI_CONFIG.title,
-    lang: validLangs.has(src.lang) ? src.lang : DEFAULT_UI_CONFIG.lang,
-    theme: validThemes.has(src.theme) ? src.theme : DEFAULT_UI_CONFIG.theme,
-    clock24h: src.clock24h !== false,
-    showSeconds: src.showSeconds !== false,
-    showLunar: validLunar.has(src.showLunar) ? src.showLunar : DEFAULT_UI_CONFIG.showLunar,
-    primaryDrive: String(src.primaryDrive || 'auto').toUpperCase().slice(0, 4),
-    highlightKeywords: toList(src.highlightKeywords, DEFAULT_UI_CONFIG.highlightKeywords),
-    ignorePeers: toList(src.ignorePeers, DEFAULT_UI_CONFIG.ignorePeers),
-    sunshinePort: Math.max(1, Math.min(65535, parseInt(src.sunshinePort, 10) || DEFAULT_UI_CONFIG.sunshinePort)),
-    diskWarnGB: Math.max(1, Math.min(5000, parseInt(src.diskWarnGB, 10) || DEFAULT_UI_CONFIG.diskWarnGB)),
-    diskHotGB: Math.max(1, Math.min(5000, parseInt(src.diskHotGB, 10) || DEFAULT_UI_CONFIG.diskHotGB)),
-    services: {
-      tailscale: normalizeServiceMode(svc.tailscale),
-      spacedesk: normalizeServiceMode(svc.spacedesk),
-      sunshine: normalizeServiceMode(svc.sunshine),
-      rdp: normalizeServiceMode(svc.rdp)
-    },
-    quickCities: toList(src.quickCities, DEFAULT_UI_CONFIG.quickCities),
-    customActions: normalizeCustomActions(src.customActions)
-  };
-}
-
-function normalizePcNode(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const d = DEFAULT_CORE_CONFIG.pcNode;
-  return {
-    enabled: src.enabled !== false,
-    name: String(src.name || d.name).trim().slice(0, 40) || d.name,
-    baseUrl: String(src.baseUrl || d.baseUrl).trim().replace(/\/+$/, ''),
-    mac: String(src.mac || d.mac).trim().toUpperCase().slice(0, 32),
-    broadcast: String(src.broadcast || d.broadcast).trim().slice(0, 32) || '255.255.255.255',
-    token: String(src.token || '').trim().slice(0, 128),
-    computeUrl: String(src.computeUrl !== undefined ? src.computeUrl : d.computeUrl).trim().replace(/\/+$/, '')
-  };
-}
-
-function normalizeAiRouter(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const validProviders = new Set(['opencode-go', 'opencode', 'cloud', 'cloud-only']);
-  const validPolicies = new Set(['tiered', 'strict', 'identify']);
-  return {
-    provider: validProviders.has(src.provider) ? src.provider : 'opencode',
-    preferPcCompute: src.preferPcCompute !== false,
-    opencodeGoApiKey: String(src.opencodeGoApiKey || '').trim().slice(0, 256),
-    opencodeGoModel: String(src.opencodeGoModel || 'deepseek-v4.1-flash').trim().slice(0, 100),
-    opencodeGoBaseUrl: String(src.opencodeGoBaseUrl || '').trim().replace(/\/+$/, '').slice(0, 240),
-    opencodeModel: String(src.opencodeModel || 'opencode/deepseek-v4.1-flash-free').trim().slice(0, 100),
-    opencodeServerUrl: String(src.opencodeServerUrl || '').trim().replace(/\/+$/, '').slice(0, 200),
-    pcAiModel: String(src.pcAiModel || '').trim().slice(0, 80),
-    cloudApiBase: String(src.cloudApiBase || '').trim().replace(/\/+$/, '').slice(0, 240),
-    cloudModel: String(src.cloudModel || '').trim().slice(0, 80),
-    cloudApiKey: String(src.cloudApiKey || '').trim().slice(0, 240),
-    voiceprintPolicy: validPolicies.has(src.voiceprintPolicy) ? src.voiceprintPolicy : 'tiered'
-  };
-}
-
-function normalizeTtsConfig(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const validProviders = new Set(['edge', 'offline']);
-  const validVoiceIds = new Set(edgeTts.EDGE_VOICES.map(v => v.id));
-  const rateRaw = String(src.edgeRate || '+5%').trim();
-  const rateOk = /^[+-]?\d{1,2}%$/.test(rateRaw) ? rateRaw : '+5%';
-  const pitchRaw = String(src.edgePitch || '+0Hz').trim();
-  const pitchOk = /^[+-]?\d{1,2}Hz$/.test(pitchRaw) ? pitchRaw : '+0Hz';
-  const voiceRaw = String(src.edgeVoice || 'zh-CN-XiaoxiaoNeural').trim();
-  return {
-    provider: validProviders.has(src.provider) ? src.provider : 'edge',
-    edgeVoice: validVoiceIds.has(voiceRaw) ? voiceRaw : 'zh-CN-XiaoxiaoNeural',
-    edgeRate: rateOk,
-    edgePitch: pitchOk
-  };
-}
-
-function normalizeVoicePrefs(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const sec = parseInt(src.followUpSec, 10);
-  return {
-    memoryEnabled: src.memoryEnabled !== false,
-    followUpEnabled: src.followUpEnabled !== false,
-    followUpSec: Number.isFinite(sec) ? Math.max(3, Math.min(10, sec)) : 5,
-    autoDuckPcMedia: src.autoDuckPcMedia !== false
-  };
-}
-
-function maskSecret(s) {
-  const v = String(s || '').trim();
-  if (!v) return '';
-  if (v.length <= 8) return '****';
-  return v.slice(0, 4) + '••••' + v.slice(-4);
-}
-
-function loadConfig() {
+// ==================== 通用超时 JSON 请求 ====================
+async function fetchJsonWithTimeout(url, timeoutMs = 8000, extraHeaders = {}) {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), timeoutMs);
   try {
-    if (fs.existsSync(CONFIG_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-      return {
-        weather: parsed.weather || { ...DEFAULT_CORE_CONFIG.weather },
-        pcNode: normalizePcNode(parsed.pcNode),
-        aiRouter: normalizeAiRouter(parsed.aiRouter),
-        tts: normalizeTtsConfig(parsed.tts),
-        voice: normalizeVoicePrefs(parsed.voice),
-        ui: normalizeUiConfig(parsed.ui)
-      };
-    }
-  } catch (_) {}
-  const init = {
-    weather: { ...DEFAULT_CORE_CONFIG.weather },
-    pcNode: { ...DEFAULT_CORE_CONFIG.pcNode },
-    aiRouter: { ...DEFAULT_CORE_CONFIG.aiRouter },
-    tts: normalizeTtsConfig(DEFAULT_CORE_CONFIG.tts),
-    voice: normalizeVoicePrefs(DEFAULT_CORE_CONFIG.voice),
-    ui: normalizeUiConfig(DEFAULT_UI_CONFIG)
-  };
-  saveConfig(init);
-  return init;
+    const r = await fetch(url, {
+      signal: c.signal,
+      headers: { 'User-Agent': 'DeskCore/1.3', ...extraHeaders }
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally {
+    clearTimeout(t);
+  }
 }
-
-function saveConfig(cfg) {
-  try {
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8');
-  } catch (_) {}
-}
-
-let appConfig = loadConfig();
 
 // ==================== 本地 24h 通知中心 + PC 通知合并 ====================
 let notifyStore = loadNotifyStore();
 let pcNotifications = [];
-let lastPcNotifyId = '';
 
 function loadNotifyStore() {
   try {
@@ -402,6 +191,24 @@ function getSensorsSummary() {
   return { primary, list };
 }
 
+// ==================== PC 无线算力坞 & 媒体暂避控制器 ====================
+const pcDock = createPcDockController({
+  getPcNodeConfig: () => appConfig.pcNode,
+  getAiRouterConfig: () => appConfig.aiRouter,
+  fetchJson: fetchJsonWithTimeout,
+  onPcNotifications: (items) => { pcNotifications = items; }
+});
+const pcState = pcDock.state;
+
+const voiceDuck = createVoiceDuckController({
+  isEnabled: () => normalizeVoicePrefs(appConfig.voice).autoDuckPcMedia,
+  isPcOnline: () => !!(pcState.online && appConfig.pcNode && appConfig.pcNode.baseUrl),
+  getCachedMedia: () => (pcState.status && pcState.status.media) || null,
+  getLastSeenAt: () => pcState.lastSeenAt,
+  fetchFreshStatus: (ms) => pcDock.fetchFreshStatus(ms),
+  sendPlayPause: (ms) => pcDock.proxyPcJson('/api/action', 'POST', { action: 'media-playpause' }, ms)
+});
+
 // ==================== AI 语音交互浮窗状态总线 & 前端指令队列 ====================
 let latestUiCommand = { id: 0, cmd: '', arg: null, ts: 0 };
 function dispatchUiCommand(cmd, arg) {
@@ -409,11 +216,11 @@ function dispatchUiCommand(cmd, arg) {
 }
 
 let voiceState = {
-  state: 'idle', // idle | listening | thinking | speaking
+  state: 'idle',
   wakeWord: '',
   transcript: '',
   reply: '',
-  computeSource: 'edge', // pc-gpu | opencode-go | cloud | edge
+  computeSource: 'edge',
   speaker: null,
   updatedAt: 0
 };
@@ -424,13 +231,9 @@ const voiceSseClients = new Set();
 
 function broadcastVoiceSse(vs) {
   if (!voiceSseClients.size) return;
-  const payload = `event: voice\ndata: ${JSON.stringify({ voice: vs, compute: getComputeRouteInfo() })}\n\n`;
+  const payload = `event: voice\ndata: ${JSON.stringify({ voice: vs, compute: pcDock.getComputeRouteInfo() })}\n\n`;
   for (const clientRes of Array.from(voiceSseClients)) {
-    try {
-      clientRes.write(payload);
-    } catch (_) {
-      voiceSseClients.delete(clientRes);
-    }
+    try { clientRes.write(payload); } catch (_) { voiceSseClients.delete(clientRes); }
   }
 }
 
@@ -438,14 +241,10 @@ function broadcastVoiceCancel(reason) {
   voiceCancelSeq += 1;
   const payload = `event: cancel\ndata: ${JSON.stringify({ seq: voiceCancelSeq, reason: String(reason || 'user'), ts: Date.now() })}\n\n`;
   for (const clientRes of Array.from(voiceSseClients)) {
-    try {
-      clientRes.write(payload);
-    } catch (_) {
-      voiceSseClients.delete(clientRes);
-    }
+    try { clientRes.write(payload); } catch (_) { voiceSseClients.delete(clientRes); }
   }
   updateVoiceState({ state: 'idle', wakeWord: '', transcript: '', reply: '', speaker: null });
-  endPcMediaDuck('cancel').catch(() => {});
+  voiceDuck.end('cancel').catch(() => {});
   return voiceCancelSeq;
 }
 
@@ -454,223 +253,8 @@ function broadcastReminderSse(rem) {
   const spoken = `主人，提醒时间到啦：${rem.text}。`;
   const payload = `event: reminder\ndata: ${JSON.stringify({ id: rem.id, text: rem.text, spoken, triggerAt: rem.triggerAt, ts: Date.now() })}\n\n`;
   for (const clientRes of Array.from(voiceSseClients)) {
-    try {
-      clientRes.write(payload);
-    } catch (_) {
-      voiceSseClients.delete(clientRes);
-    }
+    try { clientRes.write(payload); } catch (_) { voiceSseClients.delete(clientRes); }
   }
-}
-
-// ==================== 24h 持久化定时提醒 / 闹钟调度器 ====================
-let reminderList = loadReminders();
-
-function loadReminders() {
-  try {
-    if (fs.existsSync(REMINDERS_FILE)) {
-      const arr = JSON.parse(fs.readFileSync(REMINDERS_FILE, 'utf8'));
-      if (Array.isArray(arr)) {
-        const cutoff = Date.now() - 24 * 3600 * 1000;
-        return arr.filter(r => r && r.id && r.triggerAt && (!r.fired || r.triggerAt > cutoff)).slice(0, 60);
-      }
-    }
-  } catch (_) {}
-  return [];
-}
-
-function saveReminders() {
-  try {
-    const cutoff = Date.now() - 24 * 3600 * 1000;
-    reminderList = reminderList.filter(r => r && (!r.fired || r.triggerAt > cutoff)).slice(0, 60);
-    fs.writeFileSync(REMINDERS_FILE, JSON.stringify(reminderList, null, 2), 'utf8');
-  } catch (_) {}
-}
-
-function getActiveReminders() {
-  return reminderList
-    .filter(r => !r.fired)
-    .sort((a, b) => a.triggerAt - b.triggerAt);
-}
-
-function addReminder({ text, triggerAt, source = 'voice' }) {
-  const cleanText = String(text || '定时提醒').trim().slice(0, 80) || '定时提醒';
-  const ts = Number(triggerAt);
-  if (!Number.isFinite(ts) || ts < Date.now() + 2000) {
-    return { ok: false, msg: '提醒时间必须在当前时间之后' };
-  }
-  const item = {
-    id: 'rem-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
-    text: cleanText,
-    triggerAt: Math.round(ts),
-    createdAt: Date.now(),
-    fired: false,
-    source: String(source || 'voice').slice(0, 16)
-  };
-  reminderList.push(item);
-  saveReminders();
-  return { ok: true, item };
-}
-
-function deleteReminderById(id) {
-  const target = String(id || '').trim();
-  const before = reminderList.length;
-  reminderList = reminderList.filter(r => r.id !== target);
-  if (reminderList.length !== before) {
-    saveReminders();
-    return { ok: true, removed: before - reminderList.length };
-  }
-  return { ok: false, removed: 0, msg: '未找到该提醒' };
-}
-
-function cancelRemindersByKeyword(kw) {
-  const k = String(kw || '').trim().toLowerCase();
-  const active = getActiveReminders();
-  if (!active.length) return { ok: false, removed: 0, msg: '目前没有待触发的提醒哦。' };
-  if (!k || k === 'all' || k === '全部' || k === '所有') {
-    const count = active.length;
-    reminderList = reminderList.filter(r => r.fired);
-    saveReminders();
-    return { ok: true, removed: count, msg: `已取消全部 ${count} 个定时提醒。` };
-  }
-  const matched = active.filter(r => r.text.toLowerCase().includes(k));
-  if (!matched.length) return { ok: false, removed: 0, msg: `没有找到包含「${kw}」的提醒。` };
-  const ids = new Set(matched.map(r => r.id));
-  reminderList = reminderList.filter(r => !ids.has(r.id));
-  saveReminders();
-  return { ok: true, removed: matched.length, msg: `已取消 ${matched.length} 个关于「${matched[0].text}」的提醒。` };
-}
-
-function parseReminderActionSpec(specStr) {
-  const raw = String(specStr || '').trim();
-  const sep = raw.indexOf('|');
-  const timeSpec = (sep >= 0 ? raw.slice(0, sep) : raw).trim();
-  const text = (sep >= 0 ? raw.slice(sep + 1) : '定时提醒').trim() || '定时提醒';
-  const now = Date.now();
-
-  const mRel = timeSpec.match(/^\+?\s*(\d{1,5})\s*(s|sec|秒|m|min|分|h|hr|时|小时)$/i);
-  if (mRel) {
-    const n = parseInt(mRel[1], 10);
-    const u = mRel[2].toLowerCase();
-    const mul = (u.startsWith('h') || u === '时' || u === '小时') ? 3600000
-      : ((u.startsWith('m') || u === '分') ? 60000 : 1000);
-    return { triggerAt: now + n * mul, text };
-  }
-  const mFull = timeSpec.match(/^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/);
-  if (mFull) {
-    const d = new Date(
-      parseInt(mFull[1], 10), parseInt(mFull[2], 10) - 1, parseInt(mFull[3], 10),
-      parseInt(mFull[4], 10), parseInt(mFull[5], 10), parseInt(mFull[6] || '0', 10), 0
-    );
-    return { triggerAt: d.getTime(), text };
-  }
-  const mHm = timeSpec.match(/^(\d{1,2}):(\d{2})$/);
-  if (mHm) {
-    const h = parseInt(mHm[1], 10);
-    const m = parseInt(mHm[2], 10);
-    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
-      const d = new Date();
-      d.setHours(h, m, 0, 0);
-      if (d.getTime() <= now + 3000) d.setDate(d.getDate() + 1);
-      return { triggerAt: d.getTime(), text };
-    }
-  }
-  return null;
-}
-
-function checkDueReminders() {
-  const now = Date.now();
-  let changed = false;
-  for (const rem of reminderList) {
-    if (!rem.fired && now >= rem.triggerAt) {
-      rem.fired = true;
-      rem.firedAt = now;
-      changed = true;
-      const hm = new Date(rem.triggerAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-      addLocalNotification({
-        source: 'AI · 定时提醒',
-        title: `⏰ 提醒到点 (${hm})`,
-        body: rem.text
-      });
-      broadcastReminderSse(rem);
-      updateVoiceState({
-        state: 'speaking',
-        wakeWord: '⏰ 定时提醒',
-        transcript: `到点提醒 (${hm})`,
-        reply: `主人，提醒时间到啦：${rem.text}。`,
-        computeSource: 'reminder'
-      });
-    }
-  }
-  if (changed) saveReminders();
-}
-
-// ==================== PC 媒体自动暂避（Auto-Ducking） ====================
-const pcMediaDuckState = {
-  active: false,
-  startedAt: 0,
-  safetyTimer: null
-};
-
-async function beginPcMediaDuck() {
-  const prefs = normalizeVoicePrefs(appConfig.voice);
-  if (!prefs.autoDuckPcMedia || !pcState.online || !appConfig.pcNode.baseUrl) {
-    return { ok: true, ducked: false, reason: !prefs.autoDuckPcMedia ? 'disabled' : 'pc-offline' };
-  }
-  if (pcMediaDuckState.active) {
-    return { ok: true, ducked: true, already: true };
-  }
-  try {
-    let media = pcState.status && pcState.status.media;
-    // 若缓存状态超过 1.8 秒，快速向 PC 实时确认当前是否正在播放
-    if (!media || (Date.now() - pcState.lastSeenAt) > 1800) {
-      const fresh = await fetchJsonWithTimeout(appConfig.pcNode.baseUrl + '/api/status', 850, getPcHeaders());
-      if (fresh && fresh.host) {
-        pcState.status = fresh;
-        pcState.lastSeenAt = Date.now();
-        media = fresh.media;
-      }
-    }
-    if (media && media.active && media.playing) {
-      const r = await proxyPcJson('/api/action', 'POST', { action: 'media-playpause' }, 1500);
-      if (r.ok) {
-        pcMediaDuckState.active = true;
-        pcMediaDuckState.startedAt = Date.now();
-        clearTimeout(pcMediaDuckState.safetyTimer);
-        pcMediaDuckState.safetyTimer = setTimeout(() => {
-          pcMediaDuckState.active = false;
-        }, 65000);
-        return { ok: true, ducked: true, title: media.title || '' };
-      }
-    }
-  } catch (_) {}
-  return { ok: true, ducked: false, reason: 'not-playing' };
-}
-
-async function endPcMediaDuck(reason = 'done') {
-  if (!pcMediaDuckState.active) return { ok: true, restored: false };
-  const elapsed = Date.now() - pcMediaDuckState.startedAt;
-  pcMediaDuckState.active = false;
-  clearTimeout(pcMediaDuckState.safetyTimer);
-  pcMediaDuckState.safetyTimer = null;
-  if (!pcState.online || !appConfig.pcNode.baseUrl) return { ok: true, restored: false };
-  try {
-    // 若唤醒后极短时间内就结束/打断，稍等 Windows SMTC 状态回传，防止误判为未暂停
-    if (elapsed < 1000) {
-      await new Promise(r => setTimeout(r, Math.max(250, 1000 - elapsed)));
-    }
-    // 恢复前二次确认当前 PC 仍处于暂停状态，绝不误把已在播放的媒体按暂停
-    const fresh = await fetchJsonWithTimeout(appConfig.pcNode.baseUrl + '/api/status', 1100, getPcHeaders());
-    if (fresh && fresh.host) {
-      pcState.status = fresh;
-      pcState.lastSeenAt = Date.now();
-    }
-    const media = pcState.status && pcState.status.media;
-    if (media && media.active && !media.playing) {
-      const r = await proxyPcJson('/api/action', 'POST', { action: 'media-playpause' }, 1500);
-      return { ok: !!r.ok, restored: !!r.ok, reason };
-    }
-  } catch (_) {}
-  return { ok: true, restored: false, reason };
 }
 
 function updateVoiceState(patch) {
@@ -684,7 +268,7 @@ function updateVoiceState(patch) {
     wakeWord: String(patch.wakeWord || voiceState.wakeWord || '').slice(0, 24),
     transcript: String(patch.transcript !== undefined ? patch.transcript : (nextState === 'idle' ? '' : voiceState.transcript)).slice(0, 240),
     reply: String(patch.reply !== undefined ? patch.reply : (nextState === 'idle' ? '' : voiceState.reply)).slice(0, 400),
-    computeSource: String(patch.computeSource || getComputeRouteInfo().activeRoute).slice(0, 40),
+    computeSource: String(patch.computeSource || pcDock.getComputeRouteInfo().activeRoute).slice(0, 40),
     speaker: nextSpeaker,
     updatedAt: Date.now()
   };
@@ -702,6 +286,27 @@ function updateVoiceState(patch) {
   return voiceState;
 }
 
+// ==================== 24h 持久化定时提醒 / 闹钟调度器 ====================
+const reminders = createReminderStore({
+  filePath: REMINDERS_FILE,
+  onDue: (rem) => {
+    const hm = new Date(rem.triggerAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+    addLocalNotification({
+      source: 'AI · 定时提醒',
+      title: `⏰ 提醒到点 (${hm})`,
+      body: rem.text
+    });
+    broadcastReminderSse(rem);
+    updateVoiceState({
+      state: 'speaking',
+      wakeWord: '⏰ 定时提醒',
+      transcript: `到点提醒 (${hm})`,
+      reply: `主人，提醒时间到啦：${rem.text}。`,
+      computeSource: 'reminder'
+    });
+  }
+});
+
 // ==================== 24h 本地天气引擎（独立于 PC） ====================
 let localWeather = null;
 try {
@@ -710,21 +315,6 @@ try {
     if (cachedW && typeof cachedW.tempC === 'number') localWeather = cachedW;
   }
 } catch (_) {}
-
-async function fetchJsonWithTimeout(url, timeoutMs = 8000, extraHeaders = {}) {
-  const c = new AbortController();
-  const t = setTimeout(() => c.abort(), timeoutMs);
-  try {
-    const r = await fetch(url, {
-      signal: c.signal,
-      headers: { 'User-Agent': 'DeskCore/1.0', ...extraHeaders }
-    });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return await r.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
 
 function mapWmoWeather(code, isDay) {
   const c = Number(code);
@@ -785,7 +375,7 @@ async function sampleWeather(forceGeo = false) {
         wCfg.city = loc.city;
         wCfg.lat = loc.lat;
         wCfg.lon = loc.lon;
-        saveConfig(appConfig);
+        saveConfig(CONFIG_FILE, appConfig);
       }
     }
     if (wCfg.lat == null || wCfg.lon == null) return false;
@@ -823,6 +413,16 @@ async function sampleWeather(forceGeo = false) {
 }
 
 // ==================== 本机边缘壳硬件采样（平板 / Linux 盒自身） ====================
+function getCpuTotals() {
+  const cpus = os.cpus() || [];
+  let idle = 0, total = 0;
+  for (const c of cpus) {
+    for (const k of Object.keys(c.times)) total += c.times[k];
+    idle += c.times.idle;
+  }
+  return { idle, total };
+}
+
 let prevEdgeCpu = getCpuTotals();
 let edgeTelemetry = {
   hostname: os.hostname(),
@@ -836,16 +436,6 @@ let edgeTelemetry = {
   memPercent: 0,
   uptimeSec: 0
 };
-
-function getCpuTotals() {
-  const cpus = os.cpus() || [];
-  let idle = 0, total = 0;
-  for (const c of cpus) {
-    for (const k of Object.keys(c.times)) total += c.times[k];
-    idle += c.times.idle;
-  }
-  return { idle, total };
-}
 
 function sampleEdgeTelemetry() {
   const now = getCpuTotals();
@@ -870,167 +460,6 @@ function sampleEdgeTelemetry() {
   };
 }
 
-// ==================== PC 无线算力坞心跳探测 & 热挂载 ====================
-const pcState = {
-  online: false,
-  latencyMs: null,
-  lastSeenAt: 0,
-  lastError: '',
-  wakingUntil: 0,
-  status: null,
-  aiServiceOnline: false,
-  lastAiProbeAt: 0
-};
-
-function getPcHeaders() {
-  const h = { 'User-Agent': 'DeskCore/1.0' };
-  if (appConfig.pcNode && appConfig.pcNode.token) {
-    h['X-DeskHub-Token'] = appConfig.pcNode.token;
-  }
-  return h;
-}
-
-async function probePcAiService() {
-  const url = appConfig.pcNode && appConfig.pcNode.computeUrl;
-  if (!url || !pcState.online) {
-    pcState.aiServiceOnline = false;
-    return;
-  }
-  const now = Date.now();
-  if (now - pcState.lastAiProbeAt < 15000) return;
-  pcState.lastAiProbeAt = now;
-  const c = new AbortController();
-  const t = setTimeout(() => c.abort(), 1200);
-  try {
-    // 兼容 Ollama (/api/tags) 或通用 HTTP 健康探测
-    const target = /\/(api|health)/i.test(url) ? url : (url + '/api/tags');
-    const r = await fetch(target, { signal: c.signal });
-    pcState.aiServiceOnline = r.ok;
-  } catch (_) {
-    pcState.aiServiceOnline = false;
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-let pcPollTimer = null;
-async function pollPcNodeOnce() {
-  const nodeCfg = appConfig.pcNode;
-  if (!nodeCfg || !nodeCfg.enabled || !nodeCfg.baseUrl) {
-    pcState.online = false;
-    pcState.status = null;
-    pcState.aiServiceOnline = false;
-    return;
-  }
-  const t0 = Date.now();
-  try {
-    const data = await fetchJsonWithTimeout(nodeCfg.baseUrl + '/api/status', 2600, getPcHeaders());
-    if (data && data.host) {
-      const wasOffline = !pcState.online;
-      pcState.online = true;
-      pcState.latencyMs = Date.now() - t0;
-      pcState.lastSeenAt = Date.now();
-      pcState.lastError = '';
-      pcState.wakingUntil = 0;
-      pcState.status = data;
-
-      // 同步拉取 PC 端通知流（Windows Toast / 桌面通知）
-      const latestPcId = data.notifyMeta && data.notifyMeta.latestId ? String(data.notifyMeta.latestId) : '';
-      if (wasOffline || (latestPcId && latestPcId !== lastPcNotifyId)) {
-        lastPcNotifyId = latestPcId;
-        try {
-          const nr = await fetchJsonWithTimeout(nodeCfg.baseUrl + '/api/notifications', 2600, getPcHeaders());
-          if (nr && Array.isArray(nr.items)) {
-            pcNotifications = nr.items.map(item => ({ ...item, id: 'pc-' + item.id }));
-          }
-        } catch (_) {}
-      }
-      probePcAiService();
-      return;
-    }
-    throw new Error('Invalid PC status payload');
-  } catch (err) {
-    pcState.online = false;
-    pcState.latencyMs = null;
-    pcState.lastError = err && err.message ? err.message : 'unreachable';
-    pcState.aiServiceOnline = false;
-  }
-}
-
-function schedulePcPoll() {
-  clearTimeout(pcPollTimer);
-  const now = Date.now();
-  const waking = pcState.wakingUntil > now;
-  const delay = waking ? 2000 : (pcState.online ? 3000 : 8000);
-  pcPollTimer = setTimeout(async () => {
-    await pollPcNodeOnce();
-    schedulePcPoll();
-  }, delay);
-}
-
-function getComputeRouteInfo() {
-  const ai = appConfig.aiRouter || {};
-  const goConfigured = !!String(ai.opencodeGoApiKey || '').trim();
-  const cloudConfigured = goConfigured || !!(ai.cloudApiBase && ai.cloudApiKey);
-  const pcGpuName = (pcState.online && pcState.status && pcState.status.host && pcState.status.host.gpu && pcState.status.host.gpu.name)
-    ? pcState.status.host.gpu.name : null;
-
-  let activeRoute = 'edge-only';
-  let labelZh = '边缘自治';
-  let labelEn = 'Edge Only';
-
-  if (pcState.online && ai.preferPcCompute && pcState.aiServiceOnline && ai.pcAiModel) {
-    activeRoute = 'pc-gpu-ai';
-    labelZh = pcGpuName ? `${pcGpuName} AI 在线` : '主机本地 AI';
-    labelEn = pcGpuName ? `${pcGpuName} AI Ready` : 'PC Local AI';
-  } else if (ai.provider === 'opencode-go' && goConfigured) {
-    activeRoute = 'opencode-go';
-    const shortGo = (ai.opencodeGoModel || 'deepseek-v4.1-flash').split('/').pop();
-    labelZh = `Go · ${shortGo}`;
-    labelEn = `Go · ${shortGo}`;
-  } else if (pcState.online && ai.preferPcCompute) {
-    if (pcGpuName) {
-      activeRoute = 'pc-docked';
-      labelZh = `${pcGpuName} 算力坞`;
-      labelEn = `${pcGpuName} Docked`;
-    } else {
-      activeRoute = 'pc-docked';
-      labelZh = '主机算力已挂载';
-      labelEn = 'PC Docked';
-    }
-  } else if (goConfigured && ai.provider !== 'cloud-only') {
-    activeRoute = 'opencode-go';
-    const shortGo = (ai.opencodeGoModel || 'deepseek-v4.1-flash').split('/').pop();
-    labelZh = `Go · ${shortGo}`;
-    labelEn = `Go · ${shortGo}`;
-  } else if (ai.provider !== 'cloud-only') {
-    activeRoute = 'opencode';
-    const shortOc = (ai.opencodeModel || 'opencode').split('/').pop();
-    labelZh = `OpenCode · ${shortOc}`;
-    labelEn = `OpenCode · ${shortOc}`;
-  } else if (cloudConfigured) {
-    activeRoute = 'cloud';
-    labelZh = ai.cloudModel ? `云端 · ${ai.cloudModel}` : '云端 AI 待命';
-    labelEn = ai.cloudModel ? `Cloud · ${ai.cloudModel}` : 'Cloud AI Ready';
-  } else {
-    activeRoute = 'edge-only';
-    labelZh = '独立自治中';
-    labelEn = 'Autonomous';
-  }
-
-  return {
-    activeRoute,
-    labelZh,
-    labelEn,
-    gpuName: pcGpuName,
-    pcAiServiceOnline: pcState.aiServiceOnline,
-    goConfigured,
-    cloudConfigured,
-    voiceprintPolicy: ai.voiceprintPolicy || 'tiered',
-    preferPcCompute: ai.preferPcCompute !== false
-  };
-}
-
 // ==================== 构造统一对外 /api/status ====================
 let localClipboardCache = '';
 
@@ -1038,7 +467,7 @@ function buildUnifiedStatus() {
   const pc = pcState.online && pcState.status ? pcState.status : null;
   const mergedNotifies = getMergedNotifications();
   const sensors = getSensorsSummary();
-  const compute = getComputeRouteInfo();
+  const compute = pcDock.getComputeRouteInfo();
   const waking = !pcState.online && pcState.wakingUntil > Date.now();
   const urls = getNetworkUrls();
   const primaryLan = urls.find(u => u.type === 'lan') || urls[0];
@@ -1118,8 +547,8 @@ function buildUnifiedStatus() {
       voice: voiceState,
       voicePrefs: normalizeVoicePrefs(appConfig.voice),
       memory: assistant.getMemoryStats(),
-      reminders: getActiveReminders().slice(0, 12),
-      pcMediaDucked: pcMediaDuckState.active,
+      reminders: reminders.getActive().slice(0, 12),
+      pcMediaDucked: voiceDuck.isActive(),
       uiCommand: latestUiCommand
     },
     updatedAt: Date.now()
@@ -1203,32 +632,6 @@ function sendJson(res, code, data) {
   res.end(buf);
 }
 
-async function proxyPcJson(endpoint, method = 'GET', bodyObj = null, timeoutMs = 4500) {
-  if (!pcState.online || !appConfig.pcNode.baseUrl) {
-    return { ok: false, offline: true, msg: '主力主机当前离线，请先点击「⚡ 一键开机」唤醒' };
-  }
-  const c = new AbortController();
-  const t = setTimeout(() => c.abort(), timeoutMs);
-  try {
-    const opts = {
-      method,
-      signal: c.signal,
-      headers: { ...getPcHeaders() }
-    };
-    if (bodyObj !== null && method !== 'GET') {
-      opts.headers['Content-Type'] = 'application/json';
-      opts.body = JSON.stringify(bodyObj);
-    }
-    const r = await fetch(appConfig.pcNode.baseUrl + endpoint, opts);
-    const data = await r.json().catch(() => ({ ok: r.ok }));
-    return { status: r.status, ...data };
-  } catch (err) {
-    return { ok: false, msg: '连接主机节点失败：' + (err && err.message) };
-  } finally {
-    clearTimeout(t);
-  }
-}
-
 async function executeCoreWebhook(urlStr) {
   const u = new URL(urlStr);
   if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('仅支持 http/https Webhook');
@@ -1238,7 +641,7 @@ async function executeCoreWebhook(urlStr) {
     const r = await fetch(u.toString(), {
       method: 'POST',
       signal: c.signal,
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.0' },
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.3' },
       body: JSON.stringify({ source: 'desk-core', ts: Date.now() })
     });
     return { ok: r.ok, msg: r.ok ? `Webhook 触发成功 (HTTP ${r.status})` : `Webhook 返回 HTTP ${r.status}` };
@@ -1315,7 +718,7 @@ const server = http.createServer(async (req, res) => {
     if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
     const body = await readJsonBody(req);
     appConfig.ui = normalizeUiConfig({ ...appConfig.ui, ...(body.ui || body) });
-    saveConfig(appConfig);
+    saveConfig(CONFIG_FILE, appConfig);
     return sendJson(res, 200, { ok: true, msg: '中枢界面配置已保存', ui: appConfig.ui });
   }
 
@@ -1372,12 +775,12 @@ const server = http.createServer(async (req, res) => {
     if (body.voice) {
       appConfig.voice = normalizeVoicePrefs({ ...appConfig.voice, ...body.voice });
     }
-    saveConfig(appConfig);
-    pollPcNodeOnce();
+    saveConfig(CONFIG_FILE, appConfig);
+    pcDock.pollPcNodeOnce();
     return sendJson(res, 200, { ok: true, msg: '中枢节点与 AI 配置已保存并立即生效' });
   }
 
-  // 语音高级交互偏好同步（连续追问、短时记忆、唤醒自动暂避电脑媒体）
+  // 语音高级交互偏好同步
   if (urlPath === '/api/voice/config' && req.method === 'GET') {
     return sendJson(res, 200, { ok: true, voice: normalizeVoicePrefs(appConfig.voice), memory: assistant.getMemoryStats() });
   }
@@ -1385,7 +788,7 @@ const server = http.createServer(async (req, res) => {
     if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
     const body = await readJsonBody(req);
     appConfig.voice = normalizeVoicePrefs({ ...appConfig.voice, ...(body.voice || body) });
-    saveConfig(appConfig);
+    saveConfig(CONFIG_FILE, appConfig);
     return sendJson(res, 200, { ok: true, voice: appConfig.voice, msg: '语音交互偏好已保存并同步' });
   }
   if (urlPath === '/api/voice/memory/clear' && req.method === 'POST') {
@@ -1394,21 +797,19 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, msg: '短时对话记忆已清空' });
   }
 
-  // PC 媒体自动暂避（Auto-Ducking：唤醒时自动暂停正在播放的电脑音视频，说完自动恢复）
+  // PC 媒体自动暂避（串行化防竞态状态机）
   if (urlPath === '/api/voice/duck' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const act = String((body && body.action) || '').trim().toLowerCase();
     if (act === 'begin' || act === 'pause') {
-      const r = await beginPcMediaDuck();
-      return sendJson(res, 200, r);
+      return sendJson(res, 200, await voiceDuck.begin());
     }
-    const r = await endPcMediaDuck((body && body.reason) || 'voice-done');
-    return sendJson(res, 200, r);
+    return sendJson(res, 200, await voiceDuck.end((body && body.reason) || 'voice-done'));
   }
 
   // 24h 定时提醒 / 闹钟接口
   if (urlPath === '/api/reminders' && req.method === 'GET') {
-    return sendJson(res, 200, { ok: true, items: getActiveReminders() });
+    return sendJson(res, 200, { ok: true, items: reminders.getActive() });
   }
   if (urlPath === '/api/reminders' && req.method === 'POST') {
     if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
@@ -1421,24 +822,24 @@ const server = http.createServer(async (req, res) => {
         triggerAt = Date.now() + Math.max(1, Number(body.delayMin)) * 60000;
       }
     }
-    const r = addReminder({ text: body.text || '定时提醒', triggerAt, source: body.source || 'web' });
+    const r = reminders.add({ text: body.text || '定时提醒', triggerAt, source: body.source || 'web' });
     return sendJson(res, r.ok ? 200 : 400, r.ok ? { ...r, msg: '定时提醒已创建' } : r);
   }
   if (urlPath === '/api/reminders/delete' && req.method === 'POST') {
     if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
     const body = await readJsonBody(req);
-    const r = deleteReminderById(body.id);
+    const r = reminders.deleteById(body.id);
     return sendJson(res, r.ok ? 200 : 404, r.ok ? { ...r, msg: '提醒已取消' } : r);
   }
 
-  // 拉取 OpenCode Go 官方实时对话模型目录（若已填 Key 则精准拉取当前账户已开通的模型）
+  // OpenCode Go 官方实时模型目录
   if (urlPath === '/api/ai/opencode-go/models' && req.method === 'GET') {
     const force = parsedUrl.searchParams.get('refresh') === '1';
     const data = await assistant.fetchOpenCodeGoModels(force, appConfig.aiRouter.opencodeGoApiKey);
     return sendJson(res, 200, data);
   }
 
-  // 双向同步声纹策略（Desk Voice APK 与网页设置共用同一份策略）
+  // 双向同步声纹策略
   if (urlPath === '/api/voice/policy' && req.method === 'GET') {
     return sendJson(res, 200, { ok: true, policy: appConfig.aiRouter.voiceprintPolicy || 'tiered' });
   }
@@ -1450,11 +851,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 400, { ok: false, msg: '无效的声纹策略（支持 tiered / strict / identify）' });
     }
     appConfig.aiRouter.voiceprintPolicy = p;
-    saveConfig(appConfig);
+    saveConfig(CONFIG_FILE, appConfig);
     return sendJson(res, 200, { ok: true, policy: p, msg: '声纹安全策略已同步更新' });
   }
 
-  // 微软 Edge 神经语音音色清单、配置同步与实时 MP3 合成接口（Desk Voice App 与网页端共用）
+  // 微软 Edge 神经语音音色清单、配置同步与实时 MP3 合成接口
   if (urlPath === '/api/tts/voices' && req.method === 'GET') {
     return sendJson(res, 200, { ok: true, voices: edgeTts.EDGE_VOICES, config: normalizeTtsConfig(appConfig.tts) });
   }
@@ -1465,7 +866,7 @@ const server = http.createServer(async (req, res) => {
     if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
     const body = await readJsonBody(req);
     appConfig.tts = normalizeTtsConfig({ ...appConfig.tts, ...(body.tts || body) });
-    saveConfig(appConfig);
+    saveConfig(CONFIG_FILE, appConfig);
     return sendJson(res, 200, { ok: true, tts: appConfig.tts, msg: '语音音色配置已保存并同步' });
   }
   if (urlPath === '/api/tts/synthesize' && (req.method === 'POST' || req.method === 'GET')) {
@@ -1507,8 +908,7 @@ const server = http.createServer(async (req, res) => {
     if (!mac) return sendJson(res, 400, { ok: false, msg: '尚未配置主力主机 MAC 地址' });
     try {
       const r = await wol.sendWakeOnLan(mac, { broadcast, ports: [9, 7], repeats: 2 });
-      pcState.wakingUntil = Date.now() + 90000;
-      schedulePcPoll();
+      pcDock.markWaking(90000);
       return sendJson(res, 200, {
         ok: true,
         mac: r.mac,
@@ -1530,7 +930,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, ...getSensorsSummary() });
   }
 
-  // AI 语音助手毫秒级 SSE 实时状态流（唤醒后 <50ms 触发前端流光与浮窗，待机零轮询开销）
+  // AI 语音助手毫秒级 SSE 实时状态流
   if (urlPath === '/api/voice/stream' && req.method === 'GET') {
     if (parsedUrl.searchParams.get('role') === 'ui') lastUiSeenAt = Date.now();
     res.writeHead(200, {
@@ -1539,7 +939,7 @@ const server = http.createServer(async (req, res) => {
       'Connection': 'keep-alive',
       'X-Accel-Buffering': 'no'
     });
-    res.write(`event: voice\ndata: ${JSON.stringify({ voice: voiceState, compute: getComputeRouteInfo() })}\n\n`);
+    res.write(`event: voice\ndata: ${JSON.stringify({ voice: voiceState, compute: pcDock.getComputeRouteInfo() })}\n\n`);
     voiceSseClients.add(res);
     const keepAlive = setInterval(() => {
       try { res.write(': ping\n\n'); } catch (_) {}
@@ -1551,9 +951,9 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // AI 语音助手状态总线（供 Desk Voice 离线唤醒 APK / ESP32 小智推送实时聆听与回复状态）
+  // AI 语音助手状态总线
   if (urlPath === '/api/voice/state' && req.method === 'GET') {
-    return sendJson(res, 200, { ok: true, voice: voiceState, compute: getComputeRouteInfo() });
+    return sendJson(res, 200, { ok: true, voice: voiceState, compute: pcDock.getComputeRouteInfo() });
   }
   if (urlPath === '/api/voice/state' && req.method === 'POST') {
     const body = await readJsonBody(req);
@@ -1561,14 +961,14 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, voice: vs });
   }
 
-  // 一键打断 / 退出当前 AI 语音交互（实时广播 cancel 事件通知 Desk Voice 秒掐播报并收起浮窗）
+  // 一键打断 / 退出当前 AI 语音交互
   if (urlPath === '/api/voice/cancel' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const seq = broadcastVoiceCancel((body && body.reason) || 'ui');
     return sendJson(res, 200, { ok: true, seq, msg: '已打断并退出语音助手' });
   }
 
-  // 测试 AI 引擎连通性（支持携带刚填写但尚未保存的临时 Key/模型立即验证）
+  // 测试 AI 引擎连通性
   if (urlPath === '/api/ai/test' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const mergedAi = normalizeAiRouter({
@@ -1585,7 +985,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, r.ok ? 200 : 502, r);
   }
 
-  // 双轨 AI 语音指令处理入口（声纹校验 + 本地快车道秒控 + OpenCode Go / OpenCode / PC 算力坞 / 云端 API）
+  // 双轨 AI 语音指令处理入口
   if (urlPath === '/api/assistant/command' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const cmdText = String(body.text || body.transcript || '').trim();
@@ -1597,7 +997,7 @@ const server = http.createServer(async (req, res) => {
       memoryEnabled: normalizeVoicePrefs(appConfig.voice).memoryEnabled,
       getStatus: () => buildUnifiedStatus(),
       getNotifications: () => getMergedNotifications(),
-      getReminders: () => getActiveReminders(),
+      getReminders: () => reminders.getActive(),
       getAiConfig: () => appConfig.aiRouter,
       getPcComputeInfo: () => ({
         pcOnline: pcState.online,
@@ -1611,34 +1011,30 @@ const server = http.createServer(async (req, res) => {
           if (!appConfig.pcNode.mac) return { ok: false, msg: '未配置主机 MAC 地址' };
           try {
             await wol.sendWakeOnLan(appConfig.pcNode.mac, { broadcast: appConfig.pcNode.broadcast });
-            pcState.wakingUntil = Date.now() + 90000;
-            schedulePcPoll();
+            pcDock.markWaking(90000);
             return { ok: true, msg: '已发送 WOL 魔术包' };
           } catch (e) {
             return { ok: false, msg: e.message };
           }
         }
         if (a === 'media-pause') {
-          // 若当前 PC 媒体已因唤醒 Auto-Duck 而暂停，直接取消自动恢复即可，避免误把已暂停媒体重新播放
-          if (pcMediaDuckState.active) {
-            pcMediaDuckState.active = false;
-            clearTimeout(pcMediaDuckState.safetyTimer);
+          if (voiceDuck.isActive()) {
+            voiceDuck.disarm();
             return { ok: true, msg: '媒体已保持暂停' };
           }
           if (pcState.online && pcState.status && pcState.status.media && !pcState.status.media.playing) {
             return { ok: true, msg: '当前媒体已经是暂停状态' };
           }
-          return await proxyPcJson('/api/action', 'POST', { action: 'media-playpause' });
+          return await pcDock.proxyPcJson('/api/action', 'POST', { action: 'media-playpause' });
         }
         if (a === 'media-resume') {
-          if (pcMediaDuckState.active) {
-            pcMediaDuckState.active = false;
-            clearTimeout(pcMediaDuckState.safetyTimer);
+          if (voiceDuck.isActive()) {
+            voiceDuck.disarm();
           }
           if (pcState.online && pcState.status && pcState.status.media && pcState.status.media.playing) {
             return { ok: true, msg: '媒体正在播放中' };
           }
-          return await proxyPcJson('/api/action', 'POST', { action: 'media-playpause' });
+          return await pcDock.proxyPcJson('/api/action', 'POST', { action: 'media-playpause' });
         }
         if (a.startsWith('pomo:')) {
           const mins = Math.max(1, Math.min(180, parseInt(a.slice(5), 10) || 25));
@@ -1650,15 +1046,15 @@ const server = http.createServer(async (req, res) => {
           const sep = raw.indexOf('|');
           const ts = Number(sep >= 0 ? raw.slice(0, sep) : raw);
           const text = (sep >= 0 ? raw.slice(sep + 1) : '定时提醒').trim();
-          return addReminder({ text, triggerAt: ts, source: 'voice' });
+          return reminders.add({ text, triggerAt: ts, source: 'voice' });
         }
         if (a.startsWith('remind:')) {
           const parsed = parseReminderActionSpec(a.slice(7));
           if (!parsed) return { ok: false, msg: '未能解析提醒时间格式' };
-          return addReminder({ text: parsed.text, triggerAt: parsed.triggerAt, source: 'ai' });
+          return reminders.add({ text: parsed.text, triggerAt: parsed.triggerAt, source: 'ai' });
         }
         if (a.startsWith('remind-cancel:')) {
-          return cancelRemindersByKeyword(a.slice(14));
+          return reminders.cancelByKeyword(a.slice(14));
         }
         if (a === 'test-notify') {
           const item = addLocalNotification({
@@ -1696,10 +1092,10 @@ const server = http.createServer(async (req, res) => {
           notifyStore.custom = [];
           pcNotifications = [];
           saveNotifyStore();
-          if (pcState.online) proxyPcJson('/api/notifications/clear', 'POST', {}).catch(() => {});
+          if (pcState.online) pcDock.proxyPcJson('/api/notifications/clear', 'POST', {}).catch(() => {});
           return { ok: true, msg: '通知已清空' };
         }
-        return await proxyPcJson('/api/action', 'POST', { action: a });
+        return await pcDock.proxyPcJson('/api/action', 'POST', { action: a });
       }
     });
     return sendJson(res, 200, result);
@@ -1710,7 +1106,7 @@ const server = http.createServer(async (req, res) => {
     const body = await readJsonBody(req);
     if (body.auto) {
       appConfig.weather = { auto: true, city: '', lat: null, lon: null };
-      saveConfig(appConfig);
+      saveConfig(CONFIG_FILE, appConfig);
       await sampleWeather(true);
       return sendJson(res, 200, { ok: true, msg: '已切换为自动定位：' + (localWeather ? localWeather.city : '本地'), weather: localWeather });
     }
@@ -1720,7 +1116,7 @@ const server = http.createServer(async (req, res) => {
       const loc = await geocodeCity(cityName);
       if (!loc) return sendJson(res, 404, { ok: false, msg: '未找到城市：' + cityName });
       appConfig.weather = { auto: false, city: loc.city, lat: loc.lat, lon: loc.lon };
-      saveConfig(appConfig);
+      saveConfig(CONFIG_FILE, appConfig);
       await sampleWeather(false);
       return sendJson(res, 200, { ok: true, msg: '天气城市已切换为 ' + loc.city, weather: localWeather });
     } catch (_) {
@@ -1728,7 +1124,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 媒体封面透明代理（从在线的 PC Node 拉取）
+  // 媒体封面透明代理
   if (urlPath === '/api/media/cover' && req.method === 'GET') {
     if (!pcState.online || !appConfig.pcNode.baseUrl) {
       res.writeHead(404);
@@ -1740,7 +1136,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const r = await fetch(appConfig.pcNode.baseUrl + '/api/media/cover' + (parsedUrl.search || ''), {
         signal: c.signal,
-        headers: getPcHeaders()
+        headers: pcDock.getPcHeaders()
       });
       if (!r.ok) { res.writeHead(404); res.end(); return; }
       const buf = Buffer.from(await r.arrayBuffer());
@@ -1768,7 +1164,7 @@ const server = http.createServer(async (req, res) => {
     notifyStore.custom = [];
     pcNotifications = [];
     saveNotifyStore();
-    if (pcState.online) proxyPcJson('/api/notifications/clear', 'POST', {}).catch(() => {});
+    if (pcState.online) pcDock.proxyPcJson('/api/notifications/clear', 'POST', {}).catch(() => {});
     return sendJson(res, 200, { ok: true, msg: '通知列表已清空' });
   }
   if (urlPath === '/api/notify' && (req.method === 'POST' || req.method === 'GET')) {
@@ -1779,10 +1175,10 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, item });
   }
 
-  // 剪贴板（PC 在线时双向代理至 Windows 剪贴板；PC 离线时使用中枢本地缓存）
+  // 剪贴板
   if (urlPath === '/api/clipboard' && req.method === 'GET') {
     if (pcState.online) {
-      const r = await proxyPcJson('/api/clipboard', 'GET');
+      const r = await pcDock.proxyPcJson('/api/clipboard', 'GET');
       if (r.ok) {
         localClipboardCache = r.text || '';
         return sendJson(res, 200, { ok: true, text: localClipboardCache, source: 'pc' });
@@ -1794,7 +1190,7 @@ const server = http.createServer(async (req, res) => {
     const body = await readJsonBody(req);
     localClipboardCache = String(body.text || '');
     if (pcState.online) {
-      const r = await proxyPcJson('/api/clipboard', 'POST', { text: localClipboardCache });
+      const r = await pcDock.proxyPcJson('/api/clipboard', 'POST', { text: localClipboardCache });
       return sendJson(res, 200, { ok: !!r.ok, msg: r.ok ? '已同步写入主机与中枢剪贴板' : '已存入中枢缓存（主机写入失败）' });
     }
     return sendJson(res, 200, { ok: true, msg: '主机离线，已暂存至中枢本地剪贴板' });
@@ -1807,27 +1203,26 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, writeNotes(body.text || ''));
   }
 
-  // 快捷操作（本机中枢动作 + 代理 PC 动作）
+  // 快捷操作
   if (urlPath === '/api/action' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const act = String(body.action || '');
     if (act === 'refresh-all') {
       sampleEdgeTelemetry();
-      await Promise.all([pollPcNodeOnce(), sampleWeather(false)]);
+      await Promise.all([pcDock.pollPcNodeOnce(), sampleWeather(false)]);
       return sendJson(res, 200, { ok: true, msg: pcState.online ? '已刷新中枢与主机状态' : '已刷新中枢独立状态' });
     }
     if (act === 'wol-pc') {
       try {
         await wol.sendWakeOnLan(appConfig.pcNode.mac, { broadcast: appConfig.pcNode.broadcast });
-        pcState.wakingUntil = Date.now() + 90000;
-        schedulePcPoll();
+        pcDock.markWaking(90000);
         return sendJson(res, 200, { ok: true, msg: `⚡ 已向 ${appConfig.pcNode.name} 发送魔术包，等待开机…` });
       } catch (e) {
         return sendJson(res, 500, { ok: false, msg: 'WOL 发送失败：' + e.message });
       }
     }
     if (act === 'demo-voice') {
-      const route = getComputeRouteInfo();
+      const route = pcDock.getComputeRouteInfo();
       updateVoiceState({
         state: 'listening',
         wakeWord: '小七小七',
@@ -1873,11 +1268,11 @@ const server = http.createServer(async (req, res) => {
       }, 11600);
       return sendJson(res, 200, { ok: true, msg: '已触发 AI 语音四边流光与免唤醒追问演示' });
     }
-    const pr = await proxyPcJson('/api/action', 'POST', { action: act });
+    const pr = await pcDock.proxyPcJson('/api/action', 'POST', { action: act });
     return sendJson(res, pr.ok ? 200 : (pr.offline ? 503 : 400), pr);
   }
 
-  // 自定义快捷宏（Webhook 由中枢 24h 直接执行；PC 快捷键/软件代理至主机）
+  // 自定义快捷宏
   if (urlPath === '/api/custom-action' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const id = String(body.id || '');
@@ -1892,7 +1287,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 500, { ok: false, msg: 'Webhook 执行失败：' + err.message });
       }
     }
-    const pr = await proxyPcJson('/api/custom-action', 'POST', { id });
+    const pr = await pcDock.proxyPcJson('/api/custom-action', 'POST', { id });
     return sendJson(res, pr.ok ? 200 : 400, pr);
   }
 
@@ -1915,12 +1310,12 @@ const server = http.createServer(async (req, res) => {
 // ==================== 启动后台定时采样 ====================
 sampleEdgeTelemetry();
 setInterval(sampleEdgeTelemetry, 5000);
-setInterval(checkDueReminders, 1000);
+setInterval(() => reminders.checkDue(), 1000);
 sampleWeather(false).then(ok => {
   if (!ok) setTimeout(() => sampleWeather(false), 15000);
 });
 setInterval(() => sampleWeather(false), 15 * 60 * 1000);
-pollPcNodeOnce().then(() => schedulePcPoll());
+pcDock.pollPcNodeOnce().then(() => pcDock.schedulePcPoll());
 
 server.listen(PORT, '0.0.0.0', () => {
   const urls = getNetworkUrls();

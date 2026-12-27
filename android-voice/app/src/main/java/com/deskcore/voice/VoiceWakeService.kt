@@ -241,6 +241,7 @@ class VoiceWakeService : Service() {
     private var cancelSseThread: Thread? = null
     private val activeHttpConns = CopyOnWriteArraySet<HttpURLConnection>()
     private val ttsExecutor: ExecutorService = Executors.newFixedThreadPool(2)
+    private val duckExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     @Volatile
     private var activeSseConn: HttpURLConnection? = null
     private var engine: VoiceEngine? = null
@@ -447,7 +448,19 @@ class VoiceWakeService : Service() {
     }
 
     private fun getAutoDuckEnabled(): Boolean {
-        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_AUTO_DUCK, true)
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_AUTO_DUCK, false)
+    }
+
+    private fun drainWarmupFrames(recorder: AudioRecord, chunkSamples: Int, frameCount: Int) {
+        val discard = ShortArray(chunkSamples)
+        for (i in 0 until frameCount) {
+            if (!loopActive.get() || interruptRequested.get() || enrollCancel.get()) break
+            try {
+                recorder.read(discard, 0, chunkSamples)
+            } catch (_: Exception) {
+                break
+            }
+        }
     }
 
     private fun ensureRecording(recorder: AudioRecord) {
@@ -971,7 +984,7 @@ class VoiceWakeService : Service() {
                         interruptRequested.set(false)
                         eng.resetSpeechCancel()
                         val remDuck = getAutoDuckEnabled()
-                        if (remDuck) Thread { postVoiceDuck("begin") }.start()
+                        if (remDuck) duckExecutor.execute { postVoiceDuck("begin") }
                         try {
                             wakeScreenBriefly()
                             ensureStopped(recorder)
@@ -981,7 +994,7 @@ class VoiceWakeService : Service() {
                             speakSmart(dueRem.spoken, eng)
                             postVoiceState("idle", "⏰ 定时提醒", "", "", null)
                         } finally {
-                            if (remDuck) Thread { postVoiceDuck("end") }.start()
+                            if (remDuck) duckExecutor.execute { postVoiceDuck("end") }
                             eng.resetKws()
                             ensureRecording(recorder)
                             val cnt = VoiceprintStore.loadAll(this).size
@@ -1052,9 +1065,9 @@ class VoiceWakeService : Service() {
                         val ownerOnlyFilter = (policy == "strict") && enrolledList.any { it.role == "owner" }
                         val autoDuckOn = getAutoDuckEnabled()
 
-                        // 唤醒命中瞬间立即异步暂避电脑媒体播放，与提示音并行不增加延迟
+                        // 若用户主动开启了「唤醒暂避电脑媒体」，通过单线程队列严格串行执行 begin/end，避免竞态导致音乐无法恢复
                         if (autoDuckOn) {
-                            Thread { postVoiceDuck("begin") }.start()
+                            duckExecutor.execute { postVoiceDuck("begin") }
                         }
 
                         try {
@@ -1076,15 +1089,23 @@ class VoiceWakeService : Service() {
                                     postVoiceState("listening", activeWakeLabel, if (pureListen) "正在聆听（仅识别已录入声纹）…" else "正在聆听指令…", "", null)
                                     ensureStopped(recorder)
                                     eng.playChime(true)
+                                    // 等待扬声器提示音余振散尽，防止回声误触发 VAD 导致“还没说话就结束”
+                                    try { Thread.sleep(160L) } catch (_: Exception) {}
                                 } else {
-                                    // 播报结束后留 240ms 让扬声器余振散尽，再轻启追问窗口
-                                    try { Thread.sleep(240L) } catch (_: Exception) {}
+                                    // 播报结束后留 260ms 让扬声器余振散尽，再轻启追问窗口
+                                    try { Thread.sleep(260L) } catch (_: Exception) {}
                                     if (interruptRequested.get()) break
                                     addLog("💬 开启免唤醒追问窗口（${followSec}秒内可直接继续说）")
                                     updateState("💬 可直接追问（${followSec}s）...")
                                     postVoiceState("listening", activeWakeLabel, "可直接继续说话（${followSec}秒无声自动退回）…", "", lastSpeakerMatch)
                                     ensureStopped(recorder)
                                     eng.playSoftFollowUpTone()
+                                    try { Thread.sleep(110L) } catch (_: Exception) {}
+                                }
+
+                                if (interruptRequested.get()) {
+                                    postVoiceState("idle", activeWakeLabel, "", "", null)
+                                    break
                                 }
 
                                 eng.resetVad()
@@ -1098,8 +1119,11 @@ class VoiceWakeService : Service() {
                                 } catch (_: Exception) {}
 
                                 ensureRecording(recorder)
-                                val noSpeechWaitMs = if (isFollowUp) followSec * 1000L else if (pureListen) 4800L else 4500L
-                                val maxRecMs = if (isFollowUp) 7500L else if (pureListen) 8000L else 8500L
+                                // 丢弃刚开麦瞬间的硬件直流脉冲与残留提示音尾波（~192ms / ~128ms）
+                                drainWarmupFrames(recorder, chunkSamples, if (isFollowUp) 4 else 6)
+
+                                val noSpeechWaitMs = if (isFollowUp) followSec * 1000L else if (pureListen) 6800L else 6200L
+                                val maxRecMs = if (isFollowUp) 8000L else 9500L
                                 val recorded = try {
                                     if (pureListen) {
                                         recordCommandWithVoiceprintGuard(
@@ -1223,7 +1247,7 @@ class VoiceWakeService : Service() {
                             }
                         } finally {
                             if (autoDuckOn) {
-                                Thread { postVoiceDuck("end") }.start()
+                                duckExecutor.execute { postVoiceDuck("end") }
                             }
                             eng.resetKws()
                             ensureRecording(recorder)
@@ -1341,42 +1365,72 @@ class VoiceWakeService : Service() {
         val sBuf = ShortArray(chunkSamples)
         val fBuf = FloatArray(chunkSamples)
         val rawAll = ArrayList<Float>(sr * 4)
+        val preRoll = ArrayDeque<FloatArray>(16)
         val startMs = System.currentTimeMillis()
 
         var speechStarted = false
         var speechStartMs = startMs
         var lastSpeechMs = startMs
+        var consecutiveSpeechFrames = 0
+        var totalSpeechFrames = 0
 
         var enrolledDetected = false
         var lastEnrolledMs = startMs
         var lastCheckSamples = 0
         val winSamples = sr
+        val minCmdSamples = (sr * 45) / 100 // 0.45s 最小有效语音长度，避免回声/短噪提前结束
         val checkStepSamples = (sr * 0.45f).toInt()
-        val realtimeThresh = (vpThreshold - 0.06f).coerceIn(0.42f, 0.72f)
+        val realtimeThresh = (vpThreshold - 0.07f).coerceIn(0.40f, 0.72f)
+
+        fun resetCaptureBuffer() {
+            rawAll.clear()
+            preRoll.clear()
+            lastCheckSamples = 0
+            speechStarted = false
+            consecutiveSpeechFrames = 0
+            totalSpeechFrames = 0
+            eng.resetVad()
+        }
 
         while (loopActive.get() && !enrollCancel.get() && !interruptRequested.get()) {
             val now = System.currentTimeMillis()
             val elapsed = now - startMs
             if (!speechStarted && elapsed > noSpeechTimeoutMs) return null
-            if (!enrolledDetected && elapsed > noSpeechTimeoutMs + 1600L) break
+            if (!enrolledDetected && elapsed > noSpeechTimeoutMs + 2200L) break
             if (speechStarted && (now - speechStartMs) > maxTotalMs) break
 
             val read = recorder.read(sBuf, 0, chunkSamples)
             if (read != chunkSamples) continue
             for (i in 0 until chunkSamples) {
-                val v = sBuf[i] / 32768.0f
-                fBuf[i] = v
-                rawAll.add(v)
+                fBuf[i] = sBuf[i] / 32768.0f
             }
 
             val speaking = eng.acceptVadChunk(fBuf)
             if (speaking) {
-                if (!speechStarted) speechStartMs = now
-                speechStarted = true
+                consecutiveSpeechFrames++
+                totalSpeechFrames++
                 lastSpeechMs = now
+                // 连续至少 5 帧 (~160ms) 持续人声才正式进入说话态，彻底杜绝提示音尾波/瞬态噪声误触发早退
+                if (!speechStarted && consecutiveSpeechFrames >= 5) {
+                    speechStarted = true
+                    speechStartMs = now
+                    for (pf in preRoll) {
+                        for (x in pf) rawAll.add(x)
+                    }
+                    preRoll.clear()
+                }
+            } else {
+                consecutiveSpeechFrames = 0
             }
 
-            if (rawAll.size >= winSamples && rawAll.size - lastCheckSamples >= checkStepSamples) {
+            if (speechStarted) {
+                for (i in 0 until chunkSamples) rawAll.add(fBuf[i])
+            } else {
+                preRoll.addLast(fBuf.copyOf())
+                while (preRoll.size > 12) preRoll.removeFirst()
+            }
+
+            if (speechStarted && rawAll.size >= winSamples && rawAll.size - lastCheckSamples >= checkStepSamples) {
                 lastCheckSamples = rawAll.size
                 val startIdx = rawAll.size - winSamples
                 val tail = FloatArray(winSamples) { rawAll[startIdx + it] }
@@ -1386,41 +1440,72 @@ class VoiceWakeService : Service() {
                     if (m.verified) {
                         enrolledDetected = true
                         lastEnrolledMs = now
-                    } else if (enrolledDetected && (now - lastEnrolledMs) >= 1150L) {
+                    } else if (enrolledDetected && (now - lastEnrolledMs) >= 1350L) {
                         break
                     }
                 }
             }
 
             val seg = eng.popVadSegment()
-            if (seg != null && seg.size >= sr / 4) {
-                if (seg.size >= (sr * 6) / 10) {
+            if (seg != null) {
+                if (seg.size < minCmdSamples) {
+                    // 极短脉冲/回声片段：若尚未听到主人声音，直接丢弃并继续安心等待用户开口
+                    if (!enrolledDetected) {
+                        resetCaptureBuffer()
+                        continue
+                    } else if (rawAll.size >= minCmdSamples) {
+                        return FloatArray(rawAll.size) { rawAll[it] }
+                    }
+                } else {
                     val emb = eng.extractSpeakerEmbedding(seg)
                     val m = VoiceprintStore.matchAgainst(profiles, emb, realtimeThresh, ownerOnly = ownerOnly)
                     if (m.verified || enrolledDetected) {
                         return seg
                     } else {
-                        rawAll.clear()
-                        lastCheckSamples = 0
-                        speechStarted = false
-                        eng.resetVad()
+                        // 背景音乐/B站视频/旁人声音：静默丢弃并重置 VAD，继续在窗口内等待主人说话
+                        resetCaptureBuffer()
                         continue
                     }
-                } else {
-                    return seg
                 }
             }
 
-            if (speechStarted && (now - lastSpeechMs) > 950L) {
+            if (speechStarted && (now - lastSpeechMs) > 1250L) {
+                if (enrolledDetected && rawAll.size >= minCmdSamples) {
+                    break
+                }
+                if (rawAll.size >= minCmdSamples && totalSpeechFrames >= 8) {
+                    val cand = FloatArray(rawAll.size) { rawAll[it] }
+                    val emb = eng.extractSpeakerEmbedding(cand)
+                    val m = VoiceprintStore.matchAgainst(profiles, emb, realtimeThresh, ownerOnly = ownerOnly)
+                    if (m.verified) {
+                        enrolledDetected = true
+                        return cand
+                    }
+                }
+                // 这段短暂声音并非已录入声纹（如背景音乐/提示音回声），丢弃后继续等待主人开口
+                if (elapsed < noSpeechTimeoutMs) {
+                    resetCaptureBuffer()
+                    continue
+                }
                 break
             }
         }
 
-        if (rawAll.size >= sr / 4) {
+        if (enrolledDetected && rawAll.size >= minCmdSamples) {
             return FloatArray(rawAll.size) { rawAll[it] }
         }
+        if (rawAll.size >= minCmdSamples && totalSpeechFrames >= 8) {
+            val cand = FloatArray(rawAll.size) { rawAll[it] }
+            val emb = eng.extractSpeakerEmbedding(cand)
+            val m = VoiceprintStore.matchAgainst(profiles, emb, realtimeThresh, ownerOnly = ownerOnly)
+            if (m.verified) return cand
+        }
         val flushed = eng.flushVad()
-        if (flushed != null && flushed.size >= sr / 4) return flushed
+        if (flushed != null && flushed.size >= minCmdSamples) {
+            val emb = eng.extractSpeakerEmbedding(flushed)
+            val m = VoiceprintStore.matchAgainst(profiles, emb, realtimeThresh, ownerOnly = ownerOnly)
+            if (m.verified || enrolledDetected) return flushed
+        }
         return null
     }
 
@@ -1658,10 +1743,14 @@ class VoiceWakeService : Service() {
         val sBuf = ShortArray(chunkSamples)
         val fBuf = FloatArray(chunkSamples)
         val rawAll = ArrayList<Float>(sr * 4)
+        val preRoll = ArrayDeque<FloatArray>(16)
         val startMs = System.currentTimeMillis()
         var speechStarted = false
         var speechStartMs = startMs
         var lastSpeechMs = startMs
+        var consecutiveSpeechFrames = 0
+        var totalSpeechFrames = 0
+        val minCmdSamples = (sr * 35) / 100
 
         while (loopActive.get() && !enrollCancel.get() && !interruptRequested.get()) {
             val now = System.currentTimeMillis()
@@ -1672,31 +1761,66 @@ class VoiceWakeService : Service() {
             val read = recorder.read(sBuf, 0, chunkSamples)
             if (read != chunkSamples) continue
             for (i in 0 until chunkSamples) {
-                val v = sBuf[i] / 32768.0f
-                fBuf[i] = v
-                rawAll.add(v)
+                fBuf[i] = sBuf[i] / 32768.0f
             }
 
             val speaking = eng.acceptVadChunk(fBuf)
             if (speaking) {
-                if (!speechStarted) speechStartMs = now
-                speechStarted = true
+                consecutiveSpeechFrames++
+                totalSpeechFrames++
                 lastSpeechMs = now
+                if (!speechStarted && consecutiveSpeechFrames >= 4) {
+                    speechStarted = true
+                    speechStartMs = now
+                    for (pf in preRoll) {
+                        for (x in pf) rawAll.add(x)
+                    }
+                    preRoll.clear()
+                }
+            } else {
+                consecutiveSpeechFrames = 0
+            }
+
+            if (speechStarted) {
+                for (i in 0 until chunkSamples) rawAll.add(fBuf[i])
+            } else {
+                preRoll.addLast(fBuf.copyOf())
+                while (preRoll.size > 12) preRoll.removeFirst()
             }
 
             val seg = eng.popVadSegment()
-            if (seg != null && seg.size >= sr / 4) {
-                return seg
+            if (seg != null) {
+                if (seg.size >= minCmdSamples) {
+                    return seg
+                } else if (elapsed < noSpeechTimeoutMs) {
+                    rawAll.clear()
+                    speechStarted = false
+                    consecutiveSpeechFrames = 0
+                    totalSpeechFrames = 0
+                    eng.resetVad()
+                    continue
+                }
             }
 
-            if (speechStarted && (now - lastSpeechMs) > 1100L) {
+            if (speechStarted && (now - lastSpeechMs) > 1300L) {
+                if (rawAll.size >= minCmdSamples && totalSpeechFrames >= 6) {
+                    break
+                }
+                if (elapsed < noSpeechTimeoutMs) {
+                    rawAll.clear()
+                    speechStarted = false
+                    consecutiveSpeechFrames = 0
+                    totalSpeechFrames = 0
+                    eng.resetVad()
+                    continue
+                }
                 break
             }
         }
 
         val flushed = eng.flushVad()
-        if (flushed != null && flushed.size >= sr / 4) return flushed
-        if (speechStarted && rawAll.size >= sr / 3) {
+        if (flushed != null && flushed.size >= minCmdSamples) return flushed
+        if (speechStarted && totalSpeechFrames >= 6 && rawAll.size >= minCmdSamples) {
             return FloatArray(rawAll.size) { rawAll[it] }
         }
         return null
@@ -1751,8 +1875,8 @@ class VoiceWakeService : Service() {
         try {
             val conn = (URL("${getCoreUrl()}/api/voice/config").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 900
-                readTimeout = 1000
+                connectTimeout = 450
+                readTimeout = 550
             }
             try {
                 if (conn.responseCode in 200..299) {
@@ -1760,7 +1884,7 @@ class VoiceWakeService : Service() {
                     val v = JSONObject(txt).optJSONObject("voice") ?: return
                     val fu = v.optBoolean("followUpEnabled", true)
                     val fuSec = v.optInt("followUpSec", 5).coerceIn(3, 10)
-                    val duck = v.optBoolean("autoDuckPcMedia", true)
+                    val duck = v.optBoolean("autoDuckPcMedia", false)
                     val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     if (fu != getFollowUpEnabled() || fuSec != getFollowUpSec() || duck != getAutoDuckEnabled()) {
                         sp.edit()
@@ -1853,8 +1977,8 @@ class VoiceWakeService : Service() {
         return try {
             val conn = (URL("${getCoreUrl()}/api/voice/policy").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 1200
-                readTimeout = 1500
+                connectTimeout = 450
+                readTimeout = 550
             }
             try {
                 if (conn.responseCode in 200..299) {
@@ -1976,6 +2100,7 @@ class VoiceWakeService : Service() {
     override fun onDestroy() {
         stopLoop()
         try { ttsExecutor.shutdownNow() } catch (_: Exception) {}
+        try { duckExecutor.shutdownNow() } catch (_: Exception) {}
         super.onDestroy()
     }
 }

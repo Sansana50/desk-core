@@ -396,8 +396,8 @@ class MainActivity : AppCompatActivity() {
             startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_SYNC_VOICE_PREFS })
             refreshUi()
         }
-        btnAutoDuck = makeBtn("🔇 唤醒暂避电脑媒体：开", "#0f766e") {
-            val cur = sp.getBoolean(VoiceWakeService.KEY_AUTO_DUCK, true)
+        btnAutoDuck = makeBtn("🔇 唤醒暂避电脑媒体：关", "#1e293b") {
+            val cur = sp.getBoolean(VoiceWakeService.KEY_AUTO_DUCK, false)
             sp.edit().putBoolean(VoiceWakeService.KEY_AUTO_DUCK, !cur).apply()
             VoiceWakeService.addLog("🔇 唤醒自动暂停/恢复电脑媒体已${if (!cur) "开启" else "关闭"}")
             startService(Intent(this, VoiceWakeService::class.java).apply { action = VoiceWakeService.ACTION_SYNC_VOICE_PREFS })
@@ -733,7 +733,7 @@ class MainActivity : AppCompatActivity() {
             Color.parseColor(if (followOn) "#1d4ed8" else "#1e293b"),
             Color.parseColor(if (followOn) "#93c5fd" else "#334155")
         )
-        val duckOn = sp.getBoolean(VoiceWakeService.KEY_AUTO_DUCK, true)
+        val duckOn = sp.getBoolean(VoiceWakeService.KEY_AUTO_DUCK, false)
         btnAutoDuck.text = if (duckOn) "🔇 唤醒暂避电脑媒体：开" else "🔇 唤醒暂避电脑媒体：关"
         btnAutoDuck.background = cardBg(
             Color.parseColor(if (duckOn) "#0f766e" else "#1e293b"),
