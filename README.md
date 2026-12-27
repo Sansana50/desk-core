@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.1-0ea5e9?style=flat-square" alt="Version v1.3.1" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.2-0ea5e9?style=flat-square" alt="Version v1.3.2" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/Android-Desk%20Voice%20(Sherpa--ONNX)-6366f1?style=flat-square" alt="Android Desk Voice" />
@@ -32,7 +32,7 @@
 - **🏗️ 模块化后端 + 零依赖自动化测试 & CI**：核心后端按职责拆分为 `src/config.js`、`src/reminders.js`、`src/voice-duck.js`、`src/pc-dock.js`、`src/ai/actions.js`、`src/ai/memory.js`，内置 `npm test`（Node 原生 `node --test`，覆盖中文提醒解析、语音路由与声纹权限、Auto-Duck 状态机及隐私防泄漏扫描）并接入 GitHub Actions CI。
 - **🎙️ 24h 低功耗离线双语唤醒 + 声纹纯净听写 + 60 FPS GPU 丝滑动效**：
   - 基于 `Sherpa-ONNX 2.0.4` 双引擎——中文走 `zh-en-3M`，纯英文唤醒词（`Gemini`、`Hey Gemini`、`Jarvis`、`Claude`、`DeepSeek`、`Kimi` 等）走独立纯英文 BPE 模型 `gigaspeech-3.3M`，支持 0.5 秒热生效与 **「🎙️ 校准发音」**；安静待机总 CPU 仅 **~0.4%**。
-  - 本地运行 **3D-Speaker CAM++** 192 维离线声纹，开启「仅听已录入声纹」后通过 **实时早停 + 滑动窗口提纯** 自动过滤周围外放视频与路人声音。
+  - 本地运行 **3D-Speaker CAM++** 192 维离线多原型声纹库（支持 **「💪 强化」** 多场景追加训练 + **「🧬 越用越准」** 防漂移在线自进化学习与一键重置），开启「仅听已录入声纹」后通过 **实时早停 + 滑动窗口提纯** 自动过滤周围外放视频与路人声音。
   - `/api/voice/stream` SSE 毫秒级驱动 **5 态纯 GPU 四边流光**（聆听 / 连续追问 / 思考 / 播报 / 定时提醒），支持浮窗「⏹ 停止」、App/通知栏「⏹ 打断」、`Esc` 在 `<30ms` 内掐断播报；提醒卡片、状态胶囊、座舱切换与弹窗全面升级纯 `transform` / `opacity` 60 FPS 弹性动效。
 
 ---

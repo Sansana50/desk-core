@@ -52,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnToggle: Button
     private lateinit var btnWakeScreen: Button
     private lateinit var btnPureListen: Button
+    private lateinit var btnAutoLearn: Button
     private lateinit var btnFollowUp: Button
     private lateinit var btnAutoDuck: Button
     private lateinit var btnCancelEnroll: Button
@@ -527,8 +528,15 @@ class MainActivity : AppCompatActivity() {
             VoiceWakeService.addLog("🛡️ 听指令声纹纯净过滤已${if (!cur) "开启（仅保留已录入声纹）" else "关闭（允许所有人声输入）"}")
             refreshUi()
         }
+        btnAutoLearn = makeBtn("🧬 越用越准：开", "#6d28d9") {
+            val cur = sp.getBoolean(VoiceWakeService.KEY_VP_AUTO_LEARN, true)
+            sp.edit().putBoolean(VoiceWakeService.KEY_VP_AUTO_LEARN, !cur).apply()
+            VoiceWakeService.addLog("🧬 声纹高置信度防漂移自学习已${if (!cur) "开启（日常使用自动覆盖新场景）" else "关闭（仅使用手动录入原型）"}")
+            refreshUi()
+        }
         vpThreshRow.addView(tvVpThreshold, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        vpThreshRow.addView(btnPureListen, LinearLayout.LayoutParams(dp(168), dp(34)).apply { leftMargin = dp(8) })
+        vpThreshRow.addView(btnPureListen, LinearLayout.LayoutParams(dp(150), dp(34)).apply { leftMargin = dp(6) })
+        vpThreshRow.addView(btnAutoLearn, LinearLayout.LayoutParams(dp(116), dp(34)).apply { leftMargin = dp(6) })
         vpCard.addView(vpThreshRow)
 
         val seekVp = SeekBar(this).apply {
@@ -618,6 +626,14 @@ class MainActivity : AppCompatActivity() {
         etMemberName.setText("")
     }
 
+    private fun startReinforce(name: String) {
+        val i = Intent(this, VoiceWakeService::class.java).apply {
+            action = VoiceWakeService.ACTION_REINFORCE_START
+            putExtra(VoiceWakeService.EXTRA_SPEAKER_NAME, name)
+        }
+        startService(i)
+    }
+
     private fun selectPolicy(policy: String) {
         val sp = getSharedPreferences(VoiceWakeService.PREFS_NAME, MODE_PRIVATE)
         sp.edit().putString(VoiceWakeService.KEY_VP_POLICY, policy).apply()
@@ -681,10 +697,18 @@ class MainActivity : AppCompatActivity() {
             }
             val icon = if (p.role == "owner") "👑" else "👤"
             val roleTxt = if (p.role == "owner") "主人（全部权限）" else "成员"
+            val protoDetail = if (p.learnedCount > 0) {
+                "原型 ${p.totalPrototypes} 条（手动 ${p.manualCount} + 自学 ${p.learnedCount}）"
+            } else {
+                "原型 ${p.manualCount} 条（多场景可点强化追加）"
+            }
             val tv = TextView(this).apply {
-                text = "$icon ${p.name} · $roleTxt · 已采集 ${p.samplesCount} 句声纹"
+                text = "$icon ${p.name} · $roleTxt · $protoDetail"
                 setTextColor(Color.parseColor("#e2e8f0"))
-                textSize = 13f
+                textSize = 12.5f
+            }
+            val btnReinforce = makeBtn("💪 强化", "#0d9488") {
+                startReinforce(p.name)
             }
             val btnDel = makeBtn("删除", "#7f1d1d") {
                 VoiceprintStore.removeProfile(this, p.name)
@@ -692,7 +716,16 @@ class MainActivity : AppCompatActivity() {
                 refreshUi()
             }
             row.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(btnDel, LinearLayout.LayoutParams(dp(64), dp(30)))
+            row.addView(btnReinforce, LinearLayout.LayoutParams(dp(74), dp(30)).apply { leftMargin = dp(6) })
+            if (p.learnedCount > 0) {
+                val btnResetLearn = makeBtn("清自学", "#475569") {
+                    VoiceprintStore.resetAutoLearned(this, p.name)
+                    VoiceWakeService.addLog("🧹 已重置「${p.name}」的自学习原型（保留全部手动锚点）")
+                    refreshUi()
+                }
+                row.addView(btnResetLearn, LinearLayout.LayoutParams(dp(64), dp(30)).apply { leftMargin = dp(6) })
+            }
+            row.addView(btnDel, LinearLayout.LayoutParams(dp(56), dp(30)).apply { leftMargin = dp(6) })
             profileListBox.addView(row, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(5) })
@@ -725,6 +758,12 @@ class MainActivity : AppCompatActivity() {
         btnPureListen.background = cardBg(
             Color.parseColor(if (pureOn) "#047857" else "#1e293b"),
             Color.parseColor(if (pureOn) "#6ee7b7" else "#334155")
+        )
+        val autoLearnOn = sp.getBoolean(VoiceWakeService.KEY_VP_AUTO_LEARN, true)
+        btnAutoLearn.text = if (autoLearnOn) "🧬 越用越准：开" else "🧬 越用越准：关"
+        btnAutoLearn.background = cardBg(
+            Color.parseColor(if (autoLearnOn) "#6d28d9" else "#1e293b"),
+            Color.parseColor(if (autoLearnOn) "#c4b5fd" else "#334155")
         )
         val followOn = sp.getBoolean(VoiceWakeService.KEY_FOLLOW_UP, true)
         val followSec = sp.getInt(VoiceWakeService.KEY_FOLLOW_UP_SEC, 5)

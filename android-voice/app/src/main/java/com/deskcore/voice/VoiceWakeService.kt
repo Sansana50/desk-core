@@ -63,6 +63,7 @@ class VoiceWakeService : Service() {
         const val ACTION_SPEAK_TEST = "com.deskcore.voice.SPEAK_TEST"
         const val ACTION_RUN_TEXT = "com.deskcore.voice.RUN_TEXT"
         const val ACTION_ENROLL_START = "com.deskcore.voice.ENROLL_START"
+        const val ACTION_REINFORCE_START = "com.deskcore.voice.REINFORCE_START"
         const val ACTION_ENROLL_CANCEL = "com.deskcore.voice.ENROLL_CANCEL"
         const val ACTION_SYNC_POLICY = "com.deskcore.voice.SYNC_POLICY"
         const val ACTION_SYNC_TTS = "com.deskcore.voice.SYNC_TTS"
@@ -89,6 +90,7 @@ class VoiceWakeService : Service() {
         const val KEY_VP_THRESHOLD = "vp_threshold"
         const val KEY_VP_POLICY = "vp_policy"
         const val KEY_VP_PURE_LISTEN = "vp_pure_listen"
+        const val KEY_VP_AUTO_LEARN = "vp_auto_learn"
         const val KEY_WAKE_WORDS = "wake_words_raw"
         const val KEY_WAKE_SCREEN = "wake_screen_on_kws"
         const val KEY_LEARNED_KW_RULES = "learned_kw_rules_json"
@@ -235,6 +237,7 @@ class VoiceWakeService : Service() {
     private val enrollCancel = AtomicBoolean(false)
     private val interruptRequested = AtomicBoolean(false)
     private val pendingEnroll = AtomicReference<EnrollRequest?>(null)
+    private val pendingReinforce = AtomicReference<String?>(null)
     private val pendingCalibrateWord = AtomicReference<String?>(null)
     private val pendingReminders = ConcurrentLinkedQueue<ReminderEvent>()
     private var workerThread: Thread? = null
@@ -315,9 +318,22 @@ class VoiceWakeService : Service() {
                 addLog("🛡️ 准备录入声纹：$name (${if (role == "owner") "主人" else "成员"})")
                 return START_STICKY
             }
+            ACTION_REINFORCE_START -> {
+                val name = (intent.getStringExtra(EXTRA_SPEAKER_NAME) ?: "").trim()
+                if (!running) {
+                    addLog("⚠️ 请先启动监听服务后再强化训练声纹")
+                    return START_STICKY
+                }
+                if (name.isEmpty()) return START_STICKY
+                enrollCancel.set(false)
+                pendingReinforce.set(name)
+                addLog("💪 准备强化追加训练声纹：「$name」（保留旧声纹，追加多场景样本）")
+                return START_STICKY
+            }
             ACTION_ENROLL_CANCEL -> {
                 enrollCancel.set(true)
                 pendingEnroll.set(null)
+                pendingReinforce.set(null)
                 pendingCalibrateWord.set(null)
                 addLog("⏹ 已请求取消当前录入/校准")
                 return START_STICKY
@@ -437,6 +453,10 @@ class VoiceWakeService : Service() {
 
     private fun getPureListenEnabled(): Boolean {
         return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_VP_PURE_LISTEN, true)
+    }
+
+    private fun getAutoLearnEnabled(): Boolean {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_VP_AUTO_LEARN, true)
     }
 
     private fun getFollowUpEnabled(): Boolean {
@@ -956,6 +976,21 @@ class VoiceWakeService : Service() {
                         kwsBatch.clear()
                         kwsActive = false
                         eng.resetKws()
+                        ensureRecording(recorder)
+                        val cnt = VoiceprintStore.loadAll(this).size
+                        updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
+                        updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
+                        continue
+                    }
+
+                    val reinforceTarget = pendingReinforce.getAndSet(null)
+                    if (reinforceTarget != null) {
+                        runReinforceFlow(recorder, eng, reinforceTarget, chunkSamples)
+                        ringFrames.clear()
+                        kwsBatch.clear()
+                        kwsActive = false
+                        eng.resetKws()
+                        ensureRecording(recorder)
                         val cnt = VoiceprintStore.loadAll(this).size
                         updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
                         updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
@@ -1165,6 +1200,7 @@ class VoiceWakeService : Service() {
                                 var audioForAsr = recorded
                                 var matchResult: VoiceprintStore.MatchResult? = null
                                 var blockedByPureFilter = false
+                                var heavilyFiltered = false
 
                                 if (eng.speakerReady && enrolledList.isNotEmpty() && !interruptRequested.get()) {
                                     updateState(if (pureListen) "🛡️ 正在声纹提纯过滤背景声..." else "🛡️ 正在比对离线声纹...")
@@ -1186,6 +1222,8 @@ class VoiceWakeService : Service() {
                                             addLog("🔒 声纹纯净过滤(${spkMs}ms)：未检测到已录入声纹（最高 ${topPct}% < ${(vpThreshold * 100).toInt()}%），已忽略旁人/视频声音")
                                         } else {
                                             audioForAsr = pr.audio
+                                            val keepRatio = if (pr.origSec > 0.1f) pr.keptSec / pr.origSec else 1f
+                                            heavilyFiltered = pr.filtered && keepRatio < 0.72f
                                             val pct = (matchResult.score * 100).toInt()
                                             val badge = if (matchResult.isOwner) "👑 ${matchResult.name}" else "👤 ${matchResult.name}"
                                             if (pr.filtered) {
@@ -1230,6 +1268,23 @@ class VoiceWakeService : Service() {
                                     if (transcript.isBlank()) addLog("🫧 未识别到有效指令")
                                     postVoiceState("idle", activeWakeLabel, "", "", matchResult)
                                     break
+                                }
+
+                                // 高置信度防漂移在线自进化学习：净语音 >=1.2s、背景纯净、锚点匹配 >=70% 且涵盖新语态时悄悄吸收
+                                if (getAutoLearnEnabled()
+                                    && eng.speakerReady
+                                    && !heavilyFiltered
+                                    && transcript.length >= 2
+                                    && audioForAsr.size >= (sr * 12) / 10
+                                    && matchResult != null
+                                    && matchResult.verified
+                                ) {
+                                    val pureEmb = eng.extractSpeakerEmbedding(audioForAsr)
+                                    val lr = VoiceprintStore.tryAutoLearnSample(this, matchResult.name, pureEmb)
+                                    if (lr.learned) {
+                                        val aPct = (lr.anchorSim * 100).toInt()
+                                        addLog("🧬 声纹自进化：已吸收「${matchResult.name}」新场景原型（锚点 ${aPct}% · 手动 ${lr.manualCount} + 自学 ${lr.learnedCount}）")
+                                    }
                                 }
 
                                 val outcome = handleTranscriptAndSpeak(
@@ -1478,7 +1533,6 @@ class VoiceWakeService : Service() {
                     val emb = eng.extractSpeakerEmbedding(cand)
                     val m = VoiceprintStore.matchAgainst(profiles, emb, realtimeThresh, ownerOnly = ownerOnly)
                     if (m.verified) {
-                        enrolledDetected = true
                         return cand
                     }
                 }
@@ -1635,6 +1689,121 @@ class VoiceWakeService : Service() {
             pos += f.size
         }
         return out
+    }
+
+    /**
+     * 多场景强化追加训练：不覆盖已有声纹，引导用户在「靠后自然 / 偏轻声 / 干脆快语速」3 种场景补录，
+     * 每句均校验与原锚点一致性 (>=42%) 防止环境杂音污染档案。
+     */
+    private fun runReinforceFlow(recorder: AudioRecord, eng: VoiceEngine, targetName: String, chunkSamples: Int) {
+        if (!eng.speakerReady) {
+            addLog("❌ 声纹模型未加载，无法强化训练")
+            return
+        }
+        val existing = VoiceprintStore.findByName(this, targetName)
+        if (existing == null) {
+            addLog("⚠️ 未找到声纹档案「$targetName」，请先录入初始声纹")
+            return
+        }
+        enrolling = true
+        interruptRequested.set(false)
+        eng.resetSpeechCancel()
+        val wk = primaryWakeLabel()
+        val stages = listOf(
+            Triple("稍微靠后坐姿、正常放松音量", "$wk，帮我看一下今天天气怎么样", "第一句，请稍微靠后一点，用平时放松的音量念。"),
+            Triple("偏轻声、模拟夜间安静说话", "$wk，打开B站看看最近有什么新视频", "第二句，请偏轻声一点，像晚上安静时那样自然念。"),
+            Triple("语速稍快、干脆利落的短指令", "$wk，声音调小一点然后切下一首", "最后一句，请语速稍快，干脆利落地念一遍。")
+        )
+        val collected = mutableListOf<FloatArray>()
+        val scores = mutableListOf<Float>()
+        try {
+            ensureStopped(recorder)
+            enrollHintText = "💪 正在强化训练「$targetName」（已有 ${existing.manualCount} 条手动原型 + ${existing.learnedCount} 条自学习原型）..."
+            updateState("💪 声纹强化训练：$targetName (0/3)")
+            speakSmart("开始为${targetName}进行多场景声纹强化训练，一共三句，原有声纹会完整保留。", eng)
+
+            var step = 0
+            var retries = 0
+            while (step < stages.size && loopActive.get() && !enrollCancel.get()) {
+                val (styleHint, phrase, voiceCue) = stages[step]
+                enrollHintText = "💪 强化第 ${step + 1}/3 句【$styleHint】：请念「$phrase」"
+                updateState("🎙️ 强化 $targetName (${step + 1}/3)：$styleHint")
+                addLog("🎙️ [强化 ${step + 1}/3 · $styleHint] 请朗读：「$phrase」")
+                speakSmart(voiceCue, eng)
+                if (enrollCancel.get()) break
+
+                eng.playChime(true)
+                try { Thread.sleep(150L) } catch (_: Exception) {}
+                eng.resetVad()
+                ensureRecording(recorder)
+                drainWarmupFrames(recorder, chunkSamples, 5)
+                val seg = recordCommandWithVad(recorder, eng, chunkSamples, 9000L, 6000L)
+                ensureStopped(recorder)
+
+                if (enrollCancel.get()) break
+
+                if (seg == null || seg.size < VoiceEngine.SAMPLE_RATE) {
+                    retries++
+                    addLog("⚠️ 第 ${step + 1} 句声音过短或超时，请再念一次（至少 1 秒）")
+                    speakSmart("声音有点短，请再念一遍。", eng)
+                    if (retries >= 4) {
+                        addLog("❌ 多次未检测到有效人声，已取消强化训练")
+                        speakSmart("未检测到清晰人声，强化训练已取消。", eng)
+                        return
+                    }
+                    continue
+                }
+
+                val emb = eng.extractSpeakerEmbedding(seg)
+                if (emb == null) {
+                    retries++
+                    addLog("⚠️ 声纹特征提取失败，请重试")
+                    continue
+                }
+
+                // 质量与防污染守门：必须与原始锚点保持最低一致性，防止旁人或外放声混入
+                val anchorSim = VoiceprintStore.cosineSimilarity(emb, existing.anchorCentroid)
+                val pct = (anchorSim * 100).toInt()
+                if (anchorSim < 0.42f) {
+                    retries++
+                    addLog("⚠️ 第 ${step + 1} 句与「$targetName」原声纹差异过大 ($pct%)，可能受环境噪音干扰，请安静后重念")
+                    speakSmart("刚才这句环境干扰有点大，和原声纹差异偏大，请稍微安静一点再念一遍。", eng)
+                    if (retries >= 4) {
+                        addLog("❌ 多次环境校验未通过，为保护原声纹已取消本次强化")
+                        speakSmart("为保护你原有的声纹不被噪音污染，本次强化已取消。", eng)
+                        return
+                    }
+                    continue
+                }
+
+                collected.add(emb)
+                scores.add(anchorSim)
+                eng.playChime(false)
+                addLog("✅ 已采集强化第 ${step + 1}/3 句（与锚点一致 ${pct}% · ${"%.1f".format(seg.size.toFloat() / VoiceEngine.SAMPLE_RATE)}秒）")
+                step++
+            }
+
+            if (enrollCancel.get()) {
+                addLog("⏹ 声纹强化训练已手动取消")
+                return
+            }
+
+            if (collected.isNotEmpty()) {
+                val updated = VoiceprintStore.reinforceProfile(this, targetName, collected)
+                val avgPct = (scores.average() * 100).toInt()
+                if (updated != null) {
+                    addLog("🎉 声纹强化完成：「$targetName」新增 ${collected.size} 条多场景原型（锚点均值 ${avgPct}% · 当前共 ${updated.manualCount} 手动 + ${updated.learnedCount} 自学）")
+                    speakSmart("${targetName}的多场景声纹强化已经完成，现在一共有${updated.totalPrototypes}条声纹原型，远近轻声都会更准啦。", eng)
+                }
+            }
+        } catch (e: Exception) {
+            addLog("❌ 声纹强化异常：${e.message}")
+        } finally {
+            enrolling = false
+            enrollHintText = ""
+            ensureRecording(recorder)
+            onStatusChanged?.invoke()
+        }
     }
 
     private fun runEnrollmentFlow(recorder: AudioRecord, eng: VoiceEngine, req: EnrollRequest, chunkSamples: Int) {

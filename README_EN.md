@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.1-0ea5e9?style=flat-square" alt="Version v1.3.1" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.2-0ea5e9?style=flat-square" alt="Version v1.3.2" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/Android-Desk%20Voice%20(Sherpa--ONNX)-6366f1?style=flat-square" alt="Android Desk Voice" />
@@ -31,7 +31,7 @@
 - **Modular Backend Architecture + Zero-Dependency Tests & CI**: Core backend cleanly decomposed into `src/config.js`, `src/reminders.js`, `src/voice-duck.js`, `src/pc-dock.js`, `src/ai/actions.js`, and `src/ai/memory.js`, backed by built-in `npm test` (`node --test` covering reminder parsing, voice routing/permissions, ducking state machine, and privacy leak scanning) and GitHub Actions CI.
 - **24/7 Persistent Natural-Language Reminders & Voice Alarms**: Say phrases like *"remind me in 15 minutes to grab dinner"* or *"remind me at 10:30 PM to sleep"*, list or cancel reminders by voice, or manage them from the control drawer with spring slide-in/slide-out transitions. Due reminders trigger a highlighted card, amber-gold edge aura, 4-note chime, and live neural voice announcement via SSE `event: reminder`.
 - **Dual-Engine Bilingual Wake Word, CAM++ Pure-Listen & Silky 60 FPS GPU Animations**:
-  - **Sherpa-ONNX 2.0.4** runs `zh-en-3M` alongside pure-English BPE `gigaspeech-3.3M` with 1-tap acoustic calibration (`~0.4%` idle CPU) and on-device **CAM++** voiceprint pure-listen filtering.
+  - **Sherpa-ONNX 2.0.4** runs `zh-en-3M` alongside pure-English BPE `gigaspeech-3.3M` with 1-tap acoustic calibration (`~0.4%` idle CPU) and an on-device **multi-prototype CAM++** voiceprint engine (with **💪 Reinforcement Training** + anti-drift **🧬 Self-Evolving Online Learning** and pure-listen filtering).
   - Pure-GPU `transform`/`opacity` 5-state voice aura (`listening` / `followup` / `thinking` / `speaking` / `reminder`), spring modals, smooth cockpit morphing, and `prefers-reduced-motion` support with zero idle wakeups.
 
 ---
