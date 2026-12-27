@@ -157,6 +157,8 @@ function buildAgentPrompt(userText, ctx, speaker, policy) {
   const remStr = remList.length
     ? remList.slice(0, 4).map(r => `[${formatReminderTimeZh(r.triggerAt)}] ${r.text}`).join(' | ')
     : '无';
+  const customList = (st.uiConfig && Array.isArray(st.uiConfig.customActions)) ? st.uiConfig.customActions : [];
+  const customStr = customList.length ? customList.map(a => a.label).filter(Boolean).join(' / ') : '无';
 
   let speakerLine = '- 当前说话人：未启用声纹或文字输入';
   let guardLine = '';
@@ -170,7 +172,7 @@ function buildAgentPrompt(userText, ctx, speaker, policy) {
       speakerLine = `- 当前说话人：访客（未匹配到主人声纹，最高相似度 ${pct}%）`;
     }
     if (policy === 'tiered' && !speaker.isOwner) {
-      guardLine = '【声纹安全限制】当前说话人非主人，禁止附带 wol/display-off/lock-pc/spacedesk-toggle/clear-notify 等高危主机控制标签；如对方要求开关机/锁屏/息屏/清空通知，请礼貌说明需主人声纹验证。';
+      guardLine = '【声纹安全限制】当前说话人非主人，禁止附带 wol/display-off/lock-pc/spacedesk-toggle/clear-notify/open-url/launch-app/custom-action 等高危主机控制标签；如对方要求开关机/锁屏/息屏/打开电脑网页或软件/清空通知，请礼貌说明需主人声纹验证。';
     }
   }
 
@@ -185,9 +187,10 @@ function buildAgentPrompt(userText, ctx, speaker, policy) {
     `- 媒体播放：${mediaStr}`,
     `- 室内传感器：${sensorStr}`,
     `- 待触发定时提醒：${remStr}`,
+    `- 已配置快捷宏：${customStr}`,
     `- 最近通知：${notifies}`,
-    '【可执行设备控制标签】如用户要求控制设备、设置/取消定时提醒、发推送或记便签，请在回复末尾附带对应标签（可多个），系统会自动执行：',
-    '[[ACTION:wol]] 唤醒台式机 | [[ACTION:media-next]] 下一首 | [[ACTION:media-prev]] 上一首 | [[ACTION:media-pause]] 暂停音乐 | [[ACTION:media-resume]] 继续播放 | [[ACTION:vol-up]] 增大音量 | [[ACTION:vol-down]] 减小音量 | [[ACTION:vol-mute]] 静音 | [[ACTION:display-off]] 主机息屏 | [[ACTION:lock-pc]] 锁定主机 | [[ACTION:spacedesk-toggle]] 开关副屏 | [[ACTION:pomo:25]] 开启番茄钟(分钟) | [[ACTION:remind:+15m|提醒内容]] 相对时间定时提醒(+30s/+15m/+2h) | [[ACTION:remind:22:30|提醒内容]] 指定时刻提醒(HH:MM或YYYY-MM-DD HH:MM) | [[ACTION:remind-cancel:关键词或all]] 取消提醒 | [[ACTION:test-notify]] 发送测试推送卡片 | [[ACTION:notify:标题|内容]] 发送自定义通知 | [[ACTION:note:内容]] 记录本地便签 | [[ACTION:clear-notify]] 清空通知'
+    '【可执行设备控制标签】如用户要求控制设备、在电脑打开网页/搜索/白名单软件、设置或取消定时提醒、发推送或记便签，请在回复末尾附带对应标签（可多个），系统会自动执行：',
+    '[[ACTION:wol]] 唤醒台式机 | [[ACTION:open-url:https://...]] 在电脑默认浏览器打开指定http/https网址或搜索页 | [[ACTION:launch-app:别名]] 在电脑启动白名单工具或软件(calc/snip/taskmgr/sound/settings/notepad/explorer/steam/vscode/edge或自定义快捷宏名) | [[ACTION:media-next]] 下一首 | [[ACTION:media-prev]] 上一首 | [[ACTION:media-pause]] 暂停音乐 | [[ACTION:media-resume]] 继续播放 | [[ACTION:vol-up]] 增大音量 | [[ACTION:vol-down]] 减小音量 | [[ACTION:vol-mute]] 静音 | [[ACTION:display-off]] 主机息屏 | [[ACTION:lock-pc]] 锁定主机 | [[ACTION:spacedesk-toggle]] 开关副屏 | [[ACTION:pomo:25]] 开启番茄钟(分钟) | [[ACTION:remind:+15m|提醒内容]] 相对时间定时提醒(+30s/+15m/+2h) | [[ACTION:remind:22:30|提醒内容]] 指定时刻提醒(HH:MM或YYYY-MM-DD HH:MM) | [[ACTION:remind-cancel:关键词或all]] 取消提醒 | [[ACTION:test-notify]] 发送测试推送卡片 | [[ACTION:notify:标题|内容]] 发送自定义通知 | [[ACTION:note:内容]] 记录本地便签 | [[ACTION:clear-notify]] 清空通知'
   ];
   if (guardLine) systemLines.push(guardLine);
 

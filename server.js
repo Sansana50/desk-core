@@ -1087,6 +1087,36 @@ const server = http.createServer(async (req, res) => {
           }
           return { ok: false, msg: '便签内容为空' };
         }
+        if (a.startsWith('open-url:')) {
+          const rawUrl = a.slice(9).trim();
+          let parsed;
+          try { parsed = new URL(rawUrl); } catch (_) { return { ok: false, msg: '网址格式无效' }; }
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return { ok: false, msg: '安全限制：仅允许打开 http/https 网址' };
+          }
+          return await pcDock.proxyPcJson('/api/action', 'POST', { action: 'open-url:' + parsed.toString() });
+        }
+        if (a.startsWith('launch-app:')) {
+          const alias = a.slice(11).trim();
+          const localList = (appConfig.ui && appConfig.ui.customActions) || [];
+          const localHit = localList.find(x => x && x.type === 'webhook' && String(x.label || '').trim().toLowerCase() === alias.toLowerCase());
+          if (localHit) {
+            try { return await executeCoreWebhook(localHit.target); } catch (e) { return { ok: false, msg: e.message }; }
+          }
+          return await pcDock.proxyPcJson('/api/action', 'POST', { action: 'launch-app:' + alias });
+        }
+        if (a.startsWith('custom-action:')) {
+          const cid = a.slice(14).trim();
+          const localList = (appConfig.ui && appConfig.ui.customActions) || [];
+          const item = localList.find(x => x && x.id === cid);
+          if (item && item.type === 'webhook') {
+            try { return await executeCoreWebhook(item.target); } catch (e) { return { ok: false, msg: e.message }; }
+          }
+          if (item && item.type === 'pc-url') {
+            return await pcDock.proxyPcJson('/api/action', 'POST', { action: 'open-url:' + item.target });
+          }
+          return await pcDock.proxyPcJson('/api/custom-action', 'POST', { id: cid });
+        }
         if (a === 'clear-notify') {
           notifyStore.clearedBefore = Date.now();
           notifyStore.custom = [];
@@ -1286,6 +1316,10 @@ const server = http.createServer(async (req, res) => {
       } catch (err) {
         return sendJson(res, 500, { ok: false, msg: 'Webhook 执行失败：' + err.message });
       }
+    }
+    if (item.type === 'pc-url') {
+      const pr = await pcDock.proxyPcJson('/api/action', 'POST', { action: 'open-url:' + item.target });
+      return sendJson(res, pr.ok ? 200 : (pr.offline ? 503 : 400), pr);
     }
     const pr = await pcDock.proxyPcJson('/api/custom-action', 'POST', { id });
     return sendJson(res, pr.ok ? 200 : 400, pr);

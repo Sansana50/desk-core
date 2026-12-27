@@ -21,6 +21,56 @@ const OWNER_ONLY_ACTIONS = new Set([
   'clear-notify'
 ]);
 
+const OWNER_ONLY_PREFIXES = [
+  { prefix: 'open-url:', label: '在电脑打开网页' },
+  { prefix: 'launch-app:', label: '启动电脑应用' },
+  { prefix: 'custom-action:', label: '执行电脑快捷宏' }
+];
+
+const FAST_PC_SITES = {
+  'b站': { url: 'https://www.bilibili.com', label: 'B 站' },
+  '哔哩哔哩': { url: 'https://www.bilibili.com', label: 'B 站' },
+  'bilibili': { url: 'https://www.bilibili.com', label: 'B 站' },
+  '油管': { url: 'https://www.youtube.com', label: 'YouTube' },
+  'youtube': { url: 'https://www.youtube.com', label: 'YouTube' },
+  'github': { url: 'https://github.com', label: 'GitHub' },
+  '知乎': { url: 'https://www.zhihu.com', label: '知乎' },
+  '抖音': { url: 'https://www.douyin.com', label: '抖音' },
+  '微博': { url: 'https://weibo.com', label: '微博' },
+  '网易云': { url: 'https://music.163.com', label: '网易云音乐' },
+  '网易云音乐': { url: 'https://music.163.com', label: '网易云音乐' },
+  'deepseek': { url: 'https://chat.deepseek.com', label: 'DeepSeek' },
+  '百度': { url: 'https://www.baidu.com', label: '百度' },
+  '谷歌': { url: 'https://www.google.com', label: 'Google' },
+  'google': { url: 'https://www.google.com', label: 'Google' },
+  '淘宝': { url: 'https://www.taobao.com', label: '淘宝' },
+  '京东': { url: 'https://www.jd.com', label: '京东' },
+  '小红书': { url: 'https://www.xiaohongshu.com', label: '小红书' },
+  '豆瓣': { url: 'https://www.douban.com', label: '豆瓣' }
+};
+
+const FAST_PC_APPS = {
+  '计算器': { alias: 'calc', label: '计算器' },
+  'calc': { alias: 'calc', label: '计算器' },
+  '截图': { alias: 'snip', label: '截图工具' },
+  '截图工具': { alias: 'snip', label: '截图工具' },
+  'snip': { alias: 'snip', label: '截图工具' },
+  '任务管理器': { alias: 'taskmgr', label: '任务管理器' },
+  'taskmgr': { alias: 'taskmgr', label: '任务管理器' },
+  '声音设置': { alias: 'sound', label: '声音设置' },
+  '音频设置': { alias: 'sound', label: '声音设置' },
+  '系统设置': { alias: 'settings', label: '系统设置' },
+  '记事本': { alias: 'notepad', label: '记事本' },
+  'notepad': { alias: 'notepad', label: '记事本' },
+  '文件资源管理器': { alias: 'explorer', label: '文件资源管理器' },
+  '资源管理器': { alias: 'explorer', label: '文件资源管理器' },
+  '此电脑': { alias: 'explorer', label: '文件资源管理器' },
+  'steam': { alias: 'steam', label: 'Steam' },
+  'vscode': { alias: 'vscode', label: 'VS Code' },
+  'edge': { alias: 'edge', label: 'Edge 浏览器' },
+  '浏览器': { alias: 'edge', label: 'Edge 浏览器' }
+};
+
 const TERMINAL_ACTIONS = new Set([
   'display-off',
   'lock-pc'
@@ -73,13 +123,14 @@ function normalizeSpeaker(raw) {
  */
 function checkActionPermission(actionName, speaker, policy) {
   const act = String(actionName || '').trim();
-  if (!OWNER_ONLY_ACTIONS.has(act)) return { allowed: true };
+  const prefixRule = OWNER_ONLY_PREFIXES.find(r => act.startsWith(r.prefix));
+  if (!OWNER_ONLY_ACTIONS.has(act) && !prefixRule) return { allowed: true };
   // 尚未录入任何声纹、或请求未携带声纹信息、或处于 identify 仅识别模式：全部放行
   if (!speaker || !speaker.provided || speaker.enrolledCount <= 0 || policy === 'identify') {
     return { allowed: true };
   }
   if (speaker.isOwner) return { allowed: true };
-  const label = ACTION_LABELS_ZH[act] || '主机安全控制';
+  const label = (prefixRule && prefixRule.label) || ACTION_LABELS_ZH[act] || '主机安全控制';
   return {
     allowed: false,
     reason: `抱歉，${label}属于主机安全控制，仅限主人声纹执行哦。`
@@ -314,6 +365,54 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
       actions: ['remind-cancel'],
       reply: r.ok ? (r.msg || '已取消对应定时提醒。') : (r.msg || '没有找到匹配的提醒。')
     };
+  }
+
+  // 10. 电脑端安全打开网页 / 站内搜索 / 白名单工具与软件 / 自定义快捷宏 —— 均受主人声纹保护
+  // 10a. 站内搜索（如「去B站搜一下周杰伦」「百度搜天气」「谷歌搜Node.js」）
+  const searchRules = [
+    { re: /(?:去|在|打开|用)?(?:b站|哔哩哔哩|bilibili)\s*(?:里|上)?(?:搜一下|搜索一下|搜一搜|搜索|搜|找一下|查一下)\s*(.+)$/i, build: q => `https://search.bilibili.com/all?keyword=${encodeURIComponent(q)}`, site: 'B 站' },
+    { re: /(?:去|在|打开|用)?(?:百度)\s*(?:里|上)?(?:搜一下|搜索一下|搜一搜|搜索|搜|一下|查一下)\s*(.+)$/i, build: q => `https://www.baidu.com/s?wd=${encodeURIComponent(q)}`, site: '百度' },
+    { re: /(?:去|在|打开|用)?(?:谷歌|google)\s*(?:里|上)?(?:搜一下|搜索一下|搜一搜|搜索|搜|查一下)\s*(.+)$/i, build: q => `https://www.google.com/search?q=${encodeURIComponent(q)}`, site: 'Google' },
+    { re: /(?:去|在|打开|用)?(?:油管|youtube)\s*(?:里|上)?(?:搜一下|搜索一下|搜一搜|搜索|搜|找一下)\s*(.+)$/i, build: q => `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`, site: 'YouTube' },
+    { re: /(?:去|在|打开|用)?(?:github)\s*(?:里|上)?(?:搜一下|搜索一下|搜一搜|搜索|搜|找一下)\s*(.+)$/i, build: q => `https://github.com/search?q=${encodeURIComponent(q)}`, site: 'GitHub' }
+  ];
+  for (const rule of searchRules) {
+    const ms = text.match(rule.re);
+    if (ms && ms[1]) {
+      const q = ms[1].replace(/[，。！？、,.!?\s]+$/g, '').trim();
+      if (q) {
+        return await runGuarded(`open-url:${rule.build(q)}`, `好的，已经在电脑上打开${rule.site}搜索「${q}」。`, '');
+      }
+    }
+  }
+
+  // 10b. 快捷截图口令
+  if (/^(?:帮我|请|给电脑|电脑)?(?:截个图|截图|截一下图|打开截图|唤起截图)$/.test(clean)) {
+    return await runGuarded('launch-app:snip', '好的，已在电脑唤起截图工具。', '');
+  }
+
+  // 10c. 触发已配置的自定义快捷宏（按按钮名称匹配）或常用安全网站/白名单系统应用
+  const mOpen = clean.match(/^(?:帮我|请|给我)?(?:在电脑上|在主机上|让电脑|电脑)?(?:打开|开一下|启动|运行|执行|触发|进入|去|唤起)(?:一下|下)?(.+)$/);
+  if (mOpen && mOpen[1]) {
+    const rawTarget = mOpen[1].trim();
+    const lowTarget = rawTarget.toLowerCase();
+
+    const st = typeof ctx.getStatus === 'function' ? ctx.getStatus() : null;
+    const customList = (st && st.uiConfig && Array.isArray(st.uiConfig.customActions)) ? st.uiConfig.customActions : [];
+    const customHit = customList.find(a => a && String(a.label || '').trim().toLowerCase() === lowTarget);
+    if (customHit) {
+      return await runGuarded(`custom-action:${customHit.id}`, (r) => r.msg || `好的，已执行快捷宏「${customHit.label}」。`, '');
+    }
+
+    const siteEntry = FAST_PC_SITES[lowTarget] || FAST_PC_SITES[rawTarget];
+    if (siteEntry) {
+      return await runGuarded(`open-url:${siteEntry.url}`, `好的，已经在电脑浏览器为你打开${siteEntry.label}。`, '');
+    }
+
+    const appEntry = FAST_PC_APPS[lowTarget] || FAST_PC_APPS[rawTarget];
+    if (appEntry) {
+      return await runGuarded(`launch-app:${appEntry.alias}`, `好的，已在电脑为你打开${appEntry.label}。`, '');
+    }
   }
 
   return null;

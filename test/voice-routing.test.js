@@ -25,6 +25,11 @@ function makeMockCtx(overrides = {}) {
     getStatus: () => ({
       weather: { city: '杭州', text: '晴朗', tempC: 22, lowC: 15, highC: 25, humidity: 50 },
       core: { pcOnline: true, pcName: 'Test-PC' },
+      uiConfig: {
+        customActions: [
+          { id: 'act-dev', label: '开发模式', type: 'webhook', target: 'http://127.0.0.1:9999/dev' }
+        ]
+      },
       host: { cpuPercent: 18, memPercent: 42, gpu: { name: 'RTX 5060', tempC: 46, utilPercent: 12 } }
     }),
     getNotifications: () => [
@@ -97,6 +102,43 @@ test('声纹分级权限：tiered 拦截访客高危动作但放行普通查询�
   const blocked = await tryFastTrack('帮我开电脑', ctx, guest, 'tiered');
   assert.equal(blocked.blocked, true);
   assert.equal(ctx.executed.length, 0);
+});
+
+test('Track 1 电脑网页启动、站内搜索、白名单工具与自定义快捷宏均受主人声纹保护', async () => {
+  const owner = normalizeSpeaker({ name: '主人', role: 'owner', score: 0.93, verified: true, enrolledCount: 1 });
+  const guest = normalizeSpeaker({ name: '访客', role: 'guest', score: 0.21, verified: false, enrolledCount: 1 });
+  const ctx = makeMockCtx();
+
+  const cases = [
+    ['打开B站', 'open-url:https://www.bilibili.com'],
+    ['帮我在电脑上打开哔哩哔哩', 'open-url:https://www.bilibili.com'],
+    ['去B站搜一下周杰伦', 'open-url:https://search.bilibili.com/all?keyword=' + encodeURIComponent('周杰伦')],
+    ['百度搜Node.js', 'open-url:https://www.baidu.com/s?wd=' + encodeURIComponent('Node.js')],
+    ['打开计算器', 'launch-app:calc'],
+    ['截个图', 'launch-app:snip'],
+    ['打开Steam', 'launch-app:steam'],
+    ['启动开发模式', 'custom-action:act-dev']
+  ];
+
+  for (const [text, expectedAction] of cases) {
+    ctx.executed.length = 0;
+    const okRes = await tryFastTrack(text, ctx, owner, 'tiered');
+    assert.ok(okRes && okRes.handled && !okRes.blocked, `主人应可触发: ${text}`);
+    assert.equal(ctx.executed[0], expectedAction, `期望执行 ${expectedAction} (${text})`);
+
+    // 非主人访客在 tiered 模式下必须被拦截
+    ctx.executed.length = 0;
+    const blockedRes = await tryFastTrack(text, ctx, guest, 'tiered');
+    assert.ok(blockedRes && blockedRes.handled && blockedRes.blocked, `访客应被拦截: ${text}`);
+    assert.equal(ctx.executed.length, 0);
+  }
+
+  // AI 回复附带的 open-url / launch-app 同样受二次硬校验拦截
+  const aiOut = '好的。[[ACTION:open-url:https://www.bilibili.com]] [[ACTION:launch-app:calc]]';
+  ctx.executed.length = 0;
+  const gRes = await executeTaggedActions(aiOut, ctx, guest, 'tiered');
+  assert.deepEqual(gRes.actions, []);
+  assert.deepEqual(gRes.blockedActions, ['open-url:https://www.bilibili.com', 'launch-app:calc']);
 });
 
 test('executeTaggedActions 解析并二次拦截 AI 附带的高危控制标签', async () => {

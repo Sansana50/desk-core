@@ -105,7 +105,7 @@ function normalizeCustomActions(arr) {
   const out = [];
   for (const raw of arr) {
     if (!raw || typeof raw !== 'object') continue;
-    const type = ['webhook', 'key', 'app', 'url'].includes(raw.type) ? raw.type : 'webhook';
+    const type = ['webhook', 'key', 'app', 'url', 'pc-url'].includes(raw.type) ? raw.type : 'webhook';
     const label = String(raw.label || '').trim().slice(0, 20);
     const target = String(raw.target || '').trim().slice(0, 300);
     if (!label || !target) continue;
