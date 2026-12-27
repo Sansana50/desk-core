@@ -67,6 +67,7 @@ const FAST_PC_APPS = {
   '此电脑': { alias: 'explorer', label: '文件资源管理器' },
   'steam': { alias: 'steam', label: 'Steam' },
   'vscode': { alias: 'vscode', label: 'VS Code' },
+  'muse': { alias: 'muse', label: 'Muse' },
   'edge': { alias: 'edge', label: 'Edge 浏览器' },
   '浏览器': { alias: 'edge', label: 'Edge 浏览器' }
 };
@@ -365,6 +366,21 @@ async function tryFastTrack(rawText, ctx, speaker, policy) {
       actions: ['remind-cancel'],
       reply: r.ok ? (r.msg || '已取消对应定时提醒。') : (r.msg || '没有找到匹配的提醒。')
     };
+  }
+
+  // 9.5 双向共享备忘写入（平板本地留存 + 自动同步至电脑 DeskMemory\memo.md 供 Muse 读取）
+  const mMemo = text.match(/^(?:帮我|请|给我)?(?:记一下|记下来|记录一下|记到备忘录|备忘录记一下|写进备忘录|写进记忆|同步给muse记一下)(?:[：:，,\s]*)?(.+)$/i);
+  if (mMemo && mMemo[1]) {
+    const memoBody = mMemo[1].replace(/[，。！？、,.!?\s]+$/g, '').trim();
+    if (memoBody.length >= 2) {
+      const r = await ctx.executeAction('memory:' + memoBody);
+      return {
+        handled: true,
+        route: 'fast-local',
+        actions: ['memory:' + memoBody],
+        reply: r.ok ? (r.reply || `好的，已记入共享记忆：${memoBody}。`) : ('记录备忘失败：' + (r.msg || '请稍后重试'))
+      };
+    }
   }
 
   // 10. 电脑端安全打开网页 / 站内搜索 / 白名单工具与软件 / 自定义快捷宏 —— 均受主人声纹保护

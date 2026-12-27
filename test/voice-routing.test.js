@@ -58,6 +58,7 @@ test('Track 1 快车道覆盖高频控制、媒体、番茄钟、推送测试与
     ['大点声', 'vol-up'],
     ['开二十分钟番茄钟', 'pomo:20'],
     ['发个推送测试', 'test-notify'],
+    ['帮我记一下明天下午交实验报告', 'memory:明天下午交实验报告'],
     ['取消拿外卖的提醒', 'remind-cancel:拿外卖']
   ];
 
@@ -117,6 +118,7 @@ test('Track 1 电脑网页启动、站内搜索、白名单工具与自定义快
     ['打开计算器', 'launch-app:calc'],
     ['截个图', 'launch-app:snip'],
     ['打开Steam', 'launch-app:steam'],
+    ['打开Muse', 'launch-app:muse'],
     ['启动开发模式', 'custom-action:act-dev']
   ];
 

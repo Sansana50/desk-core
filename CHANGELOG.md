@@ -7,6 +7,11 @@
 ## [1.3.2] - 2026-12-27
 
 ### ✨ 新增功能 (Added)
+- **与电脑 Muse 双向互联（共享生活记忆库 `DeskMemory` + Muse 动态沉淀 + 语音唤起）**：
+  - 新增 `src/life-memory.js` 与 `Desk Hub v3.7.0` 联动：自动按变更指纹增量同步电脑 `Documents\DeskMemory\*.md`（课表、习惯、备忘）并持久化缓存至平板本地，**电脑关机也能 24h 问小七课表与安排**。
+  - 支持双向离线回写队列：对小七说「帮我记一下 XXX」立即写入平板本地记忆与便签，电脑在线时秒同步回 `DeskMemory\memo.md` 供 Muse 读取，电脑关机时自动排队待开机补写。
+  - 自动沉淀最近 15 条来自 Muse 的 Windows 推送动态注入小七上下文，并新增受主人声纹保护的「打开 Muse」（`hatch:` 协议）语音快捷启动。
+  - 中枢管理弹窗新增共享记忆状态行与「🔄 立即同步」按钮，新增 `GET /api/life-memory`、`POST /api/life-memory/sync`、`POST /api/life-memory/memo` 接口。
 - **多原型离线声纹库 + 「💪 强化追加训练」+ 防漂移自进化学习 (`Desk Voice v1.3.2`)**：
   - [VoiceprintStore.kt](android-voice/app/src/main/java/com/deskcore/voice/VoiceprintStore.kt) 由单向量中心升级为 **多原型声纹库**（原始手动锚点中心 + 最多 12 条手动/强化原型 + 最多 8 条自进化原型），无损向后兼容旧版 `voiceprints.json`；采用 `0.50 × 最佳场景原型 + 0.25 × Top-2 均值 + 0.25 × 综合中心` 融合打分（骁龙 660 单次 `<0.05ms`），显著改善靠后远距、夜间轻声、早晚音色变化时的识别率。
   - 每个已录入声纹行新增 **「💪 强化」** 按钮：不覆盖旧声纹，引导补录「靠后自然 / 夜间轻声 / 干脆快语速」3 种场景，每句入库前均做锚点一致性校验（`<42%` 自动拒收防噪音污染）。

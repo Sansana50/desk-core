@@ -159,6 +159,7 @@ function buildAgentPrompt(userText, ctx, speaker, policy) {
     : '无';
   const customList = (st.uiConfig && Array.isArray(st.uiConfig.customActions)) ? st.uiConfig.customActions : [];
   const customStr = customList.length ? customList.map(a => a.label).filter(Boolean).join(' / ') : '无';
+  const lifeMemoryBlock = typeof ctx.getLifeMemoryPrompt === 'function' ? String(ctx.getLifeMemoryPrompt() || '').trim() : '';
 
   let speakerLine = '- 当前说话人：未启用声纹或文字输入';
   let guardLine = '';
@@ -189,9 +190,10 @@ function buildAgentPrompt(userText, ctx, speaker, policy) {
     `- 待触发定时提醒：${remStr}`,
     `- 已配置快捷宏：${customStr}`,
     `- 最近通知：${notifies}`,
-    '【可执行设备控制标签】如用户要求控制设备、在电脑打开网页/搜索/白名单软件、设置或取消定时提醒、发推送或记便签，请在回复末尾附带对应标签（可多个），系统会自动执行：',
-    '[[ACTION:wol]] 唤醒台式机 | [[ACTION:open-url:https://...]] 在电脑默认浏览器打开指定http/https网址或搜索页 | [[ACTION:launch-app:别名]] 在电脑启动白名单工具或软件(calc/snip/taskmgr/sound/settings/notepad/explorer/steam/vscode/edge或自定义快捷宏名) | [[ACTION:media-next]] 下一首 | [[ACTION:media-prev]] 上一首 | [[ACTION:media-pause]] 暂停音乐 | [[ACTION:media-resume]] 继续播放 | [[ACTION:vol-up]] 增大音量 | [[ACTION:vol-down]] 减小音量 | [[ACTION:vol-mute]] 静音 | [[ACTION:display-off]] 主机息屏 | [[ACTION:lock-pc]] 锁定主机 | [[ACTION:spacedesk-toggle]] 开关副屏 | [[ACTION:pomo:25]] 开启番茄钟(分钟) | [[ACTION:remind:+15m|提醒内容]] 相对时间定时提醒(+30s/+15m/+2h) | [[ACTION:remind:22:30|提醒内容]] 指定时刻提醒(HH:MM或YYYY-MM-DD HH:MM) | [[ACTION:remind-cancel:关键词或all]] 取消提醒 | [[ACTION:test-notify]] 发送测试推送卡片 | [[ACTION:notify:标题|内容]] 发送自定义通知 | [[ACTION:note:内容]] 记录本地便签 | [[ACTION:clear-notify]] 清空通知'
+    '【可执行设备控制标签】如用户要求控制设备、在电脑打开网页/搜索/白名单软件、设置或取消定时提醒、发推送或记长期生活备忘，请在回复末尾附带对应标签（可多个），系统会自动执行：',
+    '[[ACTION:wol]] 唤醒台式机 | [[ACTION:open-url:https://...]] 在电脑默认浏览器打开指定http/https网址或搜索页 | [[ACTION:launch-app:别名]] 在电脑启动白名单工具或软件(calc/snip/taskmgr/sound/settings/notepad/explorer/steam/vscode/muse/edge或自定义快捷宏名) | [[ACTION:media-next]] 下一首 | [[ACTION:media-prev]] 上一首 | [[ACTION:media-pause]] 暂停音乐 | [[ACTION:media-resume]] 继续播放 | [[ACTION:vol-up]] 增大音量 | [[ACTION:vol-down]] 减小音量 | [[ACTION:vol-mute]] 静音 | [[ACTION:display-off]] 主机息屏 | [[ACTION:lock-pc]] 锁定主机 | [[ACTION:spacedesk-toggle]] 开关副屏 | [[ACTION:pomo:25]] 开启番茄钟(分钟) | [[ACTION:remind:+15m|提醒内容]] 相对时间定时提醒(+30s/+15m/+2h) | [[ACTION:remind:22:30|提醒内容]] 指定时刻提醒(HH:MM或YYYY-MM-DD HH:MM) | [[ACTION:remind-cancel:关键词或all]] 取消提醒 | [[ACTION:test-notify]] 发送测试推送卡片 | [[ACTION:notify:标题|内容]] 发送自定义通知 | [[ACTION:memory:内容]] 写入与电脑Muse双向共享的生活备忘(memo.md) | [[ACTION:note:内容]] 记录本地便签并同步至共享备忘 | [[ACTION:clear-notify]] 清空通知'
   ];
+  if (lifeMemoryBlock) systemLines.push('', lifeMemoryBlock);
   if (guardLine) systemLines.push(guardLine);
 
   const history = getActiveHistory(ctx.memoryEnabled !== false);

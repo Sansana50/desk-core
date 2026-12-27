@@ -9,6 +9,8 @@ function createPcDockController({
   getAiRouterConfig,
   fetchJson,
   onPcNotifications,
+  onPcMemoryMeta,
+  onPcOnline,
   nowFn = () => Date.now()
 }) {
   const pcState = {
@@ -23,6 +25,7 @@ function createPcDockController({
   };
 
   let lastPcNotifyId = '';
+  let lastPcMemoryVer = '';
   let pcPollTimer = null;
 
   function getPcHeaders() {
@@ -101,6 +104,18 @@ function createPcDockController({
             }
           } catch (_) {}
         }
+
+        // 同步共享生活记忆目录（仅当 PC 首次上线或文件指纹发生变化时拉取）
+        const memMeta = data.memoryMeta && typeof data.memoryMeta === 'object' ? data.memoryMeta : null;
+        const memVer = memMeta && memMeta.version ? String(memMeta.version) : '';
+        if (wasOffline && typeof onPcOnline === 'function') {
+          Promise.resolve(onPcOnline(memMeta)).catch(() => {});
+        } else if (memMeta && memMeta.exists && memVer !== lastPcMemoryVer && typeof onPcMemoryMeta === 'function') {
+          lastPcMemoryVer = memVer;
+          Promise.resolve(onPcMemoryMeta(memMeta)).catch(() => {});
+        }
+        if (memVer) lastPcMemoryVer = memVer;
+
         probePcAiService();
         return;
       }

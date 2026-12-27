@@ -237,7 +237,34 @@
     if (el('cmVoiceEndpoint')) {
       el('cmVoiceEndpoint').textContent = `http://${edge.lanIp || '127.0.0.1'}:${edge.port || 8890}/api/voice/state`;
     }
+    if (el('coreLifeMemDesc')) {
+      const lm = core.lifeMemory;
+      if (lm && (lm.fileCount > 0 || lm.museCount > 0)) {
+        const names = (lm.files || []).map(f => f.name).join('、') || '暂无文件';
+        const pend = lm.pendingCount > 0 ? ` · 待回写 ${lm.pendingCount} 条` : '';
+        const museTxt = lm.museCount > 0 ? ` · Muse 动态 ${lm.museCount} 条` : '';
+        el('coreLifeMemDesc').textContent = `已缓存 ${lm.fileCount} 份记忆（${names}）${museTxt}${pend}`;
+      } else {
+        el('coreLifeMemDesc').textContent = '在电脑 Documents\\DeskMemory 写入课表/备忘后自动同步（24h 离线可读）';
+      }
+    }
   }
+
+  window.syncLifeMemoryNow = async function () {
+    const btn = el('btnSyncLifeMem');
+    if (btn) btn.textContent = '⏳ 同步中…';
+    try {
+      const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
+      const res = await fetcher('./api/life-memory/sync', { method: 'POST' });
+      const d = await res.json();
+      if (typeof showToast === 'function') showToast(d.msg || (d.ok ? '共享记忆同步完成' : '同步失败'));
+      if (typeof pollStatus === 'function') setTimeout(pollStatus, 200);
+    } catch (_) {
+      if (typeof showToast === 'function') showToast('同步共享记忆失败');
+    } finally {
+      if (btn) btn.textContent = '🔄 立即同步';
+    }
+  };
 
   // 主状态钩子：由 app.js 的 renderStatusPayload() 每次轮询后调用
   window.onCoreStatusUpdate = function (d) {

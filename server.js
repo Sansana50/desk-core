@@ -39,8 +39,9 @@ const {
 const { createReminderStore, parseReminderActionSpec } = require('./src/reminders');
 const { createVoiceDuckController } = require('./src/voice-duck');
 const { createPcDockController } = require('./src/pc-dock');
+const { createLifeMemoryStore } = require('./src/life-memory');
 
-const CORE_VERSION = '1.3.1';
+const CORE_VERSION = '1.3.2';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_DIR = path.join(__dirname, 'data');
@@ -50,6 +51,8 @@ const NOTES_FILE = path.join(DATA_DIR, 'notes.json');
 const WEATHER_CACHE_FILE = path.join(DATA_DIR, 'weather_cache.json');
 const SENSORS_FILE = path.join(DATA_DIR, 'sensors.json');
 const REMINDERS_FILE = path.join(DATA_DIR, 'reminders.json');
+const LIFE_MEMORY_FILE = path.join(DATA_DIR, 'life-memory.json');
+const MUSE_FEED_FILE = path.join(DATA_DIR, 'muse-feed.json');
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -191,12 +194,58 @@ function getSensorsSummary() {
   return { primary, list };
 }
 
-// ==================== PC 无线算力坞 & 媒体暂避控制器 ====================
+// ==================== 24h 共享生活记忆库（Muse ⇄ Desk Core）& PC 无线算力坞 ====================
+const lifeMemory = createLifeMemoryStore({
+  filePath: LIFE_MEMORY_FILE,
+  museFeedPath: MUSE_FEED_FILE
+});
+
+let syncingLifeMemory = false;
+async function syncLifeMemoryWithPc() {
+  if (syncingLifeMemory || !pcState.online) return { ok: false, offline: !pcState.online };
+  syncingLifeMemory = true;
+  try {
+    // 1) 先把平板离线期间积攒的备忘补写回 PC Documents\DeskMemory\memo.md
+    await lifeMemory.flushPendingToPc(async (item) => {
+      return await pcDock.proxyPcJson('/api/memory/append', 'POST', { file: item.file, text: item.text }, 3500);
+    });
+    // 2) 拉取 PC 最新 DeskMemory/*.md 快照缓存在平板本地
+    const snap = await pcDock.proxyPcJson('/api/memory', 'GET', null, 3500);
+    if (snap && snap.ok) {
+      lifeMemory.applyPcSnapshot(snap);
+      return { ok: true, summary: lifeMemory.getSummary() };
+    }
+    return { ok: false, msg: (snap && snap.msg) || '拉取共享记忆失败' };
+  } finally {
+    syncingLifeMemory = false;
+  }
+}
+
+async function appendSharedLifeMemo(rawText, file = 'memo.md') {
+  const localRes = lifeMemory.appendMemoLocalAndQueue(rawText, file);
+  if (!localRes.ok) return localRes;
+  if (pcState.online) {
+    const fl = await lifeMemory.flushPendingToPc(async (item) => {
+      return await pcDock.proxyPcJson('/api/memory/append', 'POST', { file: item.file, text: item.text }, 3500);
+    });
+    if (fl.flushed > 0) {
+      syncLifeMemoryWithPc().catch(() => {});
+      return { ok: true, synced: true, msg: '已写入平板记忆并同步到电脑 DeskMemory', reply: `好的，已记入共享记忆并同步给电脑 Muse：${localRes.entry.text}。` };
+    }
+  }
+  return { ok: true, synced: false, msg: '已写入平板本地记忆（电脑开机后自动同步给 Muse）', reply: `好的，已先记在平板记忆里，等电脑上线会自动同步给 Muse：${localRes.entry.text}。` };
+}
+
 const pcDock = createPcDockController({
   getPcNodeConfig: () => appConfig.pcNode,
   getAiRouterConfig: () => appConfig.aiRouter,
   fetchJson: fetchJsonWithTimeout,
-  onPcNotifications: (items) => { pcNotifications = items; }
+  onPcNotifications: (items) => {
+    pcNotifications = items;
+    lifeMemory.ingestNotifications(items);
+  },
+  onPcOnline: () => syncLifeMemoryWithPc(),
+  onPcMemoryMeta: () => syncLifeMemoryWithPc()
 });
 const pcState = pcDock.state;
 
@@ -547,6 +596,7 @@ function buildUnifiedStatus() {
       voice: voiceState,
       voicePrefs: normalizeVoicePrefs(appConfig.voice),
       memory: assistant.getMemoryStats(),
+      lifeMemory: lifeMemory.getSummary(),
       reminders: reminders.getActive().slice(0, 12),
       pcMediaDucked: voiceDuck.isActive(),
       uiCommand: latestUiCommand
@@ -807,6 +857,22 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, await voiceDuck.end((body && body.reason) || 'voice-done'));
   }
 
+  // 24h 共享生活记忆库（Muse ⇄ Desk Core）查看、手动同步与写入
+  if (urlPath === '/api/life-memory' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, ...lifeMemory.getFullData() });
+  }
+  if (urlPath === '/api/life-memory/sync' && req.method === 'POST') {
+    if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
+    const r = await syncLifeMemoryWithPc();
+    return sendJson(res, r.ok ? 200 : 503, r.ok ? { ...r, msg: `已同步 ${r.summary.fileCount} 份共享记忆文件` } : { ok: false, msg: r.offline ? '主机当前离线，平板继续使用本地缓存记忆' : (r.msg || '同步失败') });
+  }
+  if (urlPath === '/api/life-memory/memo' && req.method === 'POST') {
+    if (!isRequestAuthorized(req, parsedUrl)) return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效' });
+    const body = await readJsonBody(req);
+    const r = await appendSharedLifeMemo(body.text || '', body.file || 'memo.md');
+    return sendJson(res, r.ok ? 200 : 400, r);
+  }
+
   // 24h 定时提醒 / 闹钟接口
   if (urlPath === '/api/reminders' && req.method === 'GET') {
     return sendJson(res, 200, { ok: true, items: reminders.getActive() });
@@ -998,6 +1064,7 @@ const server = http.createServer(async (req, res) => {
       getStatus: () => buildUnifiedStatus(),
       getNotifications: () => getMergedNotifications(),
       getReminders: () => reminders.getActive(),
+      getLifeMemoryPrompt: () => lifeMemory.buildPromptContext(),
       getAiConfig: () => appConfig.aiRouter,
       getPcComputeInfo: () => ({
         pcOnline: pcState.online,
@@ -1076,6 +1143,14 @@ const server = http.createServer(async (req, res) => {
           });
           return { ok: true, msg: '已发送自定义通知', item };
         }
+        if (a.startsWith('memory:')) {
+          const memoLine = a.slice(7).trim();
+          if (!memoLine) return { ok: false, msg: '备忘内容为空' };
+          const prev = readNotes();
+          const tsStr = new Date().toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+          writeNotes(prev.text ? `${prev.text.trimEnd()}\n[${tsStr}] ${memoLine}` : `[${tsStr}] ${memoLine}`);
+          return await appendSharedLifeMemo(memoLine, 'memo.md');
+        }
         if (a.startsWith('note:')) {
           const noteLine = a.slice(5).trim();
           if (noteLine) {
@@ -1083,7 +1158,8 @@ const server = http.createServer(async (req, res) => {
             const tsStr = new Date().toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
             const nextText = prev.text ? `${prev.text.trimEnd()}\n[${tsStr}] ${noteLine}` : `[${tsStr}] ${noteLine}`;
             writeNotes(nextText);
-            return { ok: true, msg: '已追加到本地便签' };
+            await appendSharedLifeMemo(noteLine, 'memo.md');
+            return { ok: true, msg: '已追加到本地便签并同步共享记忆' };
           }
           return { ok: false, msg: '便签内容为空' };
         }

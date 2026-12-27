@@ -587,7 +587,15 @@
               <input class="city-input" id="cfgSunshinePort" type="number" min="1" max="65535" placeholder="47990" />
             </div>
           </div>
-          <div class="set-field" style="margin-top:0.5rem;">
+          <div class="set-field" style="margin-top:0.4375rem;">
+          <label>📚 与电脑 Muse 共享生活记忆 (DeskMemory · 电脑关机 24h 本地可读)</label>
+          <div class="city-form" style="margin-top:0.2rem;align-items:center;">
+            <div class="setting-desc" id="coreLifeMemDesc" style="flex:1;margin:0;">等待首次同步 Documents\DeskMemory…</div>
+            <button class="mini-btn cyan" type="button" id="btnSyncLifeMem" onclick="syncLifeMemoryNow()">🔄 立即同步</button>
+          </div>
+        </div>
+
+        <div class="set-field" style="margin-top:0.5rem;">
             <label for="cfgQuickCities" data-i18n="lblQuickCities">快捷切换城市（逗号分隔）</label>
             <input class="city-input" id="cfgQuickCities" type="text" placeholder="北京, 上海, 广州, 深圳, 杭州, 成都" />
           </div>
@@ -938,6 +946,14 @@
               <option value="0">关闭（每次单轮独立回答）</option>
             </select>
             <button class="mini-btn" type="button" id="btnClearMemory" onclick="clearVoiceMemory()">🧹 清空记忆</button>
+          </div>
+        </div>
+
+        <div class="set-field" style="margin-top:0.4375rem;">
+          <label>📚 与电脑 Muse 共享生活记忆 (DeskMemory · 电脑关机 24h 本地可读)</label>
+          <div class="city-form" style="margin-top:0.2rem;align-items:center;">
+            <div class="setting-desc" id="coreLifeMemDesc" style="flex:1;margin:0;">等待首次同步 Documents\DeskMemory…</div>
+            <button class="mini-btn cyan" type="button" id="btnSyncLifeMem" onclick="syncLifeMemoryNow()">🔄 立即同步</button>
           </div>
         </div>
 
