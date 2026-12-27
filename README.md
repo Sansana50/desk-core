@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.2-0ea5e9?style=flat-square" alt="Version v1.3.2" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.3-0ea5e9?style=flat-square" alt="Version v1.3.3" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/Android-Desk%20Voice%20(Sherpa--ONNX)-6366f1?style=flat-square" alt="Android Desk Voice" />
@@ -104,7 +104,7 @@ node server.js
 
 ```powershell
 cd android-voice
-# 若需代理可加 -Proxy http://127.0.0.1:7899
+# 若需代理可加 -Proxy http://127.0.0.1:7890
 powershell -ExecutionPolicy Bypass -File .\fetch-models.ps1
 .\gradlew.bat :app:assembleRelease
 adb install -r .\app\build\outputs\apk\release\app-release.apk
