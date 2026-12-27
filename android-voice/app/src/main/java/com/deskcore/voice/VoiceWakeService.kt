@@ -247,6 +247,8 @@ class VoiceWakeService : Service() {
     private val duckExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     @Volatile
     private var activeSseConn: HttpURLConnection? = null
+    @Volatile
+    private var activeTurnCancelSeq: Int = -1
     private var engine: VoiceEngine? = null
     private var keywordConverter: PinyinKeywordConverter? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -541,6 +543,37 @@ class VoiceWakeService : Service() {
         }
     }
 
+    private fun fetchCancelSeq(): Int {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("${getCoreUrl()}/api/voice/cancel-seq").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 300
+                readTimeout = 400
+            }
+            if (conn.responseCode in 200..299) {
+                val txt = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                JSONObject(txt).optInt("seq", -1)
+            } else -1
+        } catch (_: Exception) {
+            -1
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    private fun isCanceledAgainstTurn(baseCancelSeq: Int): Boolean {
+        if (interruptRequested.get()) return true
+        if (baseCancelSeq >= 0) {
+            val cur = fetchCancelSeq()
+            if (cur > baseCancelSeq) {
+                triggerInterrupt("桌面浮窗退出按钮", notifyCore = false)
+                return true
+            }
+        }
+        return false
+    }
+
     private fun triggerInterrupt(source: String, notifyCore: Boolean) {
         interruptRequested.set(true)
         enrollCancel.set(true)
@@ -549,6 +582,7 @@ class VoiceWakeService : Service() {
             try { c.disconnect() } catch (_: Exception) {}
         }
         activeHttpConns.clear()
+        Log.i(TAG, "Interrupt triggered (source=$source, notifyCore=$notifyCore)")
         addLog("⏹ 已打断当前语音交互（来源：$source）")
         val cnt = VoiceprintStore.loadAll(this).size
         if (running) {
@@ -571,11 +605,15 @@ class VoiceWakeService : Service() {
                     conn = (URL("${getCoreUrl()}/api/voice/stream").openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 4000
-                        readTimeout = 0
+                        // 服务端每 15s 发送心跳 ping，设置 35s 读超时确保中枢重启或僵死连接能自动重连
+                        readTimeout = 35000
                         setRequestProperty("Accept", "text/event-stream")
+                        setRequestProperty("Accept-Encoding", "identity")
+                        setRequestProperty("Cache-Control", "no-cache")
                     }
                     activeSseConn = conn
                     if (conn.responseCode in 200..299) {
+                        Log.i(TAG, "Cancel/Reminder SSE connected to ${getCoreUrl()}")
                         BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
                             var currentEvent = ""
                             while (loopActive.get()) {
@@ -586,7 +624,8 @@ class VoiceWakeService : Service() {
                                     trimmed.startsWith("event:") -> {
                                         currentEvent = trimmed.removePrefix("event:").trim()
                                         if (currentEvent == "cancel") {
-                                            triggerInterrupt("桌面浮窗停止按钮", notifyCore = false)
+                                            Log.i(TAG, "SSE received cancel event")
+                                            triggerInterrupt("桌面浮窗退出按钮", notifyCore = false)
                                         }
                                     }
                                     trimmed.startsWith("data:") -> {
@@ -605,13 +644,14 @@ class VoiceWakeService : Service() {
                             }
                         }
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.w(TAG, "SSE watcher reconnecting: ${e.message}")
                 } finally {
                     try { conn?.disconnect() } catch (_: Exception) {}
                     if (activeSseConn === conn) activeSseConn = null
                 }
                 if (loopActive.get()) {
-                    try { Thread.sleep(3000L) } catch (_: Exception) {}
+                    try { Thread.sleep(1500L) } catch (_: Exception) {}
                 }
             }
         }, "DeskVoiceCancelSse").apply {
@@ -865,6 +905,12 @@ class VoiceWakeService : Service() {
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
             if (conn.responseCode in 200..299) {
+                val hdrSeq = conn.getHeaderField("X-Voice-Cancel-Seq")?.toIntOrNull()
+                val baseSeq = activeTurnCancelSeq
+                if (hdrSeq != null && baseSeq >= 0 && hdrSeq > baseSeq) {
+                    triggerInterrupt("桌面浮窗退出按钮(TTS头)", notifyCore = false)
+                    return null
+                }
                 val baos = ByteArrayOutputStream(32768)
                 conn.inputStream.use { inp ->
                     val buf = ByteArray(8192)
@@ -1094,6 +1140,8 @@ class VoiceWakeService : Service() {
 
                         val policy = syncPolicyFromCore()
                         syncVoicePrefsFromCore()
+                        val turnBaseCancelSeq = fetchCancelSeq()
+                        activeTurnCancelSeq = turnBaseCancelSeq
                         val enrolledList = VoiceprintStore.loadAll(this)
                         val vpThreshold = getVpThreshold()
                         val pureListen = getPureListenEnabled() && eng.speakerReady && enrolledList.isNotEmpty()
@@ -1127,9 +1175,12 @@ class VoiceWakeService : Service() {
                                     // 等待扬声器提示音余振散尽，防止回声误触发 VAD 导致“还没说话就结束”
                                     try { Thread.sleep(160L) } catch (_: Exception) {}
                                 } else {
-                                    // 播报结束后留 260ms 让扬声器余振散尽，再轻启追问窗口
-                                    try { Thread.sleep(260L) } catch (_: Exception) {}
-                                    if (interruptRequested.get()) break
+                                    // 播报结束后留 180ms 让扬声器余振散尽，并再次确认未被取消后再启追问窗口
+                                    try { Thread.sleep(180L) } catch (_: Exception) {}
+                                    if (isCanceledAgainstTurn(turnBaseCancelSeq)) {
+                                        postVoiceState("idle", activeWakeLabel, "", "", null)
+                                        break
+                                    }
                                     addLog("💬 开启免唤醒追问窗口（${followSec}秒内可直接继续说）")
                                     updateState("💬 可直接追问（${followSec}s）...")
                                     postVoiceState("listening", activeWakeLabel, "可直接继续说话（${followSec}秒无声自动退回）…", "", lastSpeakerMatch)
@@ -1138,7 +1189,7 @@ class VoiceWakeService : Service() {
                                     try { Thread.sleep(110L) } catch (_: Exception) {}
                                 }
 
-                                if (interruptRequested.get()) {
+                                if (isCanceledAgainstTurn(turnBaseCancelSeq)) {
                                     postVoiceState("idle", activeWakeLabel, "", "", null)
                                     break
                                 }
@@ -1292,15 +1343,17 @@ class VoiceWakeService : Service() {
                                     wakeWord = activeWakeLabel,
                                     speaker = matchResult,
                                     eng = eng,
-                                    keepHudForFollowUp = getFollowUpEnabled() && (turnIdx < maxFollowUpTurns)
+                                    keepHudForFollowUp = getFollowUpEnabled() && (turnIdx < maxFollowUpTurns),
+                                    baseCancelSeq = turnBaseCancelSeq
                                 )
-                                if (!outcome.spokeReply || !outcome.followUpEligible || !getFollowUpEnabled() || interruptRequested.get() || turnIdx >= maxFollowUpTurns) {
+                                if (!outcome.spokeReply || !outcome.followUpEligible || !getFollowUpEnabled() || isCanceledAgainstTurn(turnBaseCancelSeq) || turnIdx >= maxFollowUpTurns) {
                                     postVoiceState("idle", activeWakeLabel, "", "", null)
                                     break
                                 }
                                 turnIdx++
                             }
                         } finally {
+                            activeTurnCancelSeq = -1
                             if (autoDuckOn) {
                                 duckExecutor.execute { postVoiceDuck("end") }
                             }
@@ -2000,11 +2053,14 @@ class VoiceWakeService : Service() {
         wakeWord: String,
         speaker: VoiceprintStore.MatchResult?,
         eng: VoiceEngine?,
-        keepHudForFollowUp: Boolean = false
+        keepHudForFollowUp: Boolean = false,
+        baseCancelSeq: Int = -1
     ): TurnOutcome {
         syncTtsFromCore()
         val res = postAssistantCommand(transcript, wakeWord, speaker)
-        if (interruptRequested.get()) {
+        val cmdSeq = res.optInt("cancelSeq", -1)
+        if (interruptRequested.get() || (baseCancelSeq >= 0 && cmdSeq > baseCancelSeq)) {
+            if (!interruptRequested.get()) triggerInterrupt("桌面浮窗退出按钮", notifyCore = false)
             postVoiceState("idle", wakeWord, "", "", null)
             return TurnOutcome(spokeReply = false, followUpEligible = false)
         }
@@ -2024,11 +2080,44 @@ class VoiceWakeService : Service() {
             val memTag = if (memTurns > 1) " · 记忆${memTurns}轮" else ""
             addLog("🤖 [$route$memTag] $reply")
             updateState("🔊 播报中（${getTtsLabelShort()}）：$reply")
-            speakSmart(reply, eng)
-            if (!interruptRequested.get() && !(keepHudForFollowUp && followUpOk)) {
-                val endWait = System.currentTimeMillis() + 1000L
+
+            // 播报期间开启 200ms 轻量取消序号校对（待机 0 开销），即使 SSE 瞬断也能 <=200ms 掐断播报并阻止追问
+            val cancelPollActive = AtomicBoolean(true)
+            val seqToWatch = if (baseCancelSeq >= 0) baseCancelSeq else cmdSeq
+            val cancelPoller = if (seqToWatch >= 0) {
+                Thread({
+                    while (cancelPollActive.get() && loopActive.get() && !interruptRequested.get()) {
+                        try { Thread.sleep(200L) } catch (_: Exception) { break }
+                        if (!cancelPollActive.get() || interruptRequested.get()) break
+                        val cur = fetchCancelSeq()
+                        if (cur > seqToWatch) {
+                            triggerInterrupt("桌面浮窗退出按钮(实时校对)", notifyCore = false)
+                            break
+                        }
+                    }
+                }, "DeskVoiceCancelGuard").apply {
+                    isDaemon = true
+                    start()
+                }
+            } else null
+
+            try {
+                speakSmart(reply, eng)
+            } finally {
+                cancelPollActive.set(false)
+                try { cancelPoller?.interrupt() } catch (_: Exception) {}
+            }
+
+            if (isCanceledAgainstTurn(seqToWatch)) {
+                postVoiceState("idle", wakeWord, "", "", null)
+                return TurnOutcome(spokeReply = false, followUpEligible = false)
+            }
+
+            if (!(keepHudForFollowUp && followUpOk)) {
+                // 语音播报真实结束后 120ms 立即同步收起浮窗，消除“话音已落窗口还挂着”的割裂感
+                val endWait = System.currentTimeMillis() + 120L
                 while (System.currentTimeMillis() < endWait && !interruptRequested.get()) {
-                    try { Thread.sleep(60L) } catch (_: Exception) {}
+                    try { Thread.sleep(30L) } catch (_: Exception) {}
                 }
                 postVoiceState("idle", wakeWord, "", "", null)
             }

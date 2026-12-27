@@ -1,6 +1,6 @@
 {
   "name": "desk-core",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "Standalone 24/7 Edge Hub Shell + Offline Dual-Engine Voice Wake, Multi-Prototype Self-Evolving Voiceprint, Shared DeskMemory (Muse Sync), Pipelined 24kHz Neural TTS, Scheduled Voice Reminders & 60 FPS GPU Animations.",
   "main": "server.js",
   "scripts": {

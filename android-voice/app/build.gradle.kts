@@ -11,8 +11,8 @@ android {
         applicationId = "com.deskcore.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "1.3.2"
+        versionCode = 7
+        versionName = "1.3.3"
 
         ndk {
             abiFilters += "arm64-v8a"

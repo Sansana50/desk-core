@@ -15,6 +15,8 @@
   let seenReminderIds = new Set();
   let remindersFirstRender = true;
   let lastRemindersSig = '';
+  let localCancelGuardUntil = 0;
+  let localCancelTs = 0;
 
   function el(id) { return document.getElementById(id); }
 
@@ -25,12 +27,19 @@
     node.classList.add('voice-txt-pop');
   }
 
-  function renderVoiceHud(voice, compute) {
+  function renderVoiceHud(voice, compute, fromPoll) {
     const hud = el('voiceHud');
     const aura = el('voiceAura');
     const fuBar = el('voiceFuBar');
     if (!hud) return;
     const st = (voice && voice.state) || 'idle';
+    // 防止用户刚点「退出」后，在途的旧 /api/status 轮询把旧状态重新顶出来
+    if (fromPoll && st !== 'idle') {
+      const updAt = Number((voice && voice.updatedAt) || 0);
+      if (Date.now() < localCancelGuardUntil && (!updAt || updAt <= localCancelTs + 400)) {
+        return;
+      }
+    }
     const allStates = ['state-listening', 'state-thinking', 'state-speaking', 'state-followup', 'state-reminder'];
     if (st === 'idle') {
       hud.classList.remove('show', ...allStates);
@@ -312,7 +321,7 @@
     }
 
     // 语音浮窗 + 中枢弹窗同步 + 定时提醒列表 + 语音触发的本机 UI 指令（如启动番茄钟）
-    renderVoiceHud(core.voice, core.compute);
+    renderVoiceHud(core.voice, core.compute, true);
     renderCoreModal(core);
     renderRemindersList(core.reminders || []);
     if (el('btnClearMemory') && core.memory) {
@@ -747,17 +756,33 @@
     }
   };
 
-  window.cancelVoiceAssistant = async function () {
-    // 先本地秒收起动效，零等待手感
-    renderVoiceHud({ state: 'idle' }, latestCore && latestCore.compute);
+  window.cancelVoiceAssistant = async function (evt) {
+    if (evt && typeof evt.stopPropagation === 'function') evt.stopPropagation();
+    // 标记 3.2 秒防回弹保护窗，阻止在途旧轮询把刚关掉的浮窗再弹回来
+    localCancelTs = Date.now();
+    localCancelGuardUntil = localCancelTs + 3200;
+    renderVoiceHud({ state: 'idle' }, latestCore && latestCore.compute, false);
+    const bodyStr = JSON.stringify({ reason: 'ui-stop' });
     try {
       const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
-      await fetcher('./api/voice/cancel', {
+      const r = await fetcher('./api/voice/cancel', {
         method: 'POST',
+        keepalive: true,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reason: 'ui-stop' })
+        body: bodyStr
       });
-    } catch (_) {}
+      if (!r || !r.ok) throw new Error('cancel http failed');
+    } catch (_) {
+      // 若首次请求异常，快速补发一次保证取消信号抵达服务端
+      try {
+        await fetch('./api/voice/cancel', {
+          method: 'POST',
+          keepalive: true,
+          headers: { 'Content-Type': 'application/json' },
+          body: bodyStr
+        });
+      } catch (_) {}
+    }
   };
 
   document.addEventListener('keydown', function (ev) {
@@ -830,9 +855,14 @@
         try {
           const data = JSON.parse(ev.data || '{}');
           if (data && data.voice) {
-            renderVoiceHud(data.voice, data.compute || (latestCore && latestCore.compute));
+            renderVoiceHud(data.voice, data.compute || (latestCore && latestCore.compute), false);
           }
         } catch (_) {}
+      });
+      es.addEventListener('cancel', function () {
+        localCancelTs = Date.now();
+        localCancelGuardUntil = localCancelTs + 2600;
+        renderVoiceHud({ state: 'idle' }, latestCore && latestCore.compute, false);
       });
       es.addEventListener('reminder', function (ev) {
         try {

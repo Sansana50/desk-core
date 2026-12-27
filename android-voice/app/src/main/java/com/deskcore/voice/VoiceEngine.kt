@@ -74,6 +74,7 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
     @Volatile
     private var cancelSpeech = false
     private val mp3SlotCounter = AtomicInteger(0)
+    private val playbackLock = Any()
 
     @Volatile
     private var activeTrack: AudioTrack? = null
@@ -81,30 +82,37 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
     @Volatile
     private var activeMediaPlayer: MediaPlayer? = null
 
+    @Volatile
+    private var activePlaybackLatch: CountDownLatch? = null
+
     fun resetSpeechCancel() {
         cancelSpeech = false
     }
 
     /**
-     * 立即打断当前语音合成或正在播放的 AudioTrack / MediaPlayer（<30ms 内静音退场）
+     * 立即打断当前语音合成或正在播放的 AudioTrack / MediaPlayer（<20ms 内静音退场并唤醒等待锁）
      */
     fun stopSpeaking() {
         cancelSpeech = true
-        val mp = activeMediaPlayer
-        if (mp != null) {
-            try {
-                if (mp.isPlaying) mp.stop()
-            } catch (_: Exception) {}
-        }
-        val t = activeTrack
-        if (t != null) {
-            try {
-                if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    t.pause()
-                    t.flush()
-                    t.stop()
-                }
-            } catch (_: Exception) {}
+        synchronized(playbackLock) {
+            val mp = activeMediaPlayer
+            if (mp != null) {
+                try { mp.setVolume(0f, 0f) } catch (_: Exception) {}
+                try { if (mp.isPlaying) mp.pause() } catch (_: Exception) {}
+                try { mp.stop() } catch (_: Exception) {}
+            }
+            try { activePlaybackLatch?.countDown() } catch (_: Exception) {}
+            val t = activeTrack
+            if (t != null) {
+                try { t.setVolume(0f) } catch (_: Exception) {}
+                try {
+                    if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        t.pause()
+                        t.flush()
+                        t.stop()
+                    }
+                } catch (_: Exception) {}
+            }
         }
     }
 
@@ -492,10 +500,10 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
         val slot = mp3SlotCounter.getAndIncrement() and 1
         val cacheFile = File(filesDir, "tts_edge_play_$slot.mp3")
         var mp: MediaPlayer? = null
+        val latch = CountDownLatch(1)
         return try {
             cacheFile.writeBytes(mp3Bytes)
             if (cancelSpeech) return true
-            val latch = CountDownLatch(1)
             mp = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -511,23 +519,35 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
                 }
                 prepare()
             }
-            activeMediaPlayer = mp
-            if (cancelSpeech) return true
-            mp.start()
+            val started = synchronized(playbackLock) {
+                if (cancelSpeech) {
+                    false
+                } else {
+                    activeMediaPlayer = mp
+                    activePlaybackLatch = latch
+                    mp.start()
+                    true
+                }
+            }
+            if (!started) return true
             val maxWaitMs = (mp.duration.coerceIn(500, 60000) + 1200).toLong()
             val deadline = System.currentTimeMillis() + maxWaitMs
             while (!cancelSpeech && System.currentTimeMillis() < deadline) {
-                if (latch.await(45L, TimeUnit.MILLISECONDS)) break
+                if (latch.await(35L, TimeUnit.MILLISECONDS)) break
             }
-            try {
-                if (mp.isPlaying) mp.stop()
-            } catch (_: Exception) {}
+            synchronized(playbackLock) {
+                try { mp.setVolume(0f, 0f) } catch (_: Exception) {}
+                try { if (mp.isPlaying) mp.stop() } catch (_: Exception) {}
+            }
             true
         } catch (e: Exception) {
             Log.e(TAG, "MP3 speak error: ${e.message}", e)
             false
         } finally {
-            if (activeMediaPlayer === mp) activeMediaPlayer = null
+            synchronized(playbackLock) {
+                if (activeMediaPlayer === mp) activeMediaPlayer = null
+                if (activePlaybackLatch === latch) activePlaybackLatch = null
+            }
             try { mp?.release() } catch (_: Exception) {}
         }
     }

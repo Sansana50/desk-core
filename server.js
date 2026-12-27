@@ -41,7 +41,7 @@ const { createVoiceDuckController } = require('./src/voice-duck');
 const { createPcDockController } = require('./src/pc-dock');
 const { createLifeMemoryStore } = require('./src/life-memory');
 
-const CORE_VERSION = '1.3.2';
+const CORE_VERSION = '1.3.3';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_DIR = path.join(__dirname, 'data');
@@ -288,7 +288,8 @@ function broadcastVoiceSse(vs) {
 
 function broadcastVoiceCancel(reason) {
   voiceCancelSeq += 1;
-  const payload = `event: cancel\ndata: ${JSON.stringify({ seq: voiceCancelSeq, reason: String(reason || 'user'), ts: Date.now() })}\n\n`;
+  const r = String(reason || 'user');
+  const payload = `event: cancel\ndata: ${JSON.stringify({ seq: voiceCancelSeq, reason: r, ts: Date.now() })}\n\n`;
   for (const clientRes of Array.from(voiceSseClients)) {
     try { clientRes.write(payload); } catch (_) { voiceSseClients.delete(clientRes); }
   }
@@ -324,7 +325,8 @@ function updateVoiceState(patch) {
   broadcastVoiceSse(voiceState);
   clearTimeout(voiceAutoClearTimer);
   if (nextState !== 'idle') {
-    const ttl = nextState === 'speaking' ? 14000 : 25000;
+    // 仅作异常兜底防挂死；正常收窗由 Desk Voice 在语音播报真实结束或被打断瞬间精准触发，绝不中途抢收长回复
+    const ttl = nextState === 'speaking' ? 95000 : 35000;
     voiceAutoClearTimer = setTimeout(() => {
       voiceState.state = 'idle';
       voiceState.speaker = null;
@@ -948,7 +950,8 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, {
         'Content-Type': 'audio/mpeg',
         'Content-Length': mp3Buf.length,
-        'Cache-Control': 'no-store'
+        'Cache-Control': 'no-store',
+        'X-Voice-Cancel-Seq': String(voiceCancelSeq)
       });
       res.end(mp3Buf);
     } catch (err) {
@@ -1009,7 +1012,7 @@ const server = http.createServer(async (req, res) => {
     voiceSseClients.add(res);
     const keepAlive = setInterval(() => {
       try { res.write(': ping\n\n'); } catch (_) {}
-    }, 25000);
+    }, 15000);
     req.on('close', () => {
       clearInterval(keepAlive);
       voiceSseClients.delete(res);
@@ -1017,14 +1020,17 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // AI 语音助手状态总线
+  // AI 语音助手状态总线（附带单调递增 cancelSeq 供客户端双保险校验打断）
   if (urlPath === '/api/voice/state' && req.method === 'GET') {
-    return sendJson(res, 200, { ok: true, voice: voiceState, compute: pcDock.getComputeRouteInfo() });
+    return sendJson(res, 200, { ok: true, voice: voiceState, cancelSeq: voiceCancelSeq, compute: pcDock.getComputeRouteInfo() });
+  }
+  if (urlPath === '/api/voice/cancel-seq' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, seq: voiceCancelSeq });
   }
   if (urlPath === '/api/voice/state' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const vs = updateVoiceState(body);
-    return sendJson(res, 200, { ok: true, voice: vs });
+    return sendJson(res, 200, { ok: true, voice: vs, cancelSeq: voiceCancelSeq });
   }
 
   // 一键打断 / 退出当前 AI 语音交互
@@ -1204,7 +1210,7 @@ const server = http.createServer(async (req, res) => {
         return await pcDock.proxyPcJson('/api/action', 'POST', { action: a });
       }
     });
-    return sendJson(res, 200, result);
+    return sendJson(res, 200, { ...result, cancelSeq: voiceCancelSeq });
   }
 
   // 独立天气城市切换
