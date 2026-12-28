@@ -486,10 +486,15 @@ class VoiceWakeService : Service() {
         return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_AUTO_DUCK, false)
     }
 
-    private fun drainWarmupFrames(recorder: AudioRecord, chunkSamples: Int, frameCount: Int) {
+    private fun drainWarmupFrames(
+        recorder: AudioRecord,
+        chunkSamples: Int,
+        frameCount: Int,
+        checkEnrollCancel: Boolean = false
+    ) {
         val discard = ShortArray(chunkSamples)
         for (i in 0 until frameCount) {
-            if (!loopActive.get() || interruptRequested.get() || enrollCancel.get()) break
+            if (!loopActive.get() || interruptRequested.get() || (checkEnrollCancel && enrollCancel.get())) break
             try {
                 recorder.read(discard, 0, chunkSamples)
             } catch (_: Exception) {
@@ -590,7 +595,7 @@ class VoiceWakeService : Service() {
 
     private fun triggerInterrupt(source: String, notifyCore: Boolean) {
         interruptRequested.set(true)
-        enrollCancel.set(true)
+        if (enrolling) enrollCancel.set(true)
         engine?.stopSpeaking()
         for (c in activeHttpConns) {
             try { c.disconnect() } catch (_: Exception) {}
@@ -967,6 +972,8 @@ class VoiceWakeService : Service() {
     private fun startLoop() {
         running = true
         loopActive.set(true)
+        interruptRequested.set(false)
+        enrollCancel.set(false)
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DeskVoice::WakeLock").apply {
@@ -1094,6 +1101,7 @@ class VoiceWakeService : Service() {
                         kwsBatch.clear()
                         kwsActive = false
                         interruptRequested.set(false)
+                        enrollCancel.set(false)
                         eng.resetSpeechCancel()
                         val remDuck = getAutoDuckEnabled()
                         if (remDuck) duckExecutor.execute { postVoiceDuck("begin") }
@@ -1167,6 +1175,7 @@ class VoiceWakeService : Service() {
                         kwsBatch.clear()
                         kwsActive = false
                         interruptRequested.set(false)
+                        enrollCancel.set(false)
                         eng.resetSpeechCancel()
 
                         val policy = syncPolicyFromCore()
@@ -1237,7 +1246,7 @@ class VoiceWakeService : Service() {
 
                                 ensureRecording(recorder)
                                 // 丢弃刚开麦瞬间的硬件直流脉冲与残留提示音尾波（~192ms / ~128ms）
-                                drainWarmupFrames(recorder, chunkSamples, if (isFollowUp) 4 else 6)
+                                drainWarmupFrames(recorder, chunkSamples, if (isFollowUp) 4 else 6, checkEnrollCancel = false)
 
                                 val noSpeechWaitMs = if (isFollowUp) followSec * 1000L else if (pureListen) 6800L else 6200L
                                 val maxRecMs = if (isFollowUp) 8000L else 9500L
@@ -1254,7 +1263,7 @@ class VoiceWakeService : Service() {
                                             ownerOnly = ownerOnlyFilter
                                         )
                                     } else {
-                                        recordCommandWithVad(recorder, eng, chunkSamples, noSpeechWaitMs, maxRecMs)
+                                        recordCommandWithVad(recorder, eng, chunkSamples, noSpeechWaitMs, maxRecMs, checkEnrollCancel = false)
                                     }
                                 } finally {
                                     try { nsEffect?.enabled = false; nsEffect?.release() } catch (_: Exception) {}
@@ -1442,7 +1451,7 @@ class VoiceWakeService : Service() {
             eng.playChime(true)
             eng.resetVad()
             recorder.startRecording()
-            val seg = recordCommandWithVad(recorder, eng, chunkSamples, 6500L, 3800L)
+            val seg = recordCommandWithVad(recorder, eng, chunkSamples, 6500L, 3800L, checkEnrollCancel = true)
             recorder.stop()
             if (enrollCancel.get()) return
 
@@ -1531,7 +1540,7 @@ class VoiceWakeService : Service() {
             eng.resetVad()
         }
 
-        while (loopActive.get() && !enrollCancel.get() && !interruptRequested.get()) {
+        while (loopActive.get() && !interruptRequested.get()) {
             val now = System.currentTimeMillis()
             val elapsed = now - startMs
             if (!speechStarted && elapsed > noSpeechTimeoutMs) return null
@@ -1820,8 +1829,8 @@ class VoiceWakeService : Service() {
                 try { Thread.sleep(150L) } catch (_: Exception) {}
                 eng.resetVad()
                 ensureRecording(recorder)
-                drainWarmupFrames(recorder, chunkSamples, 5)
-                val seg = recordCommandWithVad(recorder, eng, chunkSamples, 9000L, 6000L)
+                drainWarmupFrames(recorder, chunkSamples, 5, checkEnrollCancel = true)
+                val seg = recordCommandWithVad(recorder, eng, chunkSamples, 9000L, 6000L, checkEnrollCancel = true)
                 ensureStopped(recorder)
 
                 if (enrollCancel.get()) break
@@ -1923,7 +1932,7 @@ class VoiceWakeService : Service() {
                 eng.playChime(true)
                 eng.resetVad()
                 recorder.startRecording()
-                val seg = recordCommandWithVad(recorder, eng, chunkSamples, 9000L, 5500L)
+                val seg = recordCommandWithVad(recorder, eng, chunkSamples, 9000L, 5500L, checkEnrollCancel = true)
                 recorder.stop()
 
                 if (enrollCancel.get()) break
@@ -1990,7 +1999,8 @@ class VoiceWakeService : Service() {
         eng: VoiceEngine,
         chunkSamples: Int,
         noSpeechTimeoutMs: Long,
-        maxTotalMs: Long
+        maxTotalMs: Long,
+        checkEnrollCancel: Boolean = false
     ): FloatArray? {
         val sr = VoiceEngine.SAMPLE_RATE
         val sBuf = ShortArray(chunkSamples)
@@ -2005,7 +2015,7 @@ class VoiceWakeService : Service() {
         var totalSpeechFrames = 0
         val minCmdSamples = (sr * 35) / 100
 
-        while (loopActive.get() && !enrollCancel.get() && !interruptRequested.get()) {
+        while (loopActive.get() && !interruptRequested.get() && (!checkEnrollCancel || !enrollCancel.get())) {
             val now = System.currentTimeMillis()
             val elapsed = now - startMs
             if (!speechStarted && elapsed > noSpeechTimeoutMs) return null

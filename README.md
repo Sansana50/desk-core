@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.6.0-0ea5e9?style=flat-square" alt="Version v1.6.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.6.1-0ea5e9?style=flat-square" alt="Version v1.6.1" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
-  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.4.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.6.1%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/TTS-Stream--Prewarmed%20Edge%2024kHz%20%2B%20VITS-8b5cf6?style=flat-square" alt="Stream-Prewarmed Edge Neural TTS" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
@@ -22,14 +22,16 @@
 
 ---
 
-## v1.6.0 核心亮点
+## v1.6.1 核心亮点
+
+- **🎙️ 修复唤醒词（如 “Gemini” / “小七小七”）命中后秒退停止检测的粘滞状态 Bug（`Desk Voice v1.6.1`）**：彻底解耦日常打断与声纹录入取消标志（`enrollCancel`），解决点击一次「⏹ 退出 / 打断」后后续每次唤醒开麦 ~26ms 即异常结束拾音的问题，并与 `Desk Core` 统一版本号至 `v1.6.1`（`versionCode 9`）。
 
 - **🎨 无边界 Apple StandBy 硬件重构 + 三套表盘 + 全视口黑胶沉浸舞台（同源 `Desk Hub v4.0.0`）**：彻底拆掉顶栏与中央大时钟厚重外框，带来 **StandBy 极简大字（粗细反差排版）/ 3D 机械翻页时钟 / Braun 极简模拟指针双栏** 三套可轻点秒切的硬件表盘；听歌沉浸模式升级全视口高饱和 `24×24` 离屏柔光晕染 + 播放时自动滑出微旋的实体黑胶唱片与 4 柱 GPU 声波律动；全站严守 **0 `backdrop-filter`、0 CSS `filter: blur()`** 与全量纯 GPU `scaleX` 进度条。
 
 - **🚀 流式 LLM 首句 TTS 内存预热 + 分句流水线 24kHz 自然神经语音**：服务端以 SSE 流式接收模型回复，**第一句话刚闭合瞬间立即在后台预合成 MP3 写入内存 LRU 缓存**，配合 `Desk Voice` 双路并行分句流水线，首句音频 `<5ms` 缓存命中即刻出声（内置晓晓、晓伊、云希、东北话晓北、台湾腔晓臻、粤语晓曼等 16 套免费免 Key 音色，断网无感回退离线 VITS）。
 - **🏃 ESP32-S3 毫米波雷达开源固件 & 桌前存在感知联动（`hardware/esp32-desk-sensor/`）**：提供零第三方库 Arduino 固件与 ESPHome 配置，接上 `LD2410` 人体存在雷达 + `SHT30` 温湿度后，**人坐到书桌前 `<100ms` 自动唤醒平板退出屏保**，离开超时自动护屏，电脑关机时 24h 显示真实书房温湿度。
 - **📊 24h 自定义 JSON 数据小组件 + 同源跨平台算力坞（`Desk Hub v3.8.0+`）**：支持配置最多 4 个服务端防跨域缓存拉取的实时 JSON 指标卡（点路径提取如 GitHub Stars / NAS / 传感器）；联动支持 Windows（`<5ms` 常驻守护）/ macOS / Linux 主机热挂载。
-- **🛡️ 纵深安全加固与全链路 Token 闭环**：内置声纹来源防伪造（阻断非本机伪造 `owner` 或省略 `speaker` 绕过）、外部通知间接 Prompt 注入意图交叉守卫、原子 JSON 落盘与 SSRF 防护；平板 `Desk Voice v1.4.0` 与网页 SSE 完整支持 `DESK_CORE_TOKEN`，GitHub Actions 支持自动构建发布 Release APK。
+- **🛡️ 纵深安全加固与全链路 Token 闭环**：内置声纹来源防伪造（阻断非本机伪造 `owner` 或省略 `speaker` 绕过）、外部通知间接 Prompt 注入意图交叉守卫、原子 JSON 落盘与 SSRF 防护；平板 `Desk Voice v1.6.1` 与网页 SSE 完整支持 `DESK_CORE_TOKEN`，GitHub Actions 支持自动构建发布 Release APK。
 - **💬 短时多轮对话记忆 + 5 秒免唤醒连续追问**：保留最近 **3 分钟 / 5 轮**对话上下文（兼容 OpenCode Go / OpenAI / Anthropic / Responses / CLI），AI 说完后自动开启轻听追问窗口，悬浮 HUD 底部实时呈现 **60 FPS GPU 激光倒计时进度条**，直接接着说就能连聊 4 轮，无声自动安静退回待机。
 - **🔇 可选电脑媒体暂避（Auto-Ducking · 串行防竞态）**：默认保持电脑音乐流畅播放不打断；若在设置中按需开启，唤醒命中瞬间会自动暂停 PC 正在播放的音视频，整轮对话结束或打断后经 SMTC 二次校验自动恢复，语音主动说「暂停音乐」时智能解除恢复不冲突。
 - **⏰ 24h 持久化自然语言定时提醒 / 闹钟**：直接说「15 分钟后提醒我拿外卖」「晚上 10 点半提醒我睡觉」「我有哪些提醒」「取消拿外卖的提醒」，持久化保存至本地；到点自动弹出高亮特效卡片并亮起琥珀金流光，同步推送 `Desk Voice` 响悦耳三连铃音 + 自然语音播报；右侧控台抽屉支持可视化增删与弹性滑入/滑出动画。
@@ -52,7 +54,7 @@
   │  • ESP32-S3 传感器节点（温湿度 / 人体雷达 / 光照）       │
   └───────────────────────────┬──────────────────────────────┘
                               ▼
-  ┌─────────── Desk Core v1.6.0 (24/7 平板 Termux / SBC) ────┐
+  ┌─────────── Desk Core v1.6.1 (24/7 平板 Termux / SBC) ────┐
   │  • 独立自治：时钟 / 天气 / 24h 通知+验证码 / 定时提醒    │
   │  • 硬件唤醒：原生 UDP Wake-on-LAN 魔术包一键开台式机     │
   │  • 语音中枢：多轮记忆 AI 大脑 + 分句 Edge 24kHz 神经语音 │

@@ -4,6 +4,20 @@
 
 ---
 
+## [1.6.1] - 2026-12-28
+
+### 🐛 彻底修复唤醒词（如 “Gemini” / “小七小七”）命中后“还没说话就立刻结束检测” Bug (`Desk Voice v1.6.1` · `versionCode 9`)
+- **定位并修复 `enrollCancel` 粘滞状态污染 (`VoiceWakeService.kt`)**：
+  - 此前触发任意一次语音打断（点击悬浮窗 `⏹ 退出` / App 停止 / 通知栏打断）时，`triggerInterrupt()` 会无条件同时置位 `interruptRequested = true` 与 `enrollCancel = true`；但后续再次唤醒时仅清除了 `interruptRequested`，未清除 `enrollCancel`，导致 `drainWarmupFrames()`、`recordCommandWithVoiceprintGuard()` 与 `recordCommandWithVad()` 在开麦瞬间（~26ms）直接秒退返回空音频，且直到重启 App 才恢复。
+  - **三层根治**：
+    1. `triggerInterrupt()` 改为仅在真正处于声纹录入/强化/校准阶段（`if (enrolling)`）才置位 `enrollCancel`；
+    2. `startLoop()`、定时提醒触发与唤醒词命中入口均同时重置 `interruptRequested.set(false)` 与 `enrollCancel.set(false)`；
+    3. 正常指令拾音（`recordCommandWithVoiceprintGuard`）彻底与 `enrollCancel` 解耦；`drainWarmupFrames` 与 `recordCommandWithVad` 默认 `checkEnrollCancel = false`，仅录入/强化/校准流程显式传入 `checkEnrollCancel = true`。
+- **双端版本号统一与回归测试守护**：
+  - 将 `Desk Core` 服务端与 `Desk Voice` 安卓客户端统一对齐至 **`v1.6.1`**（`versionCode = 9`），并在单元测试中新增双端版本号强一致校验与 `VoiceWakeService.kt` 防 `enrollCancel` 污染静态回归守卫（38/38 全绿）。
+
+---
+
 ## [1.6.0] - 2026-12-28
 
 ### ✨ 无边界 Apple StandBy 硬件美学全面重构 (Synced with Desk Hub v4.0.0)

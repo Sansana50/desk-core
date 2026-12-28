@@ -217,3 +217,32 @@ test('Desk Core HTTP Server 集成测试：全路由口令保护与 ESP32 毫米
     await new Promise(resolve => srv.close(resolve));
   }
 });
+
+test('双端版本号统一校验：CORE_VERSION === package.json === Desk Voice build.gradle.kts', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(CORE_ROOT, 'package.json'), 'utf8'));
+  const gradle = fs.readFileSync(path.join(CORE_ROOT, 'android-voice', 'app', 'build.gradle.kts'), 'utf8');
+  const m = gradle.match(/versionName\s*=\s*"([^"]+)"/);
+  assert.ok(m, 'android-voice/app/build.gradle.kts 必须声明 versionName');
+  assert.equal(CORE_VERSION, pkg.version, 'server.js CORE_VERSION 应与 package.json version 一致');
+  assert.equal(m[1], pkg.version, 'Desk Voice versionName 应与 Desk Core package.json version 统一');
+});
+
+test('VoiceWakeService 回归守卫：防止 enrollCancel 粘滞污染普通唤醒拾音', () => {
+  const kt = fs.readFileSync(
+    path.join(CORE_ROOT, 'android-voice', 'app', 'src', 'main', 'java', 'com', 'deskcore', 'voice', 'VoiceWakeService.kt'),
+    'utf8'
+  );
+  // 1) triggerInterrupt 仅在 enrolling 时置位 enrollCancel
+  const trigMatch = kt.match(/private fun triggerInterrupt[\s\S]*?\n    \}/);
+  assert.ok(trigMatch, '应包含 triggerInterrupt 方法');
+  assert.match(trigMatch[0], /if\s*\(\s*enrolling\s*\)\s*enrollCancel\.set\(true\)/, 'triggerInterrupt 仅允许在 enrolling 状态下置位 enrollCancel');
+
+  // 2) recordCommandWithVoiceprintGuard 主循环不得被 enrollCancel 门控
+  const guardMatch = kt.match(/private fun recordCommandWithVoiceprintGuard[\s\S]*?while\s*\([^\n]+\)/);
+  assert.ok(guardMatch, '应包含 recordCommandWithVoiceprintGuard 方法');
+  assert.equal(/enrollCancel/.test(guardMatch[0]), false, 'recordCommandWithVoiceprintGuard 不得受 enrollCancel 影响');
+
+  // 3) drainWarmupFrames 与 recordCommandWithVad 默认不检查 enrollCancel
+  assert.match(kt, /private fun drainWarmupFrames\([\s\S]*?checkEnrollCancel:\s*Boolean\s*=\s*false/);
+  assert.match(kt, /private fun recordCommandWithVad\([\s\S]*?checkEnrollCancel:\s*Boolean\s*=\s*false/);
+});
