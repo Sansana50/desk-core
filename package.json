@@ -1,6 +1,6 @@
 {
   "name": "desk-core",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Standalone 24/7 Edge Hub Shell + Wireless PC Compute Dock, Streaming LLM Sentence-Prewarmed 24kHz Neural TTS, Offline Dual-Engine Voice Wake, Self-Evolving Voiceprint, ESP32 Presence Automation & JSON Widgets.",
   "main": "server.js",
   "scripts": {
