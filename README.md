@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.4.0-0ea5e9?style=flat-square" alt="Version v1.4.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.5.0-0ea5e9?style=flat-square" alt="Version v1.5.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.4.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
@@ -22,7 +22,9 @@
 
 ---
 
-## v1.4.0 核心亮点
+## v1.5.0 核心亮点
+
+- **🎨 工业级单色矢量 UI + 零 CSS Blur 离屏柔光 + 全量 GPU `scaleX` 合成（同源 `Desk Hub v3.9.0`）**：全界面升级零请求内联单色线性 SVG 矢量图标（彻底告别老安卓彩色 Emoji 廉价感）、顶栏只读灯去框减重、主时钟纵向陶瓷明度微雕与「大时钟 ↔ 沉浸听歌」交叉缩放过渡；专辑氛围底色改由切歌时一次性烘焙的 `24×24` 离屏 `<canvas>` 驱动（**全站 0 `backdrop-filter`、0 `filter: blur()`**），全量进度条与自治仪表均走纯 GPU `transform: scaleX()` 零重排合成。
 
 - **🚀 流式 LLM 首句 TTS 内存预热 + 分句流水线 24kHz 自然神经语音**：服务端以 SSE 流式接收模型回复，**第一句话刚闭合瞬间立即在后台预合成 MP3 写入内存 LRU 缓存**，配合 `Desk Voice` 双路并行分句流水线，首句音频 `<5ms` 缓存命中即刻出声（内置晓晓、晓伊、云希、东北话晓北、台湾腔晓臻、粤语晓曼等 16 套免费免 Key 音色，断网无感回退离线 VITS）。
 - **🏃 ESP32-S3 毫米波雷达开源固件 & 桌前存在感知联动（`hardware/esp32-desk-sensor/`）**：提供零第三方库 Arduino 固件与 ESPHome 配置，接上 `LD2410` 人体存在雷达 + `SHT30` 温湿度后，**人坐到书桌前 `<100ms` 自动唤醒平板退出屏保**，离开超时自动护屏，电脑关机时 24h 显示真实书房温湿度。
@@ -50,7 +52,7 @@
   │  • ESP32-S3 传感器节点（温湿度 / 人体雷达 / 光照）       │
   └───────────────────────────┬──────────────────────────────┘
                               ▼
-  ┌─────────── Desk Core v1.3.0 (24/7 平板 Termux / SBC) ────┐
+  ┌─────────── Desk Core v1.5.0 (24/7 平板 Termux / SBC) ────┐
   │  • 独立自治：时钟 / 天气 / 24h 通知+验证码 / 定时提醒    │
   │  • 硬件唤醒：原生 UDP Wake-on-LAN 魔术包一键开台式机     │
   │  • 语音中枢：多轮记忆 AI 大脑 + 分句 Edge 24kHz 神经语音 │

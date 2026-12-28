@@ -151,26 +151,35 @@
     }
   }
 
+  function setAutonomousBar(id, pct) {
+    if (typeof window.setBarProgress === 'function') {
+      window.setBarProgress(id, pct);
+    } else if (el(id)) {
+      const clamped = Math.min(100, Math.max(0, Number(pct) || 0));
+      el(id).style.transform = `scaleX(${(clamped / 100).toFixed(4)})`;
+      el(id).style.opacity = clamped <= 0.15 ? '0' : '1';
+    }
+  }
+
   function renderAutonomousDock(d, core) {
     const wolTitle = el('wolCardTitle');
     const wolSub = el('wolCardSub');
     const wolBtn = el('wolWakeBtn');
+    const wolTxt = el('wolWakeTxt');
     const pcName = core.pcName || '主力台式机';
 
     if (core.waking) {
-      if (wolTitle) wolTitle.textContent = `⚡ 正在唤醒 ${pcName}…`;
+      if (wolTitle) wolTitle.textContent = `正在唤醒 ${pcName}…`;
       if (wolSub) wolSub.textContent = `魔术包已发往 ${core.pcMac || '--'}，开机上线后自动挂载算力坞`;
-      if (wolBtn) {
-        wolBtn.textContent = '⏳ 等待上线…';
-        wolBtn.classList.add('waking');
-      }
+      if (wolTxt) wolTxt.textContent = '等待上线…';
+      else if (wolBtn) wolBtn.textContent = '等待上线…';
+      if (wolBtn) wolBtn.classList.add('waking');
     } else {
       if (wolTitle) wolTitle.textContent = `平板独立自治中`;
       if (wolSub) wolSub.textContent = `${pcName} 休眠中 · 天气 / 通知 / 番茄钟 24h 在线`;
-      if (wolBtn) {
-        wolBtn.textContent = '⚡ 一键开机';
-        wolBtn.classList.remove('waking');
-      }
+      if (wolTxt) wolTxt.textContent = '一键开机';
+      else if (wolBtn) wolBtn.textContent = '一键开机';
+      if (wolBtn) wolBtn.classList.remove('waking');
     }
 
     // 用实时自治数据填充右侧 4 格仪表（绝不留空白 --）
@@ -189,7 +198,7 @@
     const tile1K = document.querySelector('#tileCpu .hw-k');
     if (tile1K) tile1K.textContent = primarySensor && primarySensor.online ? '室内' : '环境';
     if (el('cpuVal')) el('cpuVal').textContent = t1Val;
-    if (el('cpuBar')) el('cpuBar').style.width = t1Pct + '%';
+    setAutonomousBar('cpuBar', t1Pct);
     if (el('cpuSub')) el('cpuSub').textContent = primarySensor && primarySensor.online
       ? (primarySensor.label || 'ESP32')
       : (weather ? `${weather.city || '本地'} ${weather.text || ''}` : '独立待机');
@@ -200,7 +209,7 @@
       : (weather && weather.humidity != null ? weather.humidity : null);
     if (el('gpuLabel')) el('gpuLabel').textContent = primarySensor && primarySensor.online ? '室湿' : '湿度';
     if (el('gpuTemp')) el('gpuTemp').textContent = humVal != null ? `${humVal}%` : '--%';
-    if (el('gpuBar')) el('gpuBar').style.width = (humVal != null ? humVal : 0) + '%';
+    setAutonomousBar('gpuBar', humVal != null ? humVal : 0);
     if (el('gpuSub')) {
       if (primarySensor && primarySensor.presence !== null) {
         el('gpuSub').textContent = primarySensor.presence ? '🟢 桌前有人' : '🌙 暂离模式';
@@ -214,13 +223,13 @@
     if (ramK) ramK.textContent = '中枢';
     const eMemPct = edge.memPercent || 0;
     if (el('ramVal')) el('ramVal').textContent = eMemPct + '%';
-    if (el('ramBar')) el('ramBar').style.width = eMemPct + '%';
+    setAutonomousBar('ramBar', eMemPct);
     if (el('ramSub')) el('ramSub').textContent = `${edge.memUsedGB || 0}/${edge.memTotalGB || 0}G`;
 
     // Tile 4: AI 算力路由状态
     if (el('diskLabel')) el('diskLabel').textContent = '算力';
     if (el('diskVal')) el('diskVal').textContent = compute.cloudConfigured ? '云端' : '边缘';
-    if (el('diskBar')) el('diskBar').style.width = compute.cloudConfigured ? '68%' : '35%';
+    setAutonomousBar('diskBar', compute.cloudConfigured ? 68 : 35);
     if (el('diskSub')) el('diskSub').textContent = compute.labelZh || '独立自治';
   }
 

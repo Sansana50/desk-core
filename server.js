@@ -1,5 +1,5 @@
 // =========================================================================
-// Desk Core v1.4.0 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + 离线声纹连续对话语音助手引擎
+// Desk Core v1.5.0 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + 离线声纹连续对话语音助手引擎
 // 零第三方依赖纯 Node.js（支持安卓平板 Termux / Linux 小盒子 / Windows / macOS）
 //
 // 模块分层：
@@ -56,7 +56,7 @@ const { createVoiceDuckController } = require('./src/voice-duck');
 const { createPcDockController } = require('./src/pc-dock');
 const { createLifeMemoryStore } = require('./src/life-memory');
 
-const CORE_VERSION = '1.4.0';
+const CORE_VERSION = '1.5.0';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const PUBLIC_PREFIX = PUBLIC_DIR + path.sep;

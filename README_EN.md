@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.4.0-0ea5e9?style=flat-square" alt="Version v1.4.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.5.0-0ea5e9?style=flat-square" alt="Version v1.5.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.4.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
@@ -22,7 +22,9 @@
 
 ---
 
-## What's New in v1.4.0
+## What's New in v1.5.0
+
+- **Industrial Monochrome Vector UI + Zero-Blur Offscreen Ambient Engine + Pure-GPU `scaleX` Bars (Synced with `Desk Hub v3.9.0`)**: Replaced system color emojis with an inline monochrome `<symbol>` SVG sprite (compatible with Android 8+ WebViews), decluttered topbar read-only LED indicators, added ceramic luminance clock typography + spatial Clock ↔ Immersive Music cross-zoom transitions, eliminated all CSS `filter: blur()` via one-shot `24×24` offscreen `<canvas>` ambient cover baking, and migrated all progress & autonomous dock bars to pure-GPU `transform: scaleX()`.
 
 - **Streaming LLM + Server-Side First-Sentence TTS Cache Prewarming**: Streams LLM tokens over SSE across OpenAI-compatible, Anthropic Messages, and OpenAI Responses protocols, **asynchronously pre-synthesizing sentence #1 into the in-memory Edge TTS LRU cache the instant it closes** — delivering `<5ms` cache-hit audio to `Desk Voice` and cutting time-to-first-speech roughly in half.
 - **ESP32-S3 Millimeter-Wave Radar Firmware & Presence Automation (`hardware/esp32-desk-sensor/`)**: Ships zero-external-lib Arduino firmware (`esp32_desk_sensor.ino`) and ESPHome YAML (`esphome-desk-sensor.yaml`) for `HLK-LD2410` + `SHT30` + `BH1750` — automatically waking the tablet from StandBy via SSE `event: ui-cmd` within `<100ms` when you sit down.
@@ -50,7 +52,7 @@
   │  • ESP32-S3 Nodes (Temp/Humidity/Radar/Light)  │
   └──────────────────────┬─────────────────────────┘
                          ▼
-  ┌──────── Desk Core v1.3.0 (24/7 Tablet / SBC) ──┐
+  ┌──────── Desk Core v1.5.0 (24/7 Tablet / SBC) ──┐
   │  • Autonomous Clock, Weather, Notes, Reminders │
   │  • 24h Phone Notification Inbox + OTP Extract  │
   │  • Native UDP Wake-on-LAN Magic Packet Sender  │

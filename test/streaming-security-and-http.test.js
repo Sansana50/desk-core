@@ -45,11 +45,13 @@ test('WOL 魔术包构造与非法 MAC 边界校验', () => {
   assert.equal(pkt[11], 0xff);
 });
 
-test('双仓同源 UI 与基础安全模块零漂移校验 + HTML 唯一 ID 校验', () => {
+test('双仓同源 UI 与基础安全模块零漂移校验 + HTML 唯一 ID 与 SVG 图标闭合校验', () => {
   // 若相邻 ../desk-hub 存在，校验全部 9 个共享文件 SHA-256 严格一致
   execFileSync(process.execPath, [path.join(CORE_ROOT, 'scripts', 'sync-shared-ui.js'), '--check']);
 
   const html = fs.readFileSync(path.join(CORE_ROOT, 'public', 'index.html'), 'utf8');
+  const coreCss = fs.readFileSync(path.join(CORE_ROOT, 'public', 'core-addon.css'), 'utf8');
+  const coreJs = fs.readFileSync(path.join(CORE_ROOT, 'public', 'core-addon.js'), 'utf8');
   const seenIds = new Set();
   const dupIds = [];
   for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
@@ -57,6 +59,13 @@ test('双仓同源 UI 与基础安全模块零漂移校验 + HTML 唯一 ID 校�
     seenIds.add(m[1]);
   }
   assert.deepEqual(dupIds, [], `desk-core/public/index.html 存在重复 ID: ${dupIds.join(', ')}`);
+
+  for (const m of html.matchAll(/<use\s+[^>]*href="#(ico-[^"]+)"/g)) {
+    assert.equal(seenIds.has(m[1]), true, `desk-core/public/index.html 引用了未定义的 SVG symbol: #${m[1]}`);
+  }
+  assert.equal(/backdrop-filter\s*:/i.test(coreCss), false, 'core-addon.css 不得使用 backdrop-filter');
+  assert.equal(/filter\s*:\s*[^;]*blur\s*\(/i.test(coreCss), false, 'core-addon.css 不得使用 CSS filter: blur()');
+  assert.equal(/\.style\.width\s*=/.test(coreJs), false, 'core-addon.js 进度条应使用 setBarProgress (scaleX) 而非 .style.width');
 });
 
 test('声纹来源可信度净化：阻断跨机伪造 owner 声纹与省略 speaker 绕过攻击', () => {

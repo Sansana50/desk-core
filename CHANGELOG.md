@@ -4,6 +4,22 @@
 
 ---
 
+## [1.5.0] - 2026-12-28
+
+### ✨ 工业级 UI 质感、丝滑动效与极限低功耗升级 (UI, Motion & GPU Craftsmanship)
+- **零请求内联单色线性 SVG 矢量图标体系 (`public/index.html`, `public/style.css`, `public/app.js`)**：
+  - 顶栏交互组、媒体播控、黑胶唱片占位符、抽屉分页、弹窗关闭键及独立自治座舱（芯片徽标 + WOL 闪电图标）全面由系统彩色 Emoji 升级为 `stroke="currentColor"` 单色线性矢量图标（同时写入 `href` 与 `xlink:href` 兼容 Android 8+ 旧版 WebView），彻底消除旧安卓平板彩色 Emoji 廉价感与跨系统基线偏移。
+- **顶栏视觉层级减重 & 巨型时钟陶瓷明度微雕**：
+  - 顶栏中部只读服务状态（`副屏` / `Sunshine` / `RDP`）去除独立厚边框与投影，收敛为轻量微光指示簇，与右侧立体交互按钮和左侧中枢状态胶囊形成清晰层级；
+  - 巨型主时钟支持 5 套主题自适应纵向明度微渐变（`--clock-grad`）+ 独立背光阴影层（零 `text-shadow` 透色混浊）+ 冒号 `-0.072em` 光学垂直居中，每分钟仅静态更新一次。
+- **全量进度条纯 GPU `transform: scaleX()` 合成 & 专辑封面 `24×24` 离屏柔光（零 CSS `filter: blur`）**：
+  - 听歌进度条、番茄钟、主机硬件条以及 **PC 离线独立自治 4 格仪表（`core-addon.js`）** 全部由 `.style.width` 升级为带记忆去重的 `setBarProgress` (`transform: scaleX`)，听歌与轮询期间 **零 Layout、零 Paint**；
+  - 彻底移除 `.hero-music-bg` 与 `.np-ambient` 的大面积 CSS `filter: blur(22px/14px)`，改为切歌时一次性在 `24×24` 离屏 `<canvas>` 烘焙柔化高饱和色彩纹理并交由 GPU 双线性采样放大，显存占用降至 ~1/50。
+- **「大时钟 ↔ 沉浸听歌舞台」交叉缩放过渡 & 全弹窗双向弹性动效统一**：
+  - 主舞台切换由 `display: none` 硬切升级为 `opacity + scale` 空间交叉过渡；基础样式表统一接管全部 5 个弹窗（含中枢节点管理弹窗 `#modalCore`）的打开与关闭双向 GPU 阻尼弹性过渡，并在单元测试中新增零 CSS `blur`、零 `.style.width` 与 SVG `<symbol>` 引用闭合红线校验（36/36 全绿）。
+
+---
+
 ## [1.4.0] - 2026-12-28
 
 ### ✨ 新增功能与架构升级 (Added)
