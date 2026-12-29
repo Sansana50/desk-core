@@ -11,6 +11,7 @@ function createPcDockController({
   onPcNotifications,
   onPcMemoryMeta,
   onPcOnline,
+  onPcStatus,
   nowFn = () => Date.now()
 }) {
   const pcState = {
@@ -93,6 +94,9 @@ function createPcDockController({
         pcState.lastError = '';
         pcState.wakingUntil = 0;
         pcState.status = data;
+        if (typeof onPcStatus === 'function') {
+          try { onPcStatus(data); } catch (_) {}
+        }
 
         const latestPcId = data.notifyMeta && data.notifyMeta.latestId ? String(data.notifyMeta.latestId) : '';
         if (wasOffline || (latestPcId && latestPcId !== lastPcNotifyId)) {

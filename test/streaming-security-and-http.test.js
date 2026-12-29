@@ -246,3 +246,42 @@ test('VoiceWakeService 回归守卫：防止 enrollCancel 粘滞污染普通唤�
   assert.match(kt, /private fun drainWarmupFrames\([\s\S]*?checkEnrollCancel:\s*Boolean\s*=\s*false/);
   assert.match(kt, /private fun recordCommandWithVad\([\s\S]*?checkEnrollCancel:\s*Boolean\s*=\s*false/);
 });
+
+test('小米手环健康离线缓存库：持久化落盘、离线保底不清空并生成小七提示词', () => {
+  const { createMiHealthStore } = require('../src/mi-health');
+  const tmpFile = path.join(TEST_CORE_DATA_DIR, 'test-mi-health.json');
+  const store = createMiHealthStore({ filePath: tmpFile });
+
+  const changed = store.applyPcSnapshot({
+    available: true,
+    connected: true,
+    hasData: true,
+    date: '2026-12-29',
+    steps: 7320,
+    stepGoal: 8000,
+    activeKcal: 280,
+    distanceKm: 5.1,
+    heartLatest: 68,
+    heartResting: 56,
+    sleepMinutes: 465,
+    sleepText: '7小时45分',
+    sleepScore: 88,
+    sleepDeepMin: 112,
+    spo2Latest: 99,
+    recentDays: [{ date: '2026-12-29', steps: 7320, sleepMinutes: 465 }],
+    totalRows: 120
+  });
+  assert.equal(changed, true);
+
+  // 主机离线推送 available: false 不得擦除平板已缓存的健康数据
+  store.applyPcSnapshot({ available: false, hasData: false });
+  const reloaded = createMiHealthStore({ filePath: tmpFile });
+  assert.equal(reloaded.getSnapshot().steps, 7320);
+  assert.equal(reloaded.getSnapshot().sleepText, '7小时45分');
+
+  const prompt = reloaded.buildPromptContext();
+  assert.match(prompt, /7320\/8000 步/);
+  assert.match(prompt, /7小时45分/);
+  assert.match(prompt, /最新心率 68 bpm/);
+  assert.match(prompt, /血氧 99%/);
+});

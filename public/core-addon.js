@@ -286,7 +286,41 @@
         el('coreLifeMemDesc').textContent = '在电脑 Documents\\DeskMemory 写入课表/备忘后自动同步（24h 离线可读）';
       }
     }
+    if (el('coreMiHealthDesc')) {
+      const mh = core.miHealth;
+      if (mh && mh.hasData) {
+        const parts = [];
+        if (mh.steps > 0) parts.push(`今日 ${mh.steps} 步`);
+        if (mh.sleepText) parts.push(`睡眠 ${mh.sleepText}${mh.sleepScore ? '(' + mh.sleepScore + '分)' : ''}`);
+        if (mh.heartLatest != null) parts.push(`心率 ${mh.heartLatest} bpm`);
+        else if (mh.heartResting != null) parts.push(`静息 ${mh.heartResting} bpm`);
+        if (mh.spo2Latest != null) parts.push(`血氧 ${mh.spo2Latest}%`);
+        if (!parts.length && mh.totalRows > 0) parts.push(`已归档 ${mh.totalRows} 条历史记录`);
+        if (mh.syncing) parts.push('后台回填中…');
+        el('coreMiHealthDesc').textContent = parts.join(' · ');
+      } else if (mh && mh.available) {
+        el('coreMiHealthDesc').textContent = mh.connected ? 'Mi Health Pro 已连接，正在回填历史数据…' : 'Mi Health Pro 已就绪，请在电脑端扫码登录小米账号';
+      } else {
+        el('coreMiHealthDesc').textContent = '电脑启动 Mi Health Pro (:8000) 后自动同步步数、睡眠与心率';
+      }
+    }
   }
+
+  window.syncMiHealthNow = async function () {
+    const btn = el('btnSyncMiHealth');
+    if (btn) btn.textContent = '⏳ 同步中…';
+    try {
+      const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
+      const res = await fetcher('./api/mi-health/sync', { method: 'POST' });
+      const d = await res.json();
+      if (typeof showToast === 'function') showToast(d.msg || (d.ok ? '手环健康数据已同步' : '同步失败'));
+      if (typeof pollStatus === 'function') setTimeout(pollStatus, 250);
+    } catch (_) {
+      if (typeof showToast === 'function') showToast('同步手环健康数据失败');
+    } finally {
+      if (btn) btn.textContent = '🔄 同步健康';
+    }
+  };
 
   window.syncLifeMemoryNow = async function () {
     const btn = el('btnSyncLifeMem');

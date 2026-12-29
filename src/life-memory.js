@@ -197,7 +197,7 @@ function createLifeMemoryStore({ filePath, museFeedPath, nowFn = () => Date.now(
     return added;
   }
 
-  function buildPromptContext({ maxMemoryChars = 3200, maxMuseItems = 8 } = {}) {
+  function buildPromptContext({ maxMemoryChars = 4600, maxMuseItems = 8 } = {}) {
     const sections = [];
 
     if (state.files.length > 0) {

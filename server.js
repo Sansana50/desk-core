@@ -1,5 +1,5 @@
 // =========================================================================
-// Desk Core v1.6.1 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + 离线声纹连续对话语音助手引擎
+// Desk Core v1.6.2 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + 离线声纹连续对话语音助手引擎
 // 零第三方依赖纯 Node.js（支持安卓平板 Termux / Linux 小盒子 / Windows / macOS）
 //
 // 模块分层：
@@ -55,8 +55,9 @@ const { createReminderStore, parseReminderActionSpec } = require('./src/reminder
 const { createVoiceDuckController } = require('./src/voice-duck');
 const { createPcDockController } = require('./src/pc-dock');
 const { createLifeMemoryStore } = require('./src/life-memory');
+const { createMiHealthStore } = require('./src/mi-health');
 
-const CORE_VERSION = '1.6.1';
+const CORE_VERSION = '1.6.2';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const PUBLIC_PREFIX = PUBLIC_DIR + path.sep;
@@ -69,6 +70,7 @@ const SENSORS_FILE = path.join(DATA_DIR, 'sensors.json');
 const REMINDERS_FILE = path.join(DATA_DIR, 'reminders.json');
 const LIFE_MEMORY_FILE = path.join(DATA_DIR, 'life-memory.json');
 const MUSE_FEED_FILE = path.join(DATA_DIR, 'muse-feed.json');
+const MI_HEALTH_FILE = path.join(DATA_DIR, 'mi-health.json');
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -248,6 +250,19 @@ const lifeMemory = createLifeMemoryStore({
   filePath: LIFE_MEMORY_FILE,
   museFeedPath: MUSE_FEED_FILE
 });
+const miHealth = createMiHealthStore({
+  filePath: MI_HEALTH_FILE
+});
+
+async function syncMiHealthWithPc() {
+  if (!pcState.online) return { ok: false, offline: true, miHealth: miHealth.getSnapshot() };
+  const res = await pcDock.proxyPcJson('/api/mi-health/sync', 'POST', {}, 4500);
+  if (res && res.ok) {
+    miHealth.applyPcSnapshot(res);
+    return { ok: true, miHealth: miHealth.getSnapshot() };
+  }
+  return { ok: false, msg: (res && res.msg) || '拉取健康数据失败', miHealth: miHealth.getSnapshot() };
+}
 
 let syncingLifeMemory = false;
 async function syncLifeMemoryWithPc() {
@@ -295,7 +310,10 @@ const pcDock = createPcDockController({
     syncLifeMemoryWithPc();
     refreshWidgets(false).catch(() => {});
   },
-  onPcMemoryMeta: () => syncLifeMemoryWithPc()
+  onPcMemoryMeta: () => syncLifeMemoryWithPc(),
+  onPcStatus: (data) => {
+    if (data && data.miHealth) miHealth.applyPcSnapshot(data.miHealth);
+  }
 });
 const pcState = pcDock.state;
 
@@ -607,6 +625,7 @@ function buildUnifiedStatus() {
       voicePrefs: normalizeVoicePrefs(appConfig.voice),
       memory: assistant.getMemoryStats(),
       lifeMemory: lifeMemory.getSummary(),
+      miHealth: miHealth.getSnapshot(),
       reminders: reminders.getActive().slice(0, 12),
       pcMediaDucked: voiceDuck.isActive(),
       uiCommand: latestUiCommand
@@ -938,6 +957,21 @@ function createDeskCoreServer() {
       return sendJson(res, r.ok ? 200 : 400, r);
     }
 
+    // 24h 小米手环健康离线缓存（Mi Health Pro 经主力机 Desk Hub 桥接）
+    if (urlPath === '/api/mi-health' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, ...miHealth.getSnapshot() });
+    }
+    if (urlPath === '/api/mi-health/sync' && req.method === 'POST') {
+      const r = await syncMiHealthWithPc();
+      if (r.ok && r.miHealth && r.miHealth.hasData) {
+        return sendJson(res, 200, { ...r, msg: `手环健康已同步（今日 ${r.miHealth.steps || 0} 步）` });
+      }
+      if (r.ok) {
+        return sendJson(res, 200, { ...r, msg: r.miHealth && r.miHealth.available ? 'Mi Health Pro 正在回填历史数据…' : '主机未运行 Mi Health Pro' });
+      }
+      return sendJson(res, 503, { ...r, msg: r.offline ? '主机当前离线，平板继续使用本地健康缓存' : (r.msg || '同步失败') });
+    }
+
     // 24h 定时提醒 / 闹钟接口
     if (urlPath === '/api/reminders' && req.method === 'GET') {
       return sendJson(res, 200, { ok: true, items: reminders.getActive() });
@@ -1158,6 +1192,7 @@ function createDeskCoreServer() {
         getNotifications: () => getMergedNotifications(),
         getReminders: () => reminders.getActive(),
         getLifeMemoryPrompt: () => lifeMemory.buildPromptContext(),
+        getHealthPrompt: () => miHealth.buildPromptContext(),
         getAiConfig: () => appConfig.aiRouter,
         getPcComputeInfo: () => ({
           pcOnline: pcState.online,
