@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.6.2-0ea5e9?style=flat-square" alt="Version v1.6.2" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.7.0-0ea5e9?style=flat-square" alt="Version v1.7.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
-  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.6.2%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.7.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/TTS-Stream--Prewarmed%20Edge%2024kHz%20%2B%20VITS-8b5cf6?style=flat-square" alt="Stream-Prewarmed Edge Neural TTS" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
@@ -22,7 +22,9 @@
 
 ---
 
-## What's New in v1.6.2
+## What's New in v1.7.0
+
+- **Modular Core + Unified Extensions Hub (`⚙️ Settings → 🧩 Extensions`, synced with `Desk Hub v4.2.0`)**: Slimmed the Core node modal to a clean single-screen PC Dock & WOL view and organized **AI Voice Assistant (Xiaoqi)**, **ESP32-S3 Hardware Peripherals**, **Xiaomi Band Health**, and **Muse Shared Life Memory** into toggleable extension cards with dedicated subpages and true backend switches (`GET/POST /api/extensions` — disabling Voice silences HUD, TTS, voice commands & spoken reminders end-to-end).
 
 - **24/7 Xiaomi Band Offline Health Cache & Voice Q&A (`src/mi-health.js`, paired with `Desk Hub v4.1.0` + `Mi Health Pro`)**: Automatically bridges steps, heart rate / resting HR, sleep stages & score, SpO2, stress, and 7-day trends from local `Mi Health Pro` into `DeskMemory\health.md` and an atomic tablet cache — ask Xiaoqi about your sleep or daily steps 24/7 even when your PC is asleep.
 
@@ -56,7 +58,7 @@
   │  • ESP32-S3 Nodes (Temp/Humidity/Radar/Light)  │
   └──────────────────────┬─────────────────────────┘
                          ▼
-  ┌──────── Desk Core v1.6.2 (24/7 Tablet / SBC) ──┐
+  ┌──────── Desk Core v1.7.0 (24/7 Tablet / SBC) ──┐
   │  • Autonomous Clock, Weather, Notes, Reminders │
   │  • 24h Phone Notification Inbox + OTP Extract  │
   │  • Native UDP Wake-on-LAN Magic Packet Sender  │

@@ -19,11 +19,13 @@ const {
 } = require('./security');
 const {
   DEFAULT_UI_CONFIG: BASE_UI_CONFIG,
+  DEFAULT_EXTENSIONS,
   normalizeServiceMode,
   normalizeLunarMode,
   normalizeCustomActions,
   normalizeCustomWidgets,
-  normalizeUiConfig: baseNormalizeUiConfig
+  normalizeUiConfig: baseNormalizeUiConfig,
+  normalizeExtensions
 } = require('./config-schema');
 
 const DEFAULT_UI_CONFIG = {
@@ -73,6 +75,7 @@ const DEFAULT_CORE_CONFIG = {
     wakeOnPresence: true,
     standbyOnLeaveSec: 0
   },
+  extensions: { ...DEFAULT_EXTENSIONS },
   ui: DEFAULT_UI_CONFIG
 };
 
@@ -184,6 +187,7 @@ function loadConfig(filePath) {
         tts: normalizeTtsConfig(parsed.tts),
         voice: normalizeVoicePrefs(parsed.voice),
         sensorAutomation: normalizeSensorAutomation(parsed.sensorAutomation),
+        extensions: normalizeExtensions(parsed.extensions),
         ui: normalizeUiConfig(parsed.ui)
       };
     }
@@ -195,6 +199,7 @@ function loadConfig(filePath) {
     tts: normalizeTtsConfig(DEFAULT_CORE_CONFIG.tts),
     voice: normalizeVoicePrefs(DEFAULT_CORE_CONFIG.voice),
     sensorAutomation: normalizeSensorAutomation(DEFAULT_CORE_CONFIG.sensorAutomation),
+    extensions: normalizeExtensions(DEFAULT_CORE_CONFIG.extensions),
     ui: normalizeUiConfig(DEFAULT_UI_CONFIG)
   };
   saveConfig(filePath, init);
@@ -204,6 +209,7 @@ function loadConfig(filePath) {
 module.exports = {
   DEFAULT_UI_CONFIG,
   DEFAULT_CORE_CONFIG,
+  DEFAULT_EXTENSIONS,
   isLoopbackIP,
   isAllowedIP,
   timingSafeTokenMatch,
@@ -219,6 +225,7 @@ module.exports = {
   normalizeCustomActions,
   normalizeCustomWidgets,
   normalizeUiConfig,
+  normalizeExtensions,
   normalizePcNode,
   normalizeAiRouter,
   normalizeTtsConfig,

@@ -1,5 +1,5 @@
 // =========================================================================
-// Desk Core v1.6.2 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + 离线声纹连续对话语音助手引擎
+// Desk Core v1.7.0 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + 离线声纹连续对话语音助手引擎
 // 零第三方依赖纯 Node.js（支持安卓平板 Termux / Linux 小盒子 / Windows / macOS）
 //
 // 模块分层：
@@ -39,6 +39,7 @@ const {
   writeJsonAtomicSync,
   readJsonBody,
   normalizeUiConfig,
+  normalizeExtensions,
   normalizePcNode,
   normalizeAiRouter,
   normalizeTtsConfig,
@@ -57,7 +58,7 @@ const { createPcDockController } = require('./src/pc-dock');
 const { createLifeMemoryStore } = require('./src/life-memory');
 const { createMiHealthStore } = require('./src/mi-health');
 
-const CORE_VERSION = '1.6.2';
+const CORE_VERSION = '1.7.0';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const PUBLIC_PREFIX = PUBLIC_DIR + path.sep;
@@ -77,6 +78,11 @@ if (!fs.existsSync(DATA_DIR)) {
 }
 
 let appConfig = loadConfig(CONFIG_FILE);
+
+function isExtEnabled(key) {
+  const exts = normalizeExtensions(appConfig.extensions);
+  return exts[key] !== false;
+}
 
 // ==================== 通用超时 JSON 请求 ====================
 async function fetchJsonWithTimeout(url, timeoutMs = 8000, extraHeaders = {}) {
@@ -193,6 +199,10 @@ function saveSensors() {
 }
 
 function handlePresenceTransition(prevPresence, nextPresence, device) {
+  if (!isExtEnabled('esp32')) {
+    if (leaveStandbyTimer) { clearTimeout(leaveStandbyTimer); leaveStandbyTimer = null; }
+    return;
+  }
   if (typeof nextPresence !== 'boolean') return;
   const autoCfg = normalizeSensorAutomation(appConfig.sensorAutomation);
   if (nextPresence === true) {
@@ -236,6 +246,9 @@ function reportSensor(payload) {
 }
 
 function getSensorsSummary() {
+  if (!isExtEnabled('esp32')) {
+    return { primary: null, list: [], disabled: true };
+  }
   const now = Date.now();
   const list = Object.values(sensorMap).map(s => ({
     ...s,
@@ -255,6 +268,7 @@ const miHealth = createMiHealthStore({
 });
 
 async function syncMiHealthWithPc() {
+  if (!isExtEnabled('miHealth')) return { ok: false, disabled: true, miHealth: { ...miHealth.getSnapshot(), disabled: true } };
   if (!pcState.online) return { ok: false, offline: true, miHealth: miHealth.getSnapshot() };
   const res = await pcDock.proxyPcJson('/api/mi-health/sync', 'POST', {}, 4500);
   if (res && res.ok) {
@@ -266,6 +280,7 @@ async function syncMiHealthWithPc() {
 
 let syncingLifeMemory = false;
 async function syncLifeMemoryWithPc() {
+  if (!isExtEnabled('lifeMemory')) return { ok: false, disabled: true, msg: '共享生活记忆拓展已关闭' };
   if (syncingLifeMemory || !pcState.online) return { ok: false, offline: !pcState.online };
   syncingLifeMemory = true;
   try {
@@ -304,15 +319,17 @@ const pcDock = createPcDockController({
   fetchJson: fetchJsonWithTimeout,
   onPcNotifications: (items) => {
     pcNotifications = items;
-    lifeMemory.ingestNotifications(items);
+    if (isExtEnabled('lifeMemory')) lifeMemory.ingestNotifications(items);
   },
   onPcOnline: () => {
-    syncLifeMemoryWithPc();
+    if (isExtEnabled('lifeMemory')) syncLifeMemoryWithPc();
     refreshWidgets(false).catch(() => {});
   },
-  onPcMemoryMeta: () => syncLifeMemoryWithPc(),
+  onPcMemoryMeta: () => {
+    if (isExtEnabled('lifeMemory')) syncLifeMemoryWithPc();
+  },
   onPcStatus: (data) => {
-    if (data && data.miHealth) miHealth.applyPcSnapshot(data.miHealth);
+    if (isExtEnabled('miHealth') && data && data.miHealth) miHealth.applyPcSnapshot(data.miHealth);
   }
 });
 const pcState = pcDock.state;
@@ -416,14 +433,16 @@ const reminders = createReminderStore({
       title: `⏰ 提醒到点 (${hm})`,
       body: rem.text
     });
-    broadcastReminderSse(rem);
-    updateVoiceState({
-      state: 'speaking',
-      wakeWord: '⏰ 定时提醒',
-      transcript: `到点提醒 (${hm})`,
-      reply: `主人，提醒时间到啦：${rem.text}。`,
-      computeSource: 'reminder'
-    });
+    if (isExtEnabled('voice')) {
+      broadcastReminderSse(rem);
+      updateVoiceState({
+        state: 'speaking',
+        wakeWord: '⏰ 定时提醒',
+        transcript: `到点提醒 (${hm})`,
+        reply: `主人，提醒时间到啦：${rem.text}。`,
+        computeSource: 'reminder'
+      });
+    }
   }
 });
 
@@ -621,11 +640,12 @@ function buildUnifiedStatus() {
       compute,
       sensors,
       sensorAutomation: normalizeSensorAutomation(appConfig.sensorAutomation),
-      voice: voiceState,
+      extensions: normalizeExtensions(appConfig.extensions),
+      voice: isExtEnabled('voice') ? voiceState : { ...voiceState, state: 'idle', disabled: true },
       voicePrefs: normalizeVoicePrefs(appConfig.voice),
       memory: assistant.getMemoryStats(),
-      lifeMemory: lifeMemory.getSummary(),
-      miHealth: miHealth.getSnapshot(),
+      lifeMemory: { ...lifeMemory.getSummary(), disabled: !isExtEnabled('lifeMemory') },
+      miHealth: { ...miHealth.getSnapshot(), disabled: !isExtEnabled('miHealth') },
       reminders: reminders.getActive().slice(0, 12),
       pcMediaDucked: voiceDuck.isActive(),
       uiCommand: latestUiCommand
@@ -863,7 +883,8 @@ function createDeskCoreServer() {
         },
         tts: normalizeTtsConfig(appConfig.tts),
         voice: normalizeVoicePrefs(appConfig.voice),
-        sensorAutomation: normalizeSensorAutomation(appConfig.sensorAutomation)
+        sensorAutomation: normalizeSensorAutomation(appConfig.sensorAutomation),
+        extensions: normalizeExtensions(appConfig.extensions)
       });
     }
     if (urlPath === '/api/core/config' && req.method === 'POST') {
@@ -905,9 +926,43 @@ function createDeskCoreServer() {
       if (body.sensorAutomation) {
         appConfig.sensorAutomation = normalizeSensorAutomation({ ...appConfig.sensorAutomation, ...body.sensorAutomation });
       }
+      if (body.extensions) {
+        const prevVoice = isExtEnabled('voice');
+        appConfig.extensions = normalizeExtensions({ ...appConfig.extensions, ...body.extensions });
+        if (prevVoice && !appConfig.extensions.voice) {
+          broadcastVoiceCancel('ext-disabled');
+        }
+        if (!appConfig.extensions.esp32 && leaveStandbyTimer) {
+          clearTimeout(leaveStandbyTimer);
+          leaveStandbyTimer = null;
+        }
+      }
       saveConfig(CONFIG_FILE, appConfig);
       pcDock.pollPcNodeOnce();
-      return sendJson(res, 200, { ok: true, msg: '中枢节点与 AI 配置已保存并立即生效' });
+      return sendJson(res, 200, { ok: true, extensions: appConfig.extensions, msg: '配置已保存并立即生效' });
+    }
+
+    // 统一拓展模块开关接口（与 Desk Hub 同源）
+    if (urlPath === '/api/extensions' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, extensions: normalizeExtensions(appConfig.extensions) });
+    }
+    if (urlPath === '/api/extensions' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const patch = body.extensions && typeof body.extensions === 'object' ? body.extensions : body;
+      const prevVoice = isExtEnabled('voice');
+      appConfig.extensions = normalizeExtensions({ ...appConfig.extensions, ...patch });
+      saveConfig(CONFIG_FILE, appConfig);
+      if (prevVoice && !appConfig.extensions.voice) {
+        broadcastVoiceCancel('ext-disabled');
+      }
+      if (!appConfig.extensions.esp32 && leaveStandbyTimer) {
+        clearTimeout(leaveStandbyTimer);
+        leaveStandbyTimer = null;
+      }
+      if (appConfig.extensions.lifeMemory && pcState.online) syncLifeMemoryWithPc().catch(() => {});
+      if (appConfig.extensions.miHealth && pcState.online) syncMiHealthWithPc().catch(() => {});
+      return sendJson(res, 200, { ok: true, extensions: appConfig.extensions, msg: '拓展模块状态已更新' });
     }
 
     // 语音高级交互偏好同步
@@ -933,6 +988,9 @@ function createDeskCoreServer() {
 
     // PC 媒体自动暂避（串行化防竞态状态机）
     if (urlPath === '/api/voice/duck' && req.method === 'POST') {
+      if (!isExtEnabled('voice')) {
+        return sendJson(res, 200, { ok: true, skipped: true, disabled: true });
+      }
       const body = await readJsonBody(req);
       if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
       const act = String((body && body.action) || '').trim().toLowerCase();
@@ -1035,6 +1093,9 @@ function createDeskCoreServer() {
       return sendJson(res, 200, { ok: true, tts: appConfig.tts, msg: '语音音色配置已保存并同步' });
     }
     if (urlPath === '/api/tts/synthesize' && (req.method === 'POST' || req.method === 'GET')) {
+      if (!isExtEnabled('voice')) {
+        return sendJson(res, 503, { ok: false, disabled: true, msg: 'AI 语音助手拓展已关闭' });
+      }
       const body = req.method === 'POST' ? await readJsonBody(req) : {};
       if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '待合成文本过大' });
       const ttsCfg = normalizeTtsConfig(appConfig.tts);
@@ -1081,6 +1142,9 @@ function createDeskCoreServer() {
 
     // ESP32 / 外部传感器上报接口（含毫米波雷达落座唤醒/离座屏保联动）
     if (urlPath === '/api/sensor/report' && req.method === 'POST') {
+      if (!isExtEnabled('esp32')) {
+        return sendJson(res, 503, { ok: false, disabled: true, msg: 'ESP32 硬件外设拓展已关闭' });
+      }
       const body = await readJsonBody(req);
       if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
       const entry = reportSensor(body);
@@ -1119,6 +1183,9 @@ function createDeskCoreServer() {
       return sendJson(res, 200, { ok: true, seq: voiceCancelSeq });
     }
     if (urlPath === '/api/voice/state' && req.method === 'POST') {
+      if (!isExtEnabled('voice')) {
+        return sendJson(res, 503, { ok: false, disabled: true, voice: { ...voiceState, state: 'idle' }, cancelSeq: voiceCancelSeq });
+      }
       const body = await readJsonBody(req);
       if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
       const vs = updateVoiceState(body);
@@ -1152,6 +1219,9 @@ function createDeskCoreServer() {
 
     // 双轨 AI 语音指令处理入口（流式首句 TTS 预热 + 声纹来源可信保护 + 间接注入拦截）
     if (urlPath === '/api/assistant/command' && req.method === 'POST') {
+      if (!isExtEnabled('voice')) {
+        return sendJson(res, 503, { ok: false, disabled: true, reply: '', msg: 'AI 语音助手拓展已关闭' });
+      }
       const body = await readJsonBody(req);
       if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '指令文本过大' });
       const cmdText = String(body.text || body.transcript || '').trim();
@@ -1191,8 +1261,8 @@ function createDeskCoreServer() {
         getStatus: () => buildUnifiedStatus(),
         getNotifications: () => getMergedNotifications(),
         getReminders: () => reminders.getActive(),
-        getLifeMemoryPrompt: () => lifeMemory.buildPromptContext(),
-        getHealthPrompt: () => miHealth.buildPromptContext(),
+        getLifeMemoryPrompt: () => isExtEnabled('lifeMemory') ? lifeMemory.buildPromptContext() : '',
+        getHealthPrompt: () => isExtEnabled('miHealth') ? miHealth.buildPromptContext() : '',
         getAiConfig: () => appConfig.aiRouter,
         getPcComputeInfo: () => ({
           pcOnline: pcState.online,

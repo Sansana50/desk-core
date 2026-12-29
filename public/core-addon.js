@@ -263,11 +263,30 @@
     }
 
     const sensors = (core.sensors && core.sensors.list) || [];
-    if (el('cmSensorVal')) el('cmSensorVal').textContent = sensors.length ? `${sensors.length} 个硬件节点` : '等待 ESP32-S3 接入';
+    const exts = core.extensions || {};
+    const voiceOn = exts.voice !== false;
+    const esp32On = exts.esp32 !== false;
+
+    if (el('extDot_voice')) {
+      el('extDot_voice').className = 'ext-status-dot ' + (voiceOn ? 'on' : '');
+    }
+    if (el('extState_voice')) {
+      el('extState_voice').textContent = voiceOn ? (compute.labelZh || '已启用') : '已静默停用';
+    }
+    if (el('extDot_esp32')) {
+      el('extDot_esp32').className = 'ext-status-dot ' + (!esp32On ? '' : (sensors.length ? 'on' : 'warn'));
+    }
+    if (el('extState_esp32')) {
+      el('extState_esp32').textContent = !esp32On ? '已停用' : (sensors.length ? `${sensors.length} 个节点在线` : '等待传感器接入');
+    }
+
+    if (el('cmSensorVal')) el('cmSensorVal').textContent = !esp32On ? 'ESP32 拓展已停用' : (sensors.length ? `${sensors.length} 个硬件节点` : '等待 ESP32-S3 接入');
     if (el('cmSensorSub')) {
-      el('cmSensorSub').textContent = sensors.length
-        ? sensors.map(s => `${s.label}: ${s.tempC != null ? s.tempC + '°C' : ''} ${s.humidity != null ? s.humidity + '%' : ''} (${s.online ? '在线' : '离线'})`).join(' | ')
-        : `接口已就绪：POST http://${edge.lanIp || '127.0.0.1'}:${edge.port || 8890}/api/sensor/report`;
+      el('cmSensorSub').textContent = !esp32On
+        ? '开启右上角开关后自动接收雷达与温湿度上报'
+        : (sensors.length
+          ? sensors.map(s => `${s.label}: ${s.tempC != null ? s.tempC + '°C' : ''} ${s.humidity != null ? s.humidity + '%' : ''} (${s.online ? '在线' : '离线'})`).join(' | ')
+          : `接口已就绪：POST http://${edge.lanIp || '127.0.0.1'}:${edge.port || 8890}/api/sensor/report`);
     }
     if (el('cmNotifyEndpoint')) {
       el('cmNotifyEndpoint').textContent = `http://${edge.lanIp || '127.0.0.1'}:${edge.port || 8890}/api/notify`;
@@ -277,7 +296,9 @@
     }
     if (el('coreLifeMemDesc')) {
       const lm = core.lifeMemory;
-      if (lm && (lm.fileCount > 0 || lm.museCount > 0)) {
+      if (exts.lifeMemory === false) {
+        el('coreLifeMemDesc').textContent = '共享生活记忆拓展已停用（开启后自动同步 Documents\\DeskMemory 并注入小七上下文）';
+      } else if (lm && (lm.fileCount > 0 || lm.museCount > 0)) {
         const names = (lm.files || []).map(f => f.name).join('、') || '暂无文件';
         const pend = lm.pendingCount > 0 ? ` · 待回写 ${lm.pendingCount} 条` : '';
         const museTxt = lm.museCount > 0 ? ` · Muse 动态 ${lm.museCount} 条` : '';
@@ -288,7 +309,9 @@
     }
     if (el('coreMiHealthDesc')) {
       const mh = core.miHealth;
-      if (mh && mh.hasData) {
+      if (exts.miHealth === false) {
+        el('coreMiHealthDesc').textContent = '小米手环健康拓展已停用（已缓存数据保留于本地，开启后恢复同步与小七问答）';
+      } else if (mh && mh.hasData) {
         const parts = [];
         if (mh.steps > 0) parts.push(`今日 ${mh.steps} 步`);
         if (mh.sleepText) parts.push(`睡眠 ${mh.sleepText}${mh.sleepScore ? '(' + mh.sleepScore + '分)' : ''}`);
@@ -383,8 +406,9 @@
       restorePcTileLabels();
     }
 
-    // 语音浮窗 + 中枢弹窗同步 + 定时提醒列表 + 语音触发的本机 UI 指令（如启动番茄钟）
-    renderVoiceHud(core.voice, core.compute, true);
+    // 语音浮窗（若 AI 语音拓展已关闭则强制彻底静默隐藏）+ 中枢弹窗同步 + 定时提醒列表 + UI 指令
+    const voiceEnabled = !(core.extensions && core.extensions.voice === false);
+    renderVoiceHud(voiceEnabled ? core.voice : { state: 'idle' }, core.compute, true);
     renderCoreModal(core);
     renderRemindersList(core.reminders || []);
     if (el('btnClearMemory') && core.memory) {
@@ -705,10 +729,8 @@
     }
   };
 
-  // 打开中枢节点管理弹窗并加载可编辑配置
-  window.openCoreModal = async function () {
-    if (typeof openModal === 'function') openModal('modalCore');
-    else if (el('modalCore')) el('modalCore').classList.add('open');
+  // 加载中枢与全部拓展可编辑配置（中枢弹窗与「设置 → 拓展」共用）
+  async function loadCoreConfigIntoForms() {
     if (latestCore) renderCoreModal(latestCore);
     try {
       const res = await getFetcher()('./api/core/config', { cache: 'no-store' });
@@ -761,16 +783,45 @@
         window.refreshOpenCodeGoModels(false);
       }
     } catch (_) {}
+  }
+
+  window.onExtensionsTabOpen = function () {
+    loadCoreConfigIntoForms();
+  };
+  window.onExtensionPanelOpen = function () {
+    loadCoreConfigIntoForms();
   };
 
-  window.saveCoreNodeConfig = async function () {
-    const goKeyVal = el('coreGoKey') ? el('coreGoKey').value.trim() : '';
-    let providerVal = el('coreAiProvider') ? el('coreAiProvider').value : 'opencode';
-    // 若用户刚刚填入了 OpenCode Go Key 而忘了切引擎下拉，自动帮切到 opencode-go
-    if (goKeyVal && providerVal === 'opencode') {
-      providerVal = 'opencode-go';
-      if (el('coreAiProvider')) el('coreAiProvider').value = 'opencode-go';
+  // 打开中枢节点管理弹窗并加载可编辑配置
+  window.openCoreModal = async function () {
+    if (typeof openModal === 'function') openModal('modalCore');
+    else if (el('modalCore')) el('modalCore').classList.add('open');
+    await loadCoreConfigIntoForms();
+  };
+
+  async function postCoreConfigPatch(payload, okFallback) {
+    try {
+      const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
+      const res = await fetcher('./api/core/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const d = await res.json();
+      if (d.ok) {
+        if (el('coreGoKey')) el('coreGoKey').value = '';
+        if (el('coreCloudKey')) el('coreCloudKey').value = '';
+        if (el('corePcToken')) el('corePcToken').value = '';
+        await loadCoreConfigIntoForms();
+      }
+      if (typeof showToast === 'function') showToast(d.msg || (d.ok ? okFallback : '保存失败'));
+      if (d.ok && typeof pollStatus === 'function') setTimeout(pollStatus, 350);
+    } catch (_) {
+      if (typeof showToast === 'function') showToast('保存配置失败');
     }
+  }
+
+  window.savePcNodeConfig = async function () {
     const payload = {
       pcNode: {
         name: el('corePcName') ? el('corePcName').value.trim() : '',
@@ -778,7 +829,21 @@
         mac: el('corePcMac') ? el('corePcMac').value.trim() : '',
         broadcast: el('corePcBcast') ? el('corePcBcast').value.trim() : '',
         computeUrl: el('corePcComputeUrl') ? el('corePcComputeUrl').value.trim() : ''
-      },
+      }
+    };
+    const pcTokVal = el('corePcToken') ? el('corePcToken').value.trim() : '';
+    if (pcTokVal) payload.pcNode.token = pcTokVal;
+    await postCoreConfigPatch(payload, '主机节点配置已保存');
+  };
+
+  window.saveVoiceExtensionConfig = async function () {
+    const goKeyVal = el('coreGoKey') ? el('coreGoKey').value.trim() : '';
+    let providerVal = el('coreAiProvider') ? el('coreAiProvider').value : 'opencode';
+    if (goKeyVal && providerVal === 'opencode') {
+      providerVal = 'opencode-go';
+      if (el('coreAiProvider')) el('coreAiProvider').value = 'opencode-go';
+    }
+    const payload = {
       aiRouter: {
         provider: providerVal,
         preferPcCompute: true,
@@ -800,36 +865,26 @@
         followUpEnabled: !el('coreVoiceFollowUp') || el('coreVoiceFollowUp').value !== '0',
         followUpSec: el('coreVoiceFollowUp') && parseInt(el('coreVoiceFollowUp').value, 10) > 0 ? parseInt(el('coreVoiceFollowUp').value, 10) : 5,
         autoDuckPcMedia: !!(el('coreVoiceAutoDuck') && el('coreVoiceAutoDuck').value === '1')
-      },
+      }
+    };
+    if (goKeyVal) payload.aiRouter.opencodeGoApiKey = goKeyVal;
+    const keyVal = el('coreCloudKey') ? el('coreCloudKey').value.trim() : '';
+    if (keyVal) payload.aiRouter.cloudApiKey = keyVal;
+    await postCoreConfigPatch(payload, 'AI 语音拓展配置已保存');
+  };
+
+  window.saveEsp32ExtensionConfig = async function () {
+    const payload = {
       sensorAutomation: {
         wakeOnPresence: !el('coreSensorWake') || el('coreSensorWake').value !== '0',
         standbyOnLeaveSec: el('coreSensorLeave') ? (parseInt(el('coreSensorLeave').value, 10) || 0) : 0
       }
     };
-    const pcTokVal = el('corePcToken') ? el('corePcToken').value.trim() : '';
-    if (pcTokVal) payload.pcNode.token = pcTokVal;
-    if (goKeyVal) payload.aiRouter.opencodeGoApiKey = goKeyVal;
-    const keyVal = el('coreCloudKey') ? el('coreCloudKey').value.trim() : '';
-    if (keyVal) payload.aiRouter.cloudApiKey = keyVal;
+    await postCoreConfigPatch(payload, 'ESP32 传感器联动配置已保存');
+  };
 
-    try {
-      const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
-      const res = await fetcher('./api/core/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const d = await res.json();
-      if (d.ok) {
-        if (el('coreGoKey')) el('coreGoKey').value = '';
-        if (el('coreCloudKey')) el('coreCloudKey').value = '';
-        window.openCoreModal();
-      }
-      if (typeof showToast === 'function') showToast(d.msg || (d.ok ? '已保存' : '保存失败'));
-      if (d.ok && typeof pollStatus === 'function') setTimeout(pollStatus, 350);
-    } catch (_) {
-      if (typeof showToast === 'function') showToast('保存中枢节点配置失败');
-    }
+  window.saveCoreNodeConfig = async function () {
+    await window.savePcNodeConfig();
   };
 
   window.triggerWakeOnLan = async function () {
@@ -888,6 +943,11 @@
 
   window.triggerVoiceHudDemo = async function () {
     if (el('modalCore')) el('modalCore').classList.remove('open');
+    if (el('modalSettings')) el('modalSettings').classList.remove('open');
+    if (latestCore && latestCore.extensions && latestCore.extensions.voice === false) {
+      if (typeof showToast === 'function') showToast('请先在「⚙️ 设置 → 🧩 拓展」中开启 AI 语音助手');
+      return;
+    }
     if (typeof doAction === 'function') await doAction('demo-voice');
   };
 

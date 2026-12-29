@@ -211,6 +211,44 @@ test('Desk Core HTTP Server 集成测试：全路由口令保护与 ESP32 毫米
     // 畸形编码 URL 与穿越路径安全防护
     assert.equal((await fetch(`${base}/%E0%A4%A`)).status, 400);
     assert.equal((await fetch(`${base}/..%2fpackage.json`)).status, 404);
+
+    // 统一拓展开关真停用校验：关闭 voice / esp32 后对应接口立即返回 503 且状态静默
+    const offExt = await fetch(`${base}/api/extensions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DeskHub-Token': 'core-test-secret' },
+      body: JSON.stringify({ voice: false, esp32: false, miHealth: false, lifeMemory: false })
+    });
+    assert.equal(offExt.status, 200);
+    const offBody = await offExt.json();
+    assert.equal(offBody.extensions.voice, false);
+    assert.equal(offBody.extensions.esp32, false);
+
+    assert.equal((await fetch(`${base}/api/assistant/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DeskHub-Token': 'core-test-secret' },
+      body: JSON.stringify({ text: '现在几点了' })
+    })).status, 503);
+    assert.equal((await fetch(`${base}/api/voice/state`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DeskHub-Token': 'core-test-secret' },
+      body: JSON.stringify({ state: 'listening' })
+    })).status, 503);
+    assert.equal((await fetch(`${base}/api/tts/synthesize?text=hi`, {
+      headers: { 'X-DeskHub-Token': 'core-test-secret' }
+    })).status, 503);
+    assert.equal((await fetch(`${base}/api/sensor/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DeskHub-Token': 'core-test-secret' },
+      body: JSON.stringify({ device: 'esp32-off-test', presence: true })
+    })).status, 503);
+
+    // 恢复全部拓展开启
+    const onExt = await fetch(`${base}/api/extensions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DeskHub-Token': 'core-test-secret' },
+      body: JSON.stringify({ voice: true, esp32: true, miHealth: true, lifeMemory: true })
+    });
+    assert.equal(onExt.status, 200);
   } finally {
     if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
     else process.env.DESK_CORE_TOKEN = prevTok;

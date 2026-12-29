@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.6.2-0ea5e9?style=flat-square" alt="Version v1.6.2" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.7.0-0ea5e9?style=flat-square" alt="Version v1.7.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
-  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.6.2%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.7.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/TTS-Stream--Prewarmed%20Edge%2024kHz%20%2B%20VITS-8b5cf6?style=flat-square" alt="Stream-Prewarmed Edge Neural TTS" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
@@ -22,7 +22,9 @@
 
 ---
 
-## v1.6.2 核心亮点
+## v1.7.0 核心亮点
+
+- **🧩 极简核心底座 + 统一拓展中心（`⚙️ 设置 → 🧩 拓展` · 同源 `Desk Hub v4.2.0`）**：将 **AI 语音助手（小七）**、**ESP32-S3 硬件外设**、**小米手环健康**、**Muse 共享生活记忆** 统一收拢为带真实前后端开关与二级配置页的可插拔拓展模块；左侧中枢弹窗瘦身为纯净一屏算力坞状态，关闭语音拓展时浮窗、播报与语音接口一并彻底静默。
 
 - **⌚ 小米手环健康数据 24h 离线缓存 + 小七语音健康问答（联动 `Desk Hub v4.1.0` + `Mi Health Pro`）**：主力机本地回环同步小米手环步数、心率/静息心率、睡眠分期与评分、血氧与近 7 日趋势，自动写入 `DeskMemory\health.md` 并原子缓存至平板本地——电脑关机也能 24h 问小七「我昨晚睡了多久 / 今天走了多少步」。
 
@@ -56,7 +58,7 @@
   │  • ESP32-S3 传感器节点（温湿度 / 人体雷达 / 光照）       │
   └───────────────────────────┬──────────────────────────────┘
                               ▼
-  ┌─────────── Desk Core v1.6.2 (24/7 平板 Termux / SBC) ────┐
+  ┌─────────── Desk Core v1.7.0 (24/7 平板 Termux / SBC) ────┐
   │  • 独立自治：时钟 / 天气 / 24h 通知+验证码 / 定时提醒    │
   │  • 硬件唤醒：原生 UDP Wake-on-LAN 魔术包一键开台式机     │
   │  • 语音中枢：多轮记忆 AI 大脑 + 分句 Edge 24kHz 神经语音 │
