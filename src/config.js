@@ -51,7 +51,8 @@ const DEFAULT_CORE_CONFIG = {
     mac: '',
     broadcast: '255.255.255.255',
     token: '',
-    computeUrl: ''
+    computeUrl: '',
+    wakeServiceUrl: ''
   },
   aiRouter: {
     provider: 'opencode',
@@ -117,7 +118,8 @@ function normalizePcNode(raw) {
     mac: String(src.mac || d.mac).trim().toUpperCase().slice(0, 32),
     broadcast: String(src.broadcast || d.broadcast).trim().slice(0, 32) || '255.255.255.255',
     token: String(src.token || '').trim().slice(0, 128),
-    computeUrl: String(src.computeUrl !== undefined ? src.computeUrl : d.computeUrl).trim().replace(/\/+$/, '')
+    computeUrl: String(src.computeUrl !== undefined ? src.computeUrl : d.computeUrl).trim().replace(/\/+$/, ''),
+    wakeServiceUrl: String(src.wakeServiceUrl !== undefined ? src.wakeServiceUrl : d.wakeServiceUrl).trim().replace(/\/+$/, '').slice(0, 200)
   };
 }
 

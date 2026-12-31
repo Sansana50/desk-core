@@ -58,6 +58,7 @@ const { createWidgetFetcher } = require('./src/widgets');
 const { createReminderStore, parseReminderActionSpec } = require('./src/reminders');
 const { createVoiceDuckController } = require('./src/voice-duck');
 const { createPcDockController } = require('./src/pc-dock');
+const { smartWakePc } = require('./src/pc-wake');
 const { createLifeMemoryStore } = require('./src/life-memory');
 const { createMiHealthStore } = require('./src/mi-health');
 const { readEdgeMemory } = require('./src/edge-telemetry');
@@ -1251,24 +1252,25 @@ function createDeskCoreServer() {
       return;
     }
 
-    // Wake-on-LAN 远程开机
+    // 智能两阶段唤醒：先尝试唤醒电脑 Desk Hub 服务，确认主机确实离线才发 UDP WOL 魔术包
     if (urlPath === '/api/wol' && req.method === 'POST') {
       const body = await readJsonBody(req);
       if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
-      const mac = String(body.mac || appConfig.pcNode.mac || '').trim();
-      const broadcast = String(body.broadcast || appConfig.pcNode.broadcast || '255.255.255.255').trim();
-      if (!mac) return sendJson(res, 400, { ok: false, msg: '尚未配置主力主机 MAC 地址' });
       try {
-        const r = await wol.sendWakeOnLan(mac, { broadcast, ports: [9, 7], repeats: 2 });
-        pcDock.markWaking(90000);
-        return sendJson(res, 200, {
-          ok: true,
-          mac: r.mac,
-          sent: r.sent,
-          msg: `⚡ 已向 ${appConfig.pcNode.name || mac} 发送唤醒魔术包，等待开机上线…`
+        const r = await smartWakePc({
+          pcNode: appConfig.pcNode,
+          mac: body.mac,
+          broadcast: body.broadcast,
+          forceWol: body.forceWol === true,
+          getPcHeaders: () => pcDock.getPcHeaders(),
+          pollPcNodeOnce: () => pcDock.pollPcNodeOnce(),
+          markWaking: (ms) => pcDock.markWaking(ms),
+          sendWakeOnLan: (m, o) => wol.sendWakeOnLan(m, o)
         });
+        const status = r.ok ? 200 : (r.stage === 'missing-mac' ? 400 : (r.authError ? 401 : 409));
+        return sendJson(res, status, r);
       } catch (err) {
-        return sendJson(res, 500, { ok: false, msg: 'WOL 发送失败：' + (err && err.message) });
+        return sendJson(res, 500, { ok: false, msg: '唤醒失败：' + (err && err.message) });
       }
     }
 
@@ -1569,11 +1571,15 @@ function createDeskCoreServer() {
         executeAction: async (act) => {
           const a = String(act || '').trim();
           if (a === 'wol' || a === 'wol-pc') {
-            if (!appConfig.pcNode.mac) return { ok: false, msg: '未配置主机 MAC 地址' };
             try {
-              await wol.sendWakeOnLan(appConfig.pcNode.mac, { broadcast: appConfig.pcNode.broadcast });
-              pcDock.markWaking(90000);
-              return { ok: true, msg: '已发送 WOL 魔术包' };
+              const r = await smartWakePc({
+                pcNode: appConfig.pcNode,
+                getPcHeaders: () => pcDock.getPcHeaders(),
+                pollPcNodeOnce: () => pcDock.pollPcNodeOnce(),
+                markWaking: (ms) => pcDock.markWaking(ms),
+                sendWakeOnLan: (m, o) => wol.sendWakeOnLan(m, o)
+              });
+              return r;
             } catch (e) {
               return { ok: false, msg: e.message };
             }
@@ -1822,11 +1828,18 @@ function createDeskCoreServer() {
       }
       if (act === 'wol-pc') {
         try {
-          await wol.sendWakeOnLan(appConfig.pcNode.mac, { broadcast: appConfig.pcNode.broadcast });
-          pcDock.markWaking(90000);
-          return sendJson(res, 200, { ok: true, msg: `⚡ 已向 ${appConfig.pcNode.name} 发送魔术包，等待开机…` });
+          const r = await smartWakePc({
+            pcNode: appConfig.pcNode,
+            forceWol: body.forceWol === true,
+            getPcHeaders: () => pcDock.getPcHeaders(),
+            pollPcNodeOnce: () => pcDock.pollPcNodeOnce(),
+            markWaking: (ms) => pcDock.markWaking(ms),
+            sendWakeOnLan: (m, o) => wol.sendWakeOnLan(m, o)
+          });
+          const status = r.ok ? 200 : (r.stage === 'missing-mac' ? 400 : (r.authError ? 401 : 409));
+          return sendJson(res, status, r);
         } catch (e) {
-          return sendJson(res, 500, { ok: false, msg: 'WOL 发送失败：' + e.message });
+          return sendJson(res, 500, { ok: false, msg: '唤醒失败：' + e.message });
         }
       }
       if (act === 'demo-voice') {

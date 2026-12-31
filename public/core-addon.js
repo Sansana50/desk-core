@@ -887,19 +887,48 @@
     await window.savePcNodeConfig();
   };
 
+  let wolInFlight = false;
+  let forceWolArmUntil = 0;
+
   window.triggerWakeOnLan = async function () {
+    if (wolInFlight) return;
+    wolInFlight = true;
+    const btn = el('wolWakeBtn');
+    const txt = el('wolWakeTxt');
+    const prevLabel = txt ? txt.textContent : '一键开机';
+    const shouldForce = Date.now() < forceWolArmUntil;
+    forceWolArmUntil = 0;
+    if (btn) btn.classList.add('waking');
+    if (txt) txt.textContent = shouldForce ? '发送 WOL…' : '检测唤醒中…';
     try {
       const fetcher = typeof apiFetch === 'function' ? apiFetch : fetch;
       const res = await fetcher('./api/wol', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({})
+        body: JSON.stringify(shouldForce ? { forceWol: true } : {})
       });
       const d = await res.json();
-      if (typeof showToast === 'function') showToast(d.msg || (d.ok ? '⚡ WOL 魔术包已发送' : '发送失败'));
-      if (typeof pollStatus === 'function') setTimeout(pollStatus, 300);
+      if (d && d.canForceWol) {
+        forceWolArmUntil = Date.now() + 15000;
+        if (btn) btn.classList.remove('waking');
+        if (txt) txt.textContent = '再点强制开机';
+        setTimeout(() => {
+          if (Date.now() >= forceWolArmUntil && el('wolWakeTxt') && el('wolWakeTxt').textContent === '再点强制开机') {
+            el('wolWakeTxt').textContent = '一键开机';
+          }
+        }, 15200);
+      } else if (!d || !d.wolSent) {
+        if (btn) btn.classList.remove('waking');
+        if (txt) txt.textContent = d && d.ok ? '已重新挂载' : prevLabel;
+      }
+      if (typeof showToast === 'function') showToast((d && d.msg) || (d && d.ok ? '⚡ 唤醒指令已执行' : '唤醒失败'));
+      if (typeof pollStatus === 'function') setTimeout(pollStatus, d && d.serviceWoken ? 150 : 350);
     } catch (_) {
-      if (typeof showToast === 'function') showToast('发送 WOL 魔术包失败');
+      if (btn) btn.classList.remove('waking');
+      if (txt) txt.textContent = prevLabel;
+      if (typeof showToast === 'function') showToast('发送唤醒请求失败');
+    } finally {
+      wolInFlight = false;
     }
   };
 

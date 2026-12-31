@@ -203,7 +203,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/health` | `GET` | Health check, mode (`pc-docked` / `autonomous`), version, and UI heartbeat |
 | `/api/status` | `GET` | Unified status (accurate edge memory/CPU, PC dock telemetry, weather, sensors, voice state) |
 | `/qr` / `/api/network` | `GET` | QR pairing page and LAN/Tailscale URLs (auto-embeds token for trusted origins) |
-| `/api/wol` | `POST` | Broadcasts UDP Wake-on-LAN magic packet (ports 9 & 7) |
+| `/api/wol` | `POST` | Two-stage smart wake: first tries waking PC `Desk Hub` via Wake Guard (`:8898`), sending UDP WOL only when host is confirmed offline |
 | `/api/core/config` | `GET` / `POST` | Read/update PC Node, WOL, AI router, voiceprint policy, and TTS config |
 | `/api/extensions` | `GET` / `POST` | Toggle Voice, ESP32, Xiaomi Band Health, and Shared Life Memory modules |
 | `/api/assistant/command` | `POST` | Dual-track voice command handler with speaker policy & actions |

@@ -132,7 +132,7 @@ const TOOLS = [
   },
   {
     name: 'wake_pc',
-    description: 'Send a UDP Wake-on-LAN magic packet from the always-on Desk Core tablet to power on the desk PC.',
+    description: 'Smart two-stage PC wake from Desk Core: first checks/wakes the PC Desk Hub service if the PC is actually online, and only broadcasts a UDP Wake-on-LAN magic packet when the host is confirmed offline (unless forceWol is true).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -143,6 +143,10 @@ const TOOLS = [
         broadcast: {
           type: 'string',
           description: 'Optional LAN broadcast IPv4 address (e.g., "192.168.1.255"). Omit to use Desk Core default.'
+        },
+        forceWol: {
+          type: 'boolean',
+          description: 'Skip host/service checks and force sending the UDP WOL magic packet immediately. Default: false.'
         }
       },
       additionalProperties: false
@@ -383,7 +387,8 @@ function createMcpHandler({ coreUrl, coreToken = '', fetchImpl = fetch } = {}) {
       const payload = {};
       if (args.mac) payload.mac = String(args.mac).trim();
       if (args.broadcast) payload.broadcast = String(args.broadcast).trim();
-      const res = await callCoreApi('/api/wol', 'POST', payload, 8000);
+      if (args.forceWol === true) payload.forceWol = true;
+      const res = await callCoreApi('/api/wol', 'POST', payload, 12000);
       return res;
     }
 

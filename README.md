@@ -214,7 +214,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/health` | `GET` | 健康检查、模式（`pc-docked` / `autonomous`）、版本号与浏览器活跃心跳 |
 | `/api/status` | `GET` | 统一实时状态（边缘真实内存与负载、PC 挂载遥测、天气、传感器、语音状态） |
 | `/qr` / `/api/network` | `GET` | 扫码连接页与局域网/Tailscale 地址列表（本机与已认证端自动内嵌配对口令） |
-| `/api/wol` | `POST` | 发送 UDP Wake-on-LAN 魔术包（端口 9 & 7）唤醒主力主机 |
+| `/api/wol` | `POST` | 两阶段智能唤醒：先尝试经 PC 唤醒守卫（`:8898`）拉起 `Desk Hub` 服务，确认主机确实离线才发 UDP WOL 魔术包 |
 | `/api/core/config` | `GET` / `POST` | 读写 PC 节点、WOL、AI 路由、声纹策略与 TTS 配置 |
 | `/api/extensions` | `GET` / `POST` | 启停语音助手、ESP32 传感器、小米手环健康、共享记忆拓展模块 |
 | `/api/assistant/command` | `POST` | 双轨语音指令入口（声纹分级 + 本地快车道 + AI 动作） |

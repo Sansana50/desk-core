@@ -375,6 +375,9 @@ body.core-autonomous .pc-only-btn {
   transform: translate3d(-50%, 0, 0) scale(1);
   transition: opacity .24s ease, transform .38s cubic-bezier(.22, 1.18, .36, 1), border-color .28s ease, visibility 0s;
 }
+body.immersive-mode .voice-hud {
+  bottom: 1.75rem;
+}
 .voice-hud.state-thinking {
   border-color: rgba(192, 132, 252, 0.62);
   box-shadow: 0 1rem 2.75rem rgba(0, 0, 0, 0.72), 0 0 1.85rem rgba(192, 132, 252, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.24);
@@ -484,15 +487,21 @@ body.core-autonomous .pc-only-btn {
 .voice-head {
   display: flex;
   align-items: center;
-  gap: 0.45rem;
-  font-size: 0.72rem;
+  flex-wrap: wrap;
+  gap: 0.42rem;
+  font-size: 0.75rem;
   color: #93c5fd;
   font-weight: 700;
+  line-height: 1.25;
+}
+#voiceHudState {
+  white-space: nowrap;
 }
 .voice-route-tag {
-  padding: 0.08rem 0.45rem;
+  padding: 0.1rem 0.5rem;
   border-radius: 999px;
   font-size: 0.66rem;
+  white-space: nowrap;
   background: rgba(56, 189, 248, 0.16);
   border: 1px solid rgba(56, 189, 248, 0.3);
   color: #bae6fd;
@@ -500,10 +509,11 @@ body.core-autonomous .pc-only-btn {
 .voice-speaker-tag {
   display: inline-flex;
   align-items: center;
-  padding: 0.08rem 0.45rem;
+  padding: 0.1rem 0.5rem;
   border-radius: 999px;
   font-size: 0.66rem;
   font-weight: 700;
+  white-space: nowrap;
 }
 .voice-speaker-tag.owner {
   background: rgba(52, 211, 153, 0.2);
