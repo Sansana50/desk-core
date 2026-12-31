@@ -8,10 +8,15 @@ const path = require('node:path');
 const {
   isAllowedIP,
   isRequestAuthorized,
+  buildPairingUrl,
   normalizeVoicePrefs,
   normalizePcNode,
   maskSecret
 } = require('../src/config');
+const {
+  parseLinuxMemInfo,
+  readEdgeMemory
+} = require('../src/edge-telemetry');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 
@@ -38,6 +43,46 @@ test('isRequestAuthorized 支持 Header Bearer 与 Query Token 校验', () => {
   assert.equal(isRequestAuthorized({ headers: { 'x-deskhub-token': 'my-secret' } }, urlPlain, 'my-secret'), true);
   assert.equal(isRequestAuthorized({ headers: {} }, urlWithTok, 'my-secret'), true);
   assert.equal(isRequestAuthorized({ headers: {} }, urlPlain, 'my-secret'), false);
+  assert.equal(buildPairingUrl('http://192.168.1.20:8890/', 'tok#1'), 'http://192.168.1.20:8890/#token=tok%231');
+});
+
+test('边缘内存遥测：Linux /proc/meminfo 优先使用 MemAvailable 剔除可回收缓存误报，非 Linux 平滑回退', () => {
+  const sampleMemInfo = [
+    'MemTotal:        3774874 kB',
+    'MemFree:          450000 kB',
+    'MemAvailable:    1509950 kB',
+    'Buffers:           80000 kB',
+    'Cached:          1050000 kB',
+    'SReclaimable:      90000 kB',
+    'SwapTotal:       2097152 kB',
+    'SwapFree:        1572864 kB'
+  ].join('\n');
+
+  const parsed = parseLinuxMemInfo(sampleMemInfo);
+  assert.ok(parsed);
+  assert.equal(parsed.totalBytes, 3774874 * 1024);
+  assert.equal(parsed.availableBytes, 1509950 * 1024);
+
+  const linuxMem = readEdgeMemory({
+    platform: 'linux',
+    fsMod: { readFileSync: () => sampleMemInfo },
+    osMod: { totalmem: () => 3774874 * 1024, freemem: () => 450000 * 1024 }
+  });
+  assert.equal(linuxMem.memSource, 'proc-meminfo');
+  // 按 MemAvailable 计算真实占用为 60%，而不是 os.freemem 算出的虚高 88%
+  assert.equal(linuxMem.memPercent, 60);
+  assert.ok(linuxMem.memAvailableGB >= 1.4 && linuxMem.memAvailableGB <= 1.5);
+  assert.ok(linuxMem.memCacheGB >= 1.1);
+  assert.equal(linuxMem.swapTotalGB, 2);
+  assert.equal(linuxMem.swapUsedGB, 0.5);
+
+  const winMem = readEdgeMemory({
+    platform: 'win32',
+    osMod: { totalmem: () => 4 * 1024 ** 3, freemem: () => 1 * 1024 ** 3 }
+  });
+  assert.equal(winMem.memSource, 'os-freemem');
+  assert.equal(winMem.memPercent, 75);
+  assert.equal(winMem.memAvailableGB, 1);
 });
 
 test('normalizeVoicePrefs 默认不打断电脑音乐且限制追问秒数范围', () => {

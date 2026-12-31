@@ -170,6 +170,15 @@ test('Desk Core HTTP Server 集成测试：全路由口令保护与 ESP32 毫米
     assert.equal(h.version, CORE_VERSION);
     assert.equal(h.authRequired, true);
 
+    // 本机访问 /api/network 与 /qr 自动在二维码内嵌配对口令，且页面明文不直接回显口令
+    const net = await (await fetch(`${base}/api/network`)).json();
+    assert.equal(net.ok, true);
+    assert.equal(net.authRequired, true);
+    assert.equal(net.tokenEmbedded, true);
+    const qrPage = await (await fetch(`${base}/qr`)).text();
+    assert.match(qrPage, /已自动内嵌访问口令/);
+    assert.equal(qrPage.includes('core-test-secret'), false, '/qr HTML 文本不得明文泄露访问口令');
+
     // 之前漏鉴权的 /api/life-memory、/api/voice/duck 与 /api/voice/stream 现必须拦截无口令请求
     assert.equal((await fetch(`${base}/api/life-memory`)).status, 401);
     assert.equal((await fetch(`${base}/api/voice/duck`, { method: 'POST', body: '{}' })).status, 401);

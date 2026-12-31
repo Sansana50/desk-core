@@ -34,6 +34,7 @@ const {
   isAllowedIP,
   getAuthToken,
   isRequestAuthorized,
+  buildPairingUrl,
   validateExternalHttpUrl,
   guardCustomActionsWrite,
   writeJsonAtomicSync,
@@ -57,6 +58,7 @@ const { createVoiceDuckController } = require('./src/voice-duck');
 const { createPcDockController } = require('./src/pc-dock');
 const { createLifeMemoryStore } = require('./src/life-memory');
 const { createMiHealthStore } = require('./src/mi-health');
+const { readEdgeMemory } = require('./src/edge-telemetry');
 
 const CORE_VERSION = '1.7.0';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
@@ -523,7 +525,13 @@ let edgeTelemetry = {
   cpuPercent: 0,
   memTotalGB: 0,
   memUsedGB: 0,
+  memAvailableGB: 0,
+  memFreeGB: 0,
+  memCacheGB: 0,
   memPercent: 0,
+  swapTotalGB: 0,
+  swapUsedGB: 0,
+  memSource: 'os-freemem',
   uptimeSec: 0
 };
 
@@ -533,9 +541,7 @@ function sampleEdgeTelemetry() {
   const dIdle = now.idle - prevEdgeCpu.idle;
   prevEdgeCpu = now;
   const pct = dTotal > 0 ? Math.max(0, Math.min(100, Math.round((1 - dIdle / dTotal) * 100))) : 0;
-  const total = os.totalmem() || 1;
-  const free = os.freemem();
-  const used = Math.max(0, total - free);
+  const mem = readEdgeMemory();
   edgeTelemetry = {
     hostname: os.hostname(),
     platform: process.platform,
@@ -543,9 +549,7 @@ function sampleEdgeTelemetry() {
     nodeVersion: process.version,
     cpuCores: (os.cpus() || []).length || 1,
     cpuPercent: pct,
-    memTotalGB: +(total / 1024 ** 3).toFixed(1),
-    memUsedGB: +(used / 1024 ** 3).toFixed(1),
-    memPercent: Math.round((used / total) * 100),
+    ...mem,
     uptimeSec: Math.floor(process.uptime())
   };
 }
@@ -571,7 +575,7 @@ function buildUnifiedStatus() {
     cpuHistory: [],
     memTotalGB: edgeTelemetry.memTotalGB,
     memUsedGB: edgeTelemetry.memUsedGB,
-    memFreeGB: +(Math.max(0, edgeTelemetry.memTotalGB - edgeTelemetry.memUsedGB)).toFixed(1),
+    memFreeGB: edgeTelemetry.memAvailableGB || +(Math.max(0, edgeTelemetry.memTotalGB - edgeTelemetry.memUsedGB)).toFixed(1),
     memPercent: edgeTelemetry.memPercent,
     uptimeSec: edgeTelemetry.uptimeSec,
     gpu: null,
@@ -655,7 +659,7 @@ function buildUnifiedStatus() {
 }
 
 // ==================== 局域网地址发现与扫码页 ====================
-function getNetworkUrls() {
+function getNetworkUrls({ embedToken = '' } = {}) {
   const ifaces = os.networkInterfaces();
   const lanList = [];
   const tsList = [];
@@ -686,11 +690,54 @@ function getNetworkUrls() {
     }
   }
   lanList.sort((a, b) => a.priority - b.priority || a.ip.localeCompare(b.ip));
+  const tok = String(embedToken || '').trim();
   return [...lanList, ...tsList].map(item => {
+    const qrPayload = tok ? buildPairingUrl(item.url, tok) : item.url;
     let qrSvg = '';
-    try { qrSvg = qr.toSvg(item.url, { quiet: 3 }); } catch (_) {}
-    return { ...item, qrSvg };
+    try { qrSvg = qr.toSvg(qrPayload, { quiet: 3 }); } catch (_) {}
+    return { ...item, qrSvg, tokenEmbedded: !!tok };
   });
+}
+
+function renderCoreQrConnectPage({ embedToken = '', authRequired = false } = {}) {
+  const tok = String(embedToken || '').trim();
+  const urls = getNetworkUrls({ embedToken: tok });
+  const tokenBanner = tok
+    ? `<div class="tip" style="border-color:rgba(52,211,153,.35);color:#a7f3d0">🔐 <b>已自动内嵌访问口令</b>：扫码打开后自动完成配对并清洗地址栏，无需手动输入。</div>`
+    : (authRequired
+      ? `<div class="tip" style="border-color:rgba(245,158,11,.35);color:#fde68a">🔒 <b>已启用口令保护</b>：请在本机打开 <code>http://127.0.0.1:${PORT}/qr</code> 扫码自动配对，或在设置中手动输入 <code>DESK_CORE_TOKEN</code>。</div>`
+      : '');
+  const cards = urls.length ? urls.map(u => `
+    <div class="card">
+      <div class="badge ${u.type}">${u.type === 'tailscale' ? 'Tailscale 异地/内网' : '局域网 Wi-Fi / LAN'}</div>
+      <div class="qr">${u.qrSvg}</div>
+      <div class="iface">${u.iface}</div>
+      <a class="url" href="${u.url}" target="_blank">${u.url}</a>
+    </div>
+  `).join('') : `<div class="empty">未检测到可用局域网 IPv4 地址。<br/>本机访问：<a class="url" href="http://127.0.0.1:${PORT}/">http://127.0.0.1:${PORT}/</a></div>`;
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Desk Core · 扫码连接 / QR Connect</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{min-height:100vh;background:#070c17;color:#e2edf9;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:28px 18px;gap:20px}
+  h1{font-size:22px;font-weight:800}
+  .sub{font-size:14px;color:#93a8c3;text-align:center;max-width:620px;line-height:1.6}
+  .grid{display:flex;flex-wrap:wrap;justify-content:center;gap:18px;max-width:980px;width:100%}
+  .card{background:rgba(15,23,42,.92);border:1px solid rgba(148,163,184,.24);border-radius:18px;padding:18px;width:270px;display:flex;flex-direction:column;align-items:center;gap:10px}
+  .badge{font-size:12px;font-weight:700;padding:3px 11px;border-radius:999px;background:rgba(56,189,248,.18);color:#7dd3fc}
+  .badge.tailscale{background:rgba(129,140,248,.2);color:#c7d2fe}
+  .qr{width:200px;height:200px;border-radius:14px;overflow:hidden;background:#fff;padding:6px}
+  .qr svg{width:100%;height:100%;display:block}
+  .iface{font-size:12px;color:#94a3b8}
+  .url{font-size:14px;font-weight:700;color:#7dd3fc;text-decoration:none;word-break:break-all;text-align:center}
+  .tip{font-size:12.5px;color:#8ea3bd;background:rgba(15,23,42,.75);border:1px solid rgba(148,163,184,.18);border-radius:12px;padding:12px 16px;max-width:680px;line-height:1.65}
+  .tip code{background:rgba(56,189,248,.14);color:#bae6fd;padding:1px 6px;border-radius:6px}
+</style></head><body>
+  <h1>📱 Desk Core · 扫码连接 / QR Connect</h1>
+  <p class="sub">扫码打开边缘桌面中枢（端口 <b>${PORT}</b>）。</p>
+  ${tokenBanner}
+  <div class="grid">${cards}</div>
+</body></html>`;
 }
 
 // ==================== 备忘录与辅助工具 ====================
@@ -791,13 +838,24 @@ function createDeskCoreServer() {
     }
 
     if (urlPath === '/api/network' && req.method === 'GET') {
-      const urls = getNetworkUrls();
+      const canEmbedTok = !!expectedTok && (isLoopbackIP(remoteIp) || isRequestAuthorized(req, parsedUrl, expectedTok));
+      const urls = getNetworkUrls({ embedToken: canEmbedTok ? expectedTok : '' });
       return sendJson(res, 200, {
         ok: true,
         port: PORT,
+        authRequired: !!expectedTok,
+        tokenEmbedded: canEmbedTok,
         primaryUrl: urls[0] ? urls[0].url : `http://127.0.0.1:${PORT}/`,
         urls
       });
+    }
+
+    if (urlPath === '/qr' && req.method === 'GET') {
+      const canEmbedTok = !!expectedTok && (isLoopbackIP(remoteIp) || isRequestAuthorized(req, parsedUrl, expectedTok));
+      const html = Buffer.from(renderCoreQrConnectPage({ embedToken: canEmbedTok ? expectedTok : '', authRequired: !!expectedTok }), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': html.length });
+      res.end(html);
+      return;
     }
 
     if (urlPath === '/api/status' && req.method === 'GET') {
@@ -1664,16 +1722,27 @@ function startBackgroundLoops() {
 if (require.main === module) {
   startBackgroundLoops();
   server.listen(PORT, '0.0.0.0', () => {
-    const urls = getNetworkUrls();
+    const tok = getAuthToken();
+    const urls = getNetworkUrls({ embedToken: tok });
+    const primary = urls[0] ? urls[0].url : `http://127.0.0.1:${PORT}/`;
+    const qrTarget = tok ? buildPairingUrl(primary, tok) : primary;
     console.log('');
     console.log(`  ╔══════════════════════════════════════════════════════════╗`);
     console.log(`  ║  Desk Core v${CORE_VERSION} · Standalone Edge Hub + PC Compute Dock  ║`);
     console.log(`  ╚══════════════════════════════════════════════════════════╝`);
     console.log(`  Local Edge : http://127.0.0.1:${PORT}/`);
+    console.log(`  QR Connect : http://127.0.0.1:${PORT}/qr`);
     for (const u of urls) {
       console.log(`  ${(u.type === 'tailscale' ? 'Tailscale' : 'LAN').padEnd(10, ' ')} : ${u.url} (${u.iface})`);
     }
+    if (tok) console.log(`  Auth Token : Enabled (embedded in terminal & localhost /qr codes)`);
     console.log(`  PC Node    : ${appConfig.pcNode.baseUrl} (WOL MAC: ${appConfig.pcNode.mac})`);
+    if (urls.length) {
+      try {
+        console.log(`  Scan QR (${primary}):\n`);
+        console.log(qr.toTerminal(qrTarget, { indent: '    ', quiet: 1 }));
+      } catch (_) {}
+    }
     console.log('');
   });
 }
