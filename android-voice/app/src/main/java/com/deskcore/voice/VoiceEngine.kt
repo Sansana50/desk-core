@@ -57,12 +57,14 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
         const val SAMPLE_RATE = 16000
         private const val KWS_ZH_VERSION = "zh-en-3M-2025-12-20"
         private const val KWS_EN_VERSION = "gigaspeech-3.3M-2024-01-01"
+        private const val ASR_MODEL_VERSION = "paraformer-zh-int8-2024-03-09"
         const val VITS_IDLE_UNLOAD_MS = 60_000L
         const val ASR_IDLE_UNLOAD_MS = 120_000L
     }
 
     private val kwsLock = Any()
     private val asrLock = Any()
+    private val asrExtractLock = Any()
     private val ttsLock = Any()
     private val execLock = Any()
 
@@ -252,17 +254,78 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
         }.also { lifecycleExecutor = it }
     }
 
+    /**
+     * 将 78 MB Paraformer int8 一次性原子解压到 filesDir/asr，供 ONNX Runtime 原生文件直读，
+     * 避免老平板每次冷加载走 APK AssetManager 缓冲拷贝带来的 4.9s 卡顿；磁盘不足或异常时自动回退 assets。
+     */
+    private fun ensureAsrModelDir(): File? = synchronized(asrExtractLock) {
+        try {
+            val dir = File(filesDir, "asr")
+            if (!dir.exists() && !dir.mkdirs()) return null
+            val verFile = File(dir, ".model_ver")
+            val modelFile = File(dir, "model.int8.onnx")
+            val tokensFile = File(dir, "tokens.txt")
+            val curVer = if (verFile.exists()) {
+                runCatching { verFile.readText(Charsets.UTF_8).trim() }.getOrDefault("")
+            } else ""
+            if (curVer == ASR_MODEL_VERSION
+                && modelFile.exists() && modelFile.length() > 10_000_000L
+                && tokensFile.exists() && tokensFile.length() > 1000L
+            ) {
+                return dir
+            }
+            if (filesDir.usableSpace < 160L * 1024L * 1024L) {
+                Log.w(TAG, "Low disk space (${filesDir.usableSpace / (1024 * 1024)}MB), skip ASR disk pre-extract")
+                return null
+            }
+            val t0 = System.currentTimeMillis()
+            for (name in listOf("model.int8.onnx", "tokens.txt")) {
+                val dst = File(dir, name)
+                val tmp = File(dir, "$name.tmp")
+                try {
+                    assets.open("models/asr/$name").use { inp ->
+                        FileOutputStream(tmp).use { out ->
+                            val buf = ByteArray(128 * 1024)
+                            while (true) {
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                            }
+                            out.flush()
+                        }
+                    }
+                    if (dst.exists()) dst.delete()
+                    if (!tmp.renameTo(dst)) {
+                        tmp.copyTo(dst, overwrite = true)
+                        tmp.delete()
+                    }
+                } catch (e: Exception) {
+                    try { tmp.delete() } catch (_: Exception) {}
+                    throw e
+                }
+            }
+            verFile.writeText(ASR_MODEL_VERSION, Charsets.UTF_8)
+            Log.i(TAG, "Pre-extracted Paraformer ASR to filesDir (${modelFile.length() / (1024 * 1024)}MB) in ${System.currentTimeMillis() - t0}ms")
+            dir
+        } catch (e: Exception) {
+            Log.w(TAG, "ensureAsrModelDir failed, fallback to AssetManager: ${e.message}")
+            null
+        }
+    }
+
     private fun ensureAsrLoadedLocked(): OfflineRecognizer? {
         if (released.get()) return null
         asr?.let { return it }
         val t0 = System.currentTimeMillis()
+        val diskDir = ensureAsrModelDir()
+        val useDisk = diskDir != null
         val asrCfg = OfflineRecognizerConfig(
             featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
             modelConfig = OfflineModelConfig(
                 paraformer = OfflineParaformerModelConfig(
-                    model = "models/asr/model.int8.onnx"
+                    model = if (useDisk) File(diskDir!!, "model.int8.onnx").absolutePath else "models/asr/model.int8.onnx"
                 ),
-                tokens = "models/asr/tokens.txt",
+                tokens = if (useDisk) File(diskDir!!, "tokens.txt").absolutePath else "models/asr/tokens.txt",
                 numThreads = 2,
                 debug = false,
                 provider = "cpu"
@@ -270,13 +333,36 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
             decodingMethod = "greedy_search"
         )
         return try {
-            val loaded = OfflineRecognizer(assetManager = assets, config = asrCfg)
+            val loaded = OfflineRecognizer(assetManager = if (useDisk) null else assets, config = asrCfg)
             asr = loaded
             asrLastActiveAt = System.currentTimeMillis()
-            Log.i(TAG, "Loaded offline Paraformer ASR on demand in ${asrLastActiveAt - t0}ms")
+            Log.i(TAG, "Loaded offline Paraformer ASR on demand (${if (useDisk) "filesDir" else "assets"}) in ${asrLastActiveAt - t0}ms")
             loaded
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to load offline Paraformer ASR: ${e.message}", e)
+            Log.e(TAG, "Failed to load offline Paraformer ASR (${if (useDisk) "filesDir" else "assets"}): ${e.message}", e)
+            if (useDisk) {
+                try { File(diskDir!!, ".model_ver").delete() } catch (_: Exception) {}
+                try {
+                    val fbCfg = OfflineRecognizerConfig(
+                        featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                        modelConfig = OfflineModelConfig(
+                            paraformer = OfflineParaformerModelConfig(model = "models/asr/model.int8.onnx"),
+                            tokens = "models/asr/tokens.txt",
+                            numThreads = 2,
+                            debug = false,
+                            provider = "cpu"
+                        ),
+                        decodingMethod = "greedy_search"
+                    )
+                    val fb = OfflineRecognizer(assetManager = assets, config = fbCfg)
+                    asr = fb
+                    asrLastActiveAt = System.currentTimeMillis()
+                    Log.i(TAG, "Loaded offline Paraformer ASR on demand (assets-fallback) in ${asrLastActiveAt - t0}ms")
+                    return fb
+                } catch (e2: Exception) {
+                    Log.e(TAG, "Fallback ASR load failed: ${e2.message}", e2)
+                }
+            }
             null
         }
     }
@@ -452,6 +538,16 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
 
         // Tier 1 & Tier 2 内存瘦身：Paraformer ASR (78MB) 与离线 VITS (31MB) 启动阶段不预常驻，按需加载并空闲自动释放
         isReady = true
+        // 首次启动在低优后台线程一次性将 Paraformer 预解压到 filesDir（不加载进 ONNX 内存，纯磁盘就绪）
+        Thread({
+            try {
+                if (!released.get()) ensureAsrModelDir()
+            } catch (_: Exception) {}
+        }, "DeskVoice-AsrDiskPrep").apply {
+            priority = Thread.MIN_PRIORITY
+            isDaemon = true
+            start()
+        }
         onProgress(if (speakerReady) "双语唤醒与声纹就绪（ASR/VITS 按需懒加载省内存）" else "离线唤醒引擎就绪（ASR/VITS 按需懒加载）")
         Log.i(TAG, "Standby models initialized (speakerReady=$speakerReady, enKws=${kwsEn != null}; ASR/VITS lazy-load enabled)")
     }

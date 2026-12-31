@@ -225,6 +225,22 @@ class VoiceWakeService : Service() {
 
     private data class EnrollRequest(val name: String, val role: String)
     private data class ReminderEvent(val text: String, val spoken: String)
+    private data class SpeakEvent(
+        val id: String,
+        val text: String,
+        val source: String,
+        val wakeWord: String,
+        val chime: Boolean,
+        val wakeScreen: Boolean
+    )
+    private data class AskEvent(
+        val askId: String,
+        val prompt: String,
+        val timeoutSec: Int,
+        val source: String,
+        val wakeWord: String,
+        val wakeScreen: Boolean
+    )
     private data class TurnOutcome(val spokeReply: Boolean, val followUpEligible: Boolean)
     private data class PurifyResult(
         val audio: FloatArray,
@@ -242,6 +258,8 @@ class VoiceWakeService : Service() {
     private val pendingReinforce = AtomicReference<String?>(null)
     private val pendingCalibrateWord = AtomicReference<String?>(null)
     private val pendingReminders = ConcurrentLinkedQueue<ReminderEvent>()
+    private val pendingSpeaks = ConcurrentLinkedQueue<SpeakEvent>()
+    private val pendingAsks = ConcurrentLinkedQueue<AskEvent>()
     private var workerThread: Thread? = null
     private var cancelSseThread: Thread? = null
     private val activeHttpConns = CopyOnWriteArraySet<HttpURLConnection>()
@@ -621,7 +639,7 @@ class VoiceWakeService : Service() {
             while (loopActive.get()) {
                 var conn: HttpURLConnection? = null
                 try {
-                    conn = (URL("${getCoreUrl()}/api/voice/stream").openConnection() as HttpURLConnection).apply {
+                    conn = (URL("${getCoreUrl()}/api/voice/stream?role=voice").openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 4000
                         // 服务端每 15s 发送心跳 ping，设置 35s 读超时确保中枢重启或僵死连接能自动重连
@@ -636,7 +654,7 @@ class VoiceWakeService : Service() {
                         addLog("🔐 SSE 连接被拒 (401)：请在底部填写正确的 DESK_CORE_TOKEN")
                         try { Thread.sleep(6000L) } catch (_: Exception) {}
                     } else if (conn.responseCode in 200..299) {
-                        Log.i(TAG, "Cancel/Reminder SSE connected to ${getCoreUrl()}")
+                        Log.i(TAG, "Cancel/Reminder/MCP SSE connected to ${getCoreUrl()}")
                         BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
                             var currentEvent = ""
                             while (loopActive.get()) {
@@ -652,14 +670,42 @@ class VoiceWakeService : Service() {
                                         }
                                     }
                                     trimmed.startsWith("data:") -> {
+                                        val jsonStr = trimmed.removePrefix("data:").trim()
                                         if (currentEvent == "reminder") {
-                                            val jsonStr = trimmed.removePrefix("data:").trim()
                                             try {
                                                 val obj = JSONObject(jsonStr)
                                                 val txt = obj.optString("text", "定时提醒")
                                                 val spoken = obj.optString("spoken", "主人，提醒时间到啦：$txt。")
                                                 pendingReminders.offer(ReminderEvent(txt, spoken))
                                                 addLog("⏰ 收到中枢到点提醒：$txt")
+                                            } catch (_: Exception) {}
+                                        } else if (currentEvent == "speak") {
+                                            try {
+                                                val obj = JSONObject(jsonStr)
+                                                val txt = obj.optString("text", "").trim()
+                                                if (txt.isNotEmpty()) {
+                                                    val id = obj.optString("id", "")
+                                                    val src = obj.optString("source", "MCP")
+                                                    val ww = obj.optString("wakeWord", "🔊 语音播报")
+                                                    val chime = obj.optBoolean("chime", false)
+                                                    val wakeScr = obj.optBoolean("wakeScreen", true)
+                                                    pendingSpeaks.offer(SpeakEvent(id, txt, src, ww, chime, wakeScr))
+                                                    addLog("🔊 收到外部播报 [$src]：${txt.take(40)}")
+                                                }
+                                            } catch (_: Exception) {}
+                                        } else if (currentEvent == "ask") {
+                                            try {
+                                                val obj = JSONObject(jsonStr)
+                                                val askId = obj.optString("askId", "").trim()
+                                                val prompt = obj.optString("prompt", "").trim()
+                                                if (askId.isNotEmpty() && prompt.isNotEmpty()) {
+                                                    val timeoutSec = obj.optInt("timeoutSec", 20).coerceIn(5, 60)
+                                                    val src = obj.optString("source", "MCP")
+                                                    val ww = obj.optString("wakeWord", "🎙️ 语音提问")
+                                                    val wakeScr = obj.optBoolean("wakeScreen", true)
+                                                    pendingAsks.offer(AskEvent(askId, prompt, timeoutSec, src, ww, wakeScr))
+                                                    addLog("❓ 收到外部语音提问 [$src]：${prompt.take(40)}")
+                                                }
                                             } catch (_: Exception) {}
                                         }
                                     }
@@ -1115,6 +1161,151 @@ class VoiceWakeService : Service() {
                             postVoiceState("idle", "⏰ 定时提醒", "", "", null)
                         } finally {
                             if (remDuck) duckExecutor.execute { postVoiceDuck("end") }
+                            eng.resetKws()
+                            ensureRecording(recorder)
+                            val cnt = VoiceprintStore.loadAll(this).size
+                            updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
+                            updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
+                        }
+                        continue
+                    }
+
+                    val extSpeak = pendingSpeaks.poll()
+                    if (extSpeak != null) {
+                        ringFrames.clear()
+                        kwsBatch.clear()
+                        kwsActive = false
+                        interruptRequested.set(false)
+                        enrollCancel.set(false)
+                        eng.resetSpeechCancel()
+                        val speakDuck = getAutoDuckEnabled()
+                        if (speakDuck) duckExecutor.execute { postVoiceDuck("begin") }
+                        try {
+                            if (extSpeak.wakeScreen) wakeScreenBriefly()
+                            ensureStopped(recorder)
+                            syncTtsFromCore()
+                            if (extSpeak.chime) eng.playSoftFollowUpTone()
+                            updateState("🔊 ${extSpeak.source}：${extSpeak.text.take(40)}")
+                            updateNotification("🔊 ${extSpeak.source} 正在播报")
+                            postVoiceState("speaking", extSpeak.wakeWord, extSpeak.source, extSpeak.text, null)
+                            speakSmart(extSpeak.text, eng)
+                            postVoiceState("idle", extSpeak.wakeWord, "", "", null)
+                        } finally {
+                            if (speakDuck) duckExecutor.execute { postVoiceDuck("end") }
+                            eng.resetKws()
+                            ensureRecording(recorder)
+                            val cnt = VoiceprintStore.loadAll(this).size
+                            updateState("🟢 低功耗监听中「${primaryWakeLabel()}」${if (cnt > 0) " · 声纹已启用($cnt)" else ""}")
+                            updateNotification("正在低功耗监听「$activeWakeWordsDisplay」")
+                        }
+                        continue
+                    }
+
+                    val extAsk = pendingAsks.poll()
+                    if (extAsk != null) {
+                        // 收到外部 Agent 语音提问时立刻后台预热 Paraformer（走 filesDir 磁盘直读）
+                        eng.prewarmAsrAsync()
+                        ringFrames.clear()
+                        kwsBatch.clear()
+                        kwsActive = false
+                        interruptRequested.set(false)
+                        enrollCancel.set(false)
+                        eng.resetSpeechCancel()
+                        val askDuck = getAutoDuckEnabled()
+                        if (askDuck) duckExecutor.execute { postVoiceDuck("begin") }
+                        var replied = false
+                        try {
+                            if (extAsk.wakeScreen) wakeScreenBriefly()
+                            ensureStopped(recorder)
+                            syncTtsFromCore()
+                            val askBaseSeq = fetchCancelSeq()
+                            activeTurnCancelSeq = askBaseSeq
+                            updateState("❓ ${extAsk.source}：${extAsk.prompt.take(36)}")
+                            updateNotification("❓ ${extAsk.source} 等待你口头回复")
+                            postVoiceState("speaking", extAsk.wakeWord, extAsk.source, extAsk.prompt, null)
+                            speakSmart(extAsk.prompt, eng)
+                            if (isCanceledAgainstTurn(askBaseSeq)) {
+                                postAskReply(extAsk.askId, false, "", "canceled", null)
+                                replied = true
+                            } else {
+                                try { Thread.sleep(160L) } catch (_: Exception) {}
+                                eng.playSoftFollowUpTone()
+                                try { Thread.sleep(110L) } catch (_: Exception) {}
+                                eng.resetVad()
+                                eng.resetKws()
+                                postVoiceState("listening", extAsk.wakeWord, "请直接回答（${extAsk.timeoutSec}秒）…", extAsk.prompt, null)
+                                updateState("🎙️ 等待口头回复（${extAsk.timeoutSec}s）...")
+                                var nsEffect: NoiseSuppressor? = null
+                                try {
+                                    if (NoiseSuppressor.isAvailable()) {
+                                        nsEffect = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+                                    }
+                                } catch (_: Exception) {}
+                                ensureRecording(recorder)
+                                drainWarmupFrames(recorder, chunkSamples, 4, checkEnrollCancel = false)
+                                val enrolledList = VoiceprintStore.loadAll(this)
+                                val vpThreshold = getVpThreshold()
+                                val policy = syncPolicyFromCore()
+                                val pureListen = getPureListenEnabled() && eng.speakerReady && enrolledList.isNotEmpty()
+                                val ownerOnlyFilter = (policy == "strict") && enrolledList.any { it.role == "owner" }
+                                val waitMs = extAsk.timeoutSec * 1000L
+                                val recorded = try {
+                                    if (pureListen) {
+                                        recordCommandWithVoiceprintGuard(
+                                            recorder = recorder,
+                                            eng = eng,
+                                            chunkSamples = chunkSamples,
+                                            noSpeechTimeoutMs = waitMs,
+                                            maxTotalMs = maxOf(10000L, minOf(waitMs, 20000L)),
+                                            profiles = enrolledList,
+                                            vpThreshold = vpThreshold,
+                                            ownerOnly = ownerOnlyFilter
+                                        )
+                                    } else {
+                                        recordCommandWithVad(recorder, eng, chunkSamples, waitMs, maxOf(10000L, minOf(waitMs, 20000L)), checkEnrollCancel = false)
+                                    }
+                                } finally {
+                                    try { nsEffect?.enabled = false; nsEffect?.release() } catch (_: Exception) {}
+                                }
+                                ensureStopped(recorder)
+                                if (isCanceledAgainstTurn(askBaseSeq)) {
+                                    postAskReply(extAsk.askId, false, "", "canceled", null)
+                                    replied = true
+                                } else if (recorded == null || recorded.size < sr / 4) {
+                                    addLog("⏳ 外部语音提问超时未检测到回复")
+                                    postAskReply(extAsk.askId, false, "", "timeout", null)
+                                    replied = true
+                                } else {
+                                    eng.playChime(false)
+                                    var matchResult: VoiceprintStore.MatchResult? = null
+                                    if (eng.speakerReady && enrolledList.isNotEmpty()) {
+                                        val emb = eng.extractSpeakerEmbedding(recorded)
+                                        matchResult = VoiceprintStore.matchAgainst(enrolledList, emb, vpThreshold, ownerOnly = false)
+                                    }
+                                    updateState("🧠 正在识别口头回复...")
+                                    val answer = eng.transcribeOffline(recorded)
+                                    addLog("🗣️ 外部提问回复：${if (answer.isNotBlank()) answer else "(空)"}")
+                                    postAskReply(
+                                        askId = extAsk.askId,
+                                        answered = answer.isNotBlank(),
+                                        text = answer,
+                                        reason = if (answer.isNotBlank()) "ok" else "empty",
+                                        speaker = matchResult
+                                    )
+                                    replied = true
+                                }
+                            }
+                            postVoiceState("idle", extAsk.wakeWord, "", "", null)
+                        } catch (e: Exception) {
+                            addLog("❌ 外部语音提问处理异常：${e.message}")
+                            if (!replied) {
+                                postAskReply(extAsk.askId, false, "", "error", null)
+                            }
+                            postVoiceState("idle", extAsk.wakeWord, "", "", null)
+                        } finally {
+                            activeTurnCancelSeq = -1
+                            if (askDuck) duckExecutor.execute { postVoiceDuck("end") }
+                            eng.scheduleAsrIdleUnload()
                             eng.resetKws()
                             ensureRecording(recorder)
                             val cnt = VoiceprintStore.loadAll(this).size
@@ -2318,6 +2509,27 @@ class VoiceWakeService : Service() {
             addLog("🛡️ 声纹策略已同步：$label")
         } catch (e: Exception) {
             addLog("⚠️ 策略已存本地，同步至中枢失败：${e.message}")
+        }
+    }
+
+    private fun postAskReply(
+        askId: String,
+        answered: Boolean,
+        text: String,
+        reason: String,
+        speaker: VoiceprintStore.MatchResult?
+    ) {
+        try {
+            val payload = JSONObject().apply {
+                put("askId", askId)
+                put("answered", answered)
+                put("text", text)
+                put("reason", reason)
+                if (speaker != null) put("speaker", speaker.toJson())
+            }
+            httpPostJson("${getCoreUrl()}/api/voice/ask/reply", payload, 4000, throwOnHttpError = false)
+        } catch (e: Exception) {
+            Log.w(TAG, "postAskReply failed: ${e.message}")
         }
     }
 

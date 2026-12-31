@@ -21,6 +21,24 @@
 
 ---
 
+## 界面预览（脱敏界面演示）
+
+<p align="center">
+  <img src="./docs/screenshots/desk-core-flow.gif" alt="Desk Core 场景流转演示：独立自治 → 语音唤醒回复 → WOL 唤醒 → PC 热挂载黑胶舞台" width="760" />
+  <br/>
+  <sub>界面流转演示（脱敏数据）：PC 休眠独立自治 → 离线唤醒与声纹流光回复 → WOL 唤醒电脑 → 自动热挂载黑胶舞台</sub>
+</p>
+
+| PC 离线 · 独立自治与 ESP32 环境融合 | 端侧唤醒 + 声纹校验 + 四边语音流光浮窗 |
+| :---: | :---: |
+| ![独立自治模式](./docs/screenshots/core-autonomous.png) | ![离线语音流光浮窗](./docs/screenshots/core-autonomous-voice.png) |
+
+| PC 上线 · 自动热挂载硬件遥测与黑胶舞台 | 设置 → 🧩 拓展中心（按需开关与真静默） |
+| :---: | :---: |
+| ![PC 热挂载黑胶舞台](./docs/screenshots/core-pc-docked-vinyl.png) | ![模块化拓展中心](./docs/screenshots/core-extensions-hub.png) |
+
+---
+
 ## 为什么做它（与同类项目的差异）
 
 - 相比依赖电脑开机的桌面监控面板（如 `PhoneBox` / `Macro Deck`）：**PC 关机或休眠后，旧平板仍 24 小时独立运行**，不黑屏断连，并能用语音或按钮通过 Wake-on-LAN 唤醒主机。
@@ -81,6 +99,51 @@
 
 ---
 
+## MCP 桌面物理终端（`mcp/server.js`）
+
+内置零依赖标准 **MCP（Model Context Protocol）stdio Server**，可将 24 小时常驻的旧平板暴露为 **Claude Code / Antigravity / Cursor / Codex** 的桌面物理输入输出外设（详细说明见 [mcp/README.md](./mcp/README.md)）：
+
+| 工具名 | 能力说明 |
+| :--- | :--- |
+| `speak` | 通过平板扬声器播报自然神经语音（Edge 24kHz / 离线 VITS 兜底），语音伴侣离线时自动降级为通知卡片 |
+| `ask_user_by_voice` | 平板主动念出问题并开麦等待用户口头回答（端侧 Paraformer 离线转写 + CAM++ 声纹标注），适合离键确认与审批 |
+| `get_desk_presence` | 读取桌前毫米波在场状态、室内温湿度光照、PC 在线/硬件/在播媒体、在线语音客户端数与可选手环健康摘要 |
+| `notify_card` | 在平板屏幕上弹出高亮通知卡片（支持自动识别验证码） |
+| `wake_pc` | 由 24h 常驻平板发送 Wake-on-LAN 魔术包远程唤醒台式机 |
+| `create_reminder` | 写入平板持久化 24h 离线定时提醒（电脑关机后到点仍亮屏播报） |
+
+在 Claude Code / Antigravity / Cursor 的 MCP 配置中加入：
+
+```json
+{
+  "mcpServers": {
+    "desk-core": {
+      "command": "node",
+      "args": ["/path/to/desk-core/mcp/server.js"],
+      "env": {
+        "DESK_CORE_URL": "http://192.168.1.100:8890",
+        "DESK_CORE_TOKEN": "如已启用口令则填写"
+      }
+    }
+  }
+}
+```
+
+---
+
+## 老旧平板实测数据（小米平板 4 · 骁龙 660 / 3.6 GB 内存）
+
+在 2018 年小米平板 4（Android 8.1，3.6 GB 可用物理内存，Termux + Via 全屏 + `Desk Voice` 常驻）上的实机 `dumpsys meminfo` 测量结果：
+
+| 指标 | 旧版（全模型常驻） | 现版（VITS/ASR 按需懒加载 + `filesDir` 直读） | 说明 |
+| :--- | ---: | ---: | :--- |
+| `Desk Voice` 启动待机 PSS | `393.4 MB` | **`171.6 MB`**（-56.4%） | 仅常驻 KWS + VAD + CAM++ |
+| `Desk Voice` 唤醒后 120s 释放稳态 PSS | `393.4 MB` | **`206.9 MB`**（-47.4%） | 空闲自动 `release()` 归还原生堆 |
+| `Node` 中枢后端 `VmRSS` | `41.5 MB`（连跑 47h） | **`~42–52 MB`** | 零第三方依赖，长期无泄漏 |
+| `Paraformer int8`（78 MB）首次冷加载 | `4,916 ms`（APK 流式） | **`4,587 ms`**（`filesDir` 直读） | 首次后台 349ms 预解压；唤醒并行预热掩盖大部分耗时，120s 内连续追问 0ms |
+
+---
+
 ## 快速开始
 
 ### 方式一：任意 Linux / macOS / Windows / 小主机运行（Node.js >= 18）
@@ -129,7 +192,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 ## 安全与隐私边界
 
 - **局域网白名单**：服务端仅放行回环地址、RFC1918 私有局域网与 Tailscale（`100.64.0.0/10`），请勿暴露到公网。
-- **访问口令与扫码自动配对**：强烈建议在校园网或共享 Wi-Fi 下设置环境变量 `DESK_CORE_TOKEN`。开启后，终端二维码与本机 `/qr`（或已认证设备设置页）生成的二维码会自动以 `#token=...` 内嵌配对口令，扫码后自动写入并清洗地址栏；未认证的局域网设备无法从 `/qr` 或 `/api/network` 读取口令。
+- **访问口令与扫码自动配对**：全新安装时自动生成 24 位随机口令并持久化至 `data/auth-token`（`0600`），存量老配置升级不静默断连，可在设置页点击「🔑 一键启用」或通过环境变量 `DESK_CORE_TOKEN` 指定（显式设为 `off` 可关闭）。本机回环默认免填并带有四重防跨站盲打守卫（回环 `Host` 防 DNS Rebinding、`Sec-Fetch-Site`、`Origin` 与 `Referer` 校验）；局域网扫码页与终端二维码自动以 `#token=...` 内嵌配对口令，扫码后写入本地并立刻清洗地址栏，未认证设备无法读取口令。
 - **声纹存储与安全边界**：
   - 所有声纹特征档案（`voiceprints.json`）仅保存在平板本机应用私有目录，绝不上传云端；运行配置、API Key、缓存天气与 `public/local-theme.css` 均已加入 `.gitignore`。
   - **重要说明**：CAM++ 声纹识别用于区分家庭成员、过滤外放音频与防止旁人误触发，**不具备防录音回放或防语音合成攻击的密码学安全能力**。请将其视为便利层，而非替代网络口令或设备信任的硬安全凭证。
@@ -138,9 +201,9 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 
 ## 后续方向
 
-1. **老设备 72 小时常驻稳定性验证**：持续跟踪 Mi Pad 4（3.6 GB 可用内存）下 `MemAvailable` 与 Node / `Desk Voice` / WebView 三进程 PSS 曲线，消除长期运行被安卓 `lmkd` 回收的风险。
-2. **开放兼容而非重造轮子**：推动 `Desk Voice` 语音伴侣支持作为独立外部语音节点（Webhook / MQTT），便于与 `PhoneBox`、Home Assistant 等现有桌面面板配合使用。
-3. **MCP 物理语音与在场终端**：探索通过标准 MCP Server 向 Claude Code / Antigravity 等 AI Agent 暴露语音播报、离线唤醒对话、毫米波在场感知与远程开机能力。
+1. **开放兼容而非重造轮子**：推动 `Desk Voice` 语音伴侣支持作为独立外部语音节点（Webhook / MQTT），便于与 `PhoneBox`、Home Assistant 等现有桌面面板配合使用。
+2. **可插拔高质量本地 TTS**：增加自托管或 OpenAI TTS 兼容后端（如 PC 在线时调用本地 Kokoro / CosyVoice），降低对微软非官方 Edge TTS 接口的依赖。
+3. **降低安卓端部署门槛**：探索将前端 WebView 与轻量边缘自治收拢进单 APK，逐步摆脱对 Termux 的重度依赖。
 
 ---
 
@@ -155,8 +218,11 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/core/config` | `GET` / `POST` | 读写 PC 节点、WOL、AI 路由、声纹策略与 TTS 配置 |
 | `/api/extensions` | `GET` / `POST` | 启停语音助手、ESP32 传感器、小米手环健康、共享记忆拓展模块 |
 | `/api/assistant/command` | `POST` | 双轨语音指令入口（声纹分级 + 本地快车道 + AI 动作） |
-| `/api/voice/stream` | `GET` | SSE 实时事件流（`voice` / `cancel` / `reminder` / `ui-cmd`） |
-| `/api/voice/cancel` | `POST` | 广播打断事件，立即中止播报、收起浮窗并恢复暂避的媒体 |
+| `/api/voice/stream` | `GET` | SSE 实时事件流（`voice` / `cancel` / `reminder` / `speak` / `ask` / `ui-cmd`，支持 `?role=voice`） |
+| `/api/voice/speak` | `POST` | 主动下发语音播报至在线 `Desk Voice` 伴侣（离线自动降级为通知卡片） |
+| `/api/voice/ask` | `GET` / `POST` | 下发语音提问并等待用户口头回复（`Desk Voice` 通过 `/api/voice/ask/reply` 回传转写与声纹） |
+| `/api/voice/cancel` | `POST` | 广播打断事件，立即中止播报、取消待答提问、收起浮窗并恢复暂避的媒体 |
+| `/api/auth/enable` | `POST` | 为存量配置一键生成并启用持久化随机访问口令 |
 | `/api/reminders` | `GET` / `POST` | 查询或创建持久化定时提醒 |
 | `/api/tts/synthesize` | `GET` / `POST` | 合成 24kHz `audio/mpeg` 神经语音（带内存 LRU 缓存） |
 | `/api/notify` | `GET` / `POST` | 24h 通知写入与验证码自动提取 |

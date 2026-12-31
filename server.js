@@ -366,13 +366,44 @@ const voiceDuck = createVoiceDuckController({
 
 // ==================== AI 语音交互浮窗状态总线 & 前端指令实时分发 ====================
 let latestUiCommand = { id: 0, cmd: '', arg: null, ts: 0 };
-const voiceSseClients = new Set();
+const voiceSseClients = new Map(); // res -> { role: 'ui' | 'voice' | 'other', connectedAt }
+const pendingVoiceAsks = new Map(); // askId -> { askId, prompt, source, createdAt, resolve, timer }
+
+function getConnectedVoiceClientCount() {
+  let count = 0;
+  for (const meta of voiceSseClients.values()) {
+    if (meta && meta.role === 'voice') count += 1;
+  }
+  return count;
+}
 
 function broadcastSseRaw(eventName, dataObj) {
   if (!voiceSseClients.size) return;
   const payload = `event: ${eventName}\ndata: ${JSON.stringify(dataObj)}\n\n`;
-  for (const clientRes of Array.from(voiceSseClients)) {
+  for (const clientRes of Array.from(voiceSseClients.keys())) {
     try { clientRes.write(payload); } catch (_) { voiceSseClients.delete(clientRes); }
+  }
+}
+
+function settlePendingVoiceAsk(askId, result) {
+  const entry = pendingVoiceAsks.get(askId);
+  if (!entry) return false;
+  pendingVoiceAsks.delete(askId);
+  if (entry.timer) clearTimeout(entry.timer);
+  try { entry.resolve(result); } catch (_) {}
+  return true;
+}
+
+function cancelAllPendingVoiceAsks(reason = 'canceled') {
+  for (const askId of Array.from(pendingVoiceAsks.keys())) {
+    settlePendingVoiceAsk(askId, {
+      ok: true,
+      askId,
+      answered: false,
+      text: '',
+      reason,
+      speaker: null
+    });
   }
 }
 
@@ -404,6 +435,7 @@ function broadcastVoiceCancel(reason) {
   voiceCancelSeq += 1;
   const r = String(reason || 'user');
   broadcastSseRaw('cancel', { seq: voiceCancelSeq, reason: r, ts: Date.now() });
+  cancelAllPendingVoiceAsks('canceled');
   updateVoiceState({ state: 'idle', wakeWord: '', transcript: '', reply: '', speaker: null });
   voiceDuck.end('cancel').catch(() => {});
   return voiceCancelSeq;
@@ -665,6 +697,7 @@ function buildUnifiedStatus() {
       sensorAutomation: normalizeSensorAutomation(appConfig.sensorAutomation),
       extensions: normalizeExtensions(appConfig.extensions),
       voice: isExtEnabled('voice') ? voiceState : { ...voiceState, state: 'idle', disabled: true },
+      voiceClients: getConnectedVoiceClientCount(),
       voicePrefs: normalizeVoicePrefs(appConfig.voice),
       memory: assistant.getMemoryStats(),
       lifeMemory: { ...lifeMemory.getSummary(), disabled: !isExtEnabled('lifeMemory') },
@@ -851,6 +884,7 @@ function createDeskCoreServer() {
         mode: pcState.online ? 'pc-docked' : 'autonomous',
         pcOnline: pcState.online,
         authRequired: !!expectedTok,
+        voiceClients: getConnectedVoiceClientCount(),
         lastUiSeenAgoSec: lastUiSeenAt > 0 ? Math.max(0, Math.floor((now - lastUiSeenAt) / 1000)) : -1,
         uptimeSec: Math.floor(process.uptime())
       });
@@ -923,7 +957,8 @@ function createDeskCoreServer() {
       urlPath === '/api/notify' ||
       urlPath === '/api/clipboard' ||
       urlPath === '/api/life-memory' ||
-      urlPath === '/api/voice/stream';
+      urlPath === '/api/voice/stream' ||
+      urlPath === '/api/voice/ask';
     if (isProtectedRoute && !isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok)) {
       return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效，请配置 DESK_CORE_TOKEN' });
     }
@@ -1253,7 +1288,9 @@ function createDeskCoreServer() {
 
     // AI 语音助手毫秒级 SSE 实时状态流
     if (urlPath === '/api/voice/stream' && req.method === 'GET') {
-      if (parsedUrl.searchParams.get('role') === 'ui') lastUiSeenAt = Date.now();
+      const roleRaw = String(parsedUrl.searchParams.get('role') || 'other').trim().toLowerCase();
+      const role = (roleRaw === 'ui' || roleRaw === 'voice') ? roleRaw : 'other';
+      if (role === 'ui') lastUiSeenAt = Date.now();
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
@@ -1261,7 +1298,7 @@ function createDeskCoreServer() {
         'X-Accel-Buffering': 'no'
       });
       res.write(`event: voice\ndata: ${JSON.stringify({ voice: voiceState, compute: pcDock.getComputeRouteInfo() })}\n\n`);
-      voiceSseClients.add(res);
+      voiceSseClients.set(res, { role, connectedAt: Date.now() });
       const keepAlive = setInterval(() => {
         try { res.write(': ping\n\n'); } catch (_) {}
       }, 15000);
@@ -1270,6 +1307,167 @@ function createDeskCoreServer() {
         voiceSseClients.delete(res);
       });
       return;
+    }
+
+    // 外部 Agent / MCP 主动语音播报接口（推送 SSE event: speak 至 Desk Voice 伴侣）
+    if (urlPath === '/api/voice/speak' && req.method === 'POST') {
+      if (!isExtEnabled('voice')) {
+        return sendJson(res, 503, { ok: false, disabled: true, msg: 'AI 语音助手拓展已关闭' });
+      }
+      const body = await readJsonBody(req, 32 * 1024);
+      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '播报文本过大' });
+      const text = String(body.text || '').trim().slice(0, 600);
+      if (!text) return sendJson(res, 400, { ok: false, msg: '缺少待播报文本 text' });
+      const source = String(body.source || 'MCP').trim().slice(0, 24) || 'MCP';
+      const wakeWord = String(body.wakeWord || `🔊 ${source}`).trim().slice(0, 24);
+      const chime = body.chime === true;
+      const wakeScreen = body.wakeScreen !== false;
+      const fallbackNotify = body.fallbackNotify !== false;
+      const voiceClients = getConnectedVoiceClientCount();
+      const id = 'spk-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+
+      let fallbackItem = null;
+      if (voiceClients > 0) {
+        broadcastSseRaw('speak', { id, text, source, wakeWord, chime, wakeScreen, ts: Date.now() });
+        updateVoiceState({
+          state: 'speaking',
+          wakeWord,
+          transcript: source,
+          reply: text,
+          computeSource: 'mcp'
+        });
+      } else if (fallbackNotify) {
+        fallbackItem = addLocalNotification({
+          source,
+          title: `🔊 ${source} 语音消息（语音客户端离线，已转卡片）`,
+          body: text
+        });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        id,
+        text,
+        source,
+        voiceClients,
+        deliveredToVoice: voiceClients > 0,
+        fallbackNotified: !!fallbackItem,
+        msg: voiceClients > 0
+          ? `已下发至 ${voiceClients} 台 Desk Voice 语音伴侣播报`
+          : (fallbackItem ? '当前无在线 Desk Voice 语音客户端，已自动降级为桌面通知卡片' : '当前无在线 Desk Voice 语音客户端')
+      });
+    }
+
+    // 外部 Agent / MCP 主动语音提问并等待用户口头回答（通过 Desk Voice 播报 + 离线转写回传）
+    if (urlPath === '/api/voice/ask' && req.method === 'GET') {
+      const pending = Array.from(pendingVoiceAsks.values()).map(x => ({
+        askId: x.askId,
+        prompt: x.prompt,
+        source: x.source,
+        createdAt: x.createdAt
+      }));
+      return sendJson(res, 200, { ok: true, voiceClients: getConnectedVoiceClientCount(), pending });
+    }
+    if (urlPath === '/api/voice/ask' && req.method === 'POST') {
+      if (!isExtEnabled('voice')) {
+        return sendJson(res, 503, { ok: false, disabled: true, answered: false, reason: 'voice_disabled', msg: 'AI 语音助手拓展已关闭' });
+      }
+      const body = await readJsonBody(req, 32 * 1024);
+      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '提问内容过大' });
+      const prompt = String(body.prompt || body.question || body.text || '').trim().slice(0, 400);
+      if (!prompt) return sendJson(res, 400, { ok: false, msg: '缺少提问内容 prompt' });
+      const timeoutSec = Math.max(5, Math.min(60, parseInt(body.timeoutSec, 10) || 20));
+      const source = String(body.source || 'MCP').trim().slice(0, 24) || 'MCP';
+      const wakeWord = String(body.wakeWord || `🎙️ ${source}`).trim().slice(0, 24);
+      const wakeScreen = body.wakeScreen !== false;
+      const fallbackNotify = body.fallbackNotify !== false;
+      const wait = body.wait !== false;
+      const voiceClients = getConnectedVoiceClientCount();
+
+      if (voiceClients <= 0) {
+        const item = fallbackNotify ? addLocalNotification({
+          source,
+          title: `❓ ${source} 语音提问（语音客户端离线）`,
+          body: prompt
+        }) : null;
+        return sendJson(res, 200, {
+          ok: true,
+          answered: false,
+          text: '',
+          reason: 'no_voice_client',
+          voiceClients: 0,
+          fallbackNotified: !!item,
+          msg: item ? '当前无在线 Desk Voice 客户端，已将问题推送为桌面通知卡片' : '当前无在线 Desk Voice 客户端'
+        });
+      }
+
+      const askId = 'ask-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+      const payload = { askId, prompt, timeoutSec, source, wakeWord, wakeScreen, ts: Date.now() };
+      const waitMs = (timeoutSec + 20) * 1000;
+
+      const replyPromise = new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          settlePendingVoiceAsk(askId, {
+            ok: true,
+            askId,
+            answered: false,
+            text: '',
+            reason: 'timeout',
+            speaker: null
+          });
+        }, waitMs);
+        if (typeof timer.unref === 'function') timer.unref();
+        pendingVoiceAsks.set(askId, { askId, prompt, source, createdAt: Date.now(), resolve, timer });
+      });
+
+      broadcastSseRaw('ask', payload);
+      updateVoiceState({
+        state: 'speaking',
+        wakeWord,
+        transcript: source,
+        reply: prompt,
+        computeSource: 'mcp'
+      });
+
+      if (!wait) {
+        return sendJson(res, 200, { ok: true, askId, dispatched: true, voiceClients, timeoutSec });
+      }
+      const onClientClose = () => {
+        settlePendingVoiceAsk(askId, {
+          ok: true,
+          askId,
+          answered: false,
+          text: '',
+          reason: 'caller_disconnected',
+          speaker: null
+        });
+      };
+      req.once('close', onClientClose);
+      const result = await replyPromise;
+      req.removeListener('close', onClientClose);
+      return sendJson(res, 200, { ...result, voiceClients });
+    }
+
+    if (urlPath === '/api/voice/ask/reply' && req.method === 'POST') {
+      const body = await readJsonBody(req, 32 * 1024);
+      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '回复内容过大' });
+      const askId = String(body.askId || '').trim();
+      if (!askId) return sendJson(res, 400, { ok: false, msg: '缺少 askId' });
+      const text = String(body.text || '').trim().slice(0, 600);
+      const answered = body.answered === true && text.length > 0;
+      const reason = String(body.reason || (answered ? 'ok' : 'empty')).trim().slice(0, 32);
+      const speaker = body.speaker && typeof body.speaker === 'object' ? body.speaker : null;
+      const settled = settlePendingVoiceAsk(askId, {
+        ok: true,
+        askId,
+        answered,
+        text,
+        reason,
+        speaker,
+        repliedAt: Date.now()
+      });
+      return sendJson(res, settled ? 200 : 404, settled
+        ? { ok: true, askId, settled: true }
+        : { ok: false, askId, settled: false, msg: '该提问已超时或不存在' });
     }
 
     // AI 语音助手状态总线

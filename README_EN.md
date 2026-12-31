@@ -21,6 +21,24 @@
 
 ---
 
+## Interface Preview (Sanitized Demo)
+
+<p align="center">
+  <img src="./docs/screenshots/desk-core-flow.gif" alt="Desk Core workflow demo: autonomous standby -> voice reply -> Wake-on-LAN -> PC docked vinyl stage" width="760" />
+  <br/>
+  <sub>UI flow preview (sanitized demo data): PC-off autonomous mode → offline wake & speaker-verified reply → Wake-on-LAN → PC hot-mounted vinyl stage</sub>
+</p>
+
+| PC Off · Autonomous Mode + ESP32 Desk Sensors | On-Device Wake + Speaker Badge + Voice HUD |
+| :---: | :---: |
+| ![Autonomous Mode](./docs/screenshots/core-autonomous.png) | ![Voice HUD](./docs/screenshots/core-autonomous-voice.png) |
+
+| PC Online · Hot-Mounted Telemetry & Vinyl Stage | Settings → Extensions Hub (Per-Module Switches) |
+| :---: | :---: |
+| ![PC Docked Vinyl Stage](./docs/screenshots/core-pc-docked-vinyl.png) | ![Extensions Hub](./docs/screenshots/core-extensions-hub.png) |
+
+---
+
 ## Why Desk Core Exists
 
 - Compared with PC-tethered desk dashboards (e.g., `PhoneBox` / `Macro Deck`): **your tablet stays alive 24/7 when your PC is off** and can wake the PC via Wake-on-LAN.
@@ -73,6 +91,49 @@
 
 ---
 
+## MCP Physical Desk Peripheral (`mcp/server.js`)
+
+Includes a zero-dependency stdio **Model Context Protocol (MCP)** server that exposes your always-on tablet as a physical voice, display, and presence peripheral for **Claude Code**, **Antigravity**, **Cursor**, and **Codex** (details in [mcp/README.md](./mcp/README.md)):
+
+| Tool | Purpose |
+| :--- | :--- |
+| `speak` | Speak aloud on the tablet speaker via 24 kHz Edge Neural TTS (offline VITS fallback); falls back to a notification card if `Desk Voice` is offline |
+| `ask_user_by_voice` | Ask a question aloud and capture the user's spoken reply via on-device Paraformer ASR + CAM++ speaker metadata |
+| `get_desk_presence` | Read mmWave desk presence, room climate/lux, PC dock status/media, connected voice client count, tablet RAM, and optional Xiaomi Band summary |
+| `notify_card` | Display a highlight notification card on the tablet screen (with automatic OTP detection) |
+| `wake_pc` | Broadcast a Wake-on-LAN magic packet from the 24/7 tablet to wake the desk PC |
+| `create_reminder` | Schedule a persistent 24/7 offline tablet reminder that fires even when the PC is off |
+
+```json
+{
+  "mcpServers": {
+    "desk-core": {
+      "command": "node",
+      "args": ["/path/to/desk-core/mcp/server.js"],
+      "env": {
+        "DESK_CORE_URL": "http://192.168.1.100:8890",
+        "DESK_CORE_TOKEN": "optional-token"
+      }
+    }
+  }
+}
+```
+
+---
+
+## Empirical Old-Tablet Measurements (Mi Pad 4 · Snapdragon 660 / 3.6 GB RAM)
+
+Measured on-device via `dumpsys meminfo` (Android 8.1, Termux + Via fullscreen + `Desk Voice` foreground service):
+
+| Metric | Previous (All Models Resident) | Current (Lazy VITS/ASR + `filesDir` Read) | Notes |
+| :--- | ---: | ---: | :--- |
+| `Desk Voice` Standby PSS | `393.4 MB` | **`171.6 MB`** (-56.4%) | Only KWS + VAD + CAM++ resident |
+| `Desk Voice` Post-120s Idle Release PSS | `393.4 MB` | **`206.9 MB`** (-47.4%) | Auto-releases idle native sessions |
+| `Node` Edge Server `VmRSS` | `41.5 MB` (47h continuous) | **`~42–52 MB`** | Zero npm dependencies, flat memory curve |
+| `Paraformer int8` (78 MB) Cold Load | `4,916 ms` (APK stream) | **`4,587 ms`** (`filesDir` direct) | One-time 349ms disk extract; hidden behind wake-time parallel prewarm, 0ms within 120s follow-up |
+
+---
+
 ## Quick Start
 
 ### Option A: Linux / macOS / Windows / SBC (Node.js >= 18)
@@ -120,7 +181,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 ## Security & Privacy Boundaries
 
 - **Network allowlist**: Only permits loopback, RFC1918 private LANs, and Tailscale (`100.64.0.0/10`). Do not expose directly to the public internet.
-- **Token auth & QR pairing**: Strongly recommended on shared Wi-Fi via `DESK_CORE_TOKEN`. When configured, QR codes displayed in the terminal, on localhost `/qr`, or in Settings of an authenticated device embed `#token=...` automatically; scanning stores the token locally and strips it from the URL. Unauthenticated LAN clients never receive embedded tokens.
+- **Token auth & QR pairing**: Fresh installs automatically generate and persist a random 24-char token to `data/auth-token` (`0600`). Existing configs migrate safely without silent lockouts and expose a one-click enable button in Settings (or set `DESK_CORE_TOKEN` explicitly; `off` disables). Loopback requests are exempt with four-layer CSRF/DNS-rebinding guards (`Host`, `Sec-Fetch-Site`, `Origin`, `Referer`). Authenticated `/qr` pages and terminal QR codes embed `#token=...` automatically and strip it from the URL after pairing; unauthenticated LAN clients never receive tokens.
 - **Voiceprint storage & threat model**:
   - Voiceprint feature profiles (`voiceprints.json`) remain strictly on-device in private app storage and are never uploaded; runtime configs, API keys, cached weather, and `public/local-theme.css` are gitignored.
   - **Important**: CAM++ speaker recognition is designed to filter background audio and distinguish household speakers for convenience. It is **not cryptographically resistant to replay or voice-cloning attacks** and should not replace network token authentication.
@@ -129,9 +190,9 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 
 ## Roadmap
 
-1. **72-hour low-RAM soak verification**: Measure real `MemAvailable` and per-process PSS (Node, `Desk Voice`, WebView) on 4 GB devices like Mi Pad 4 to prevent silent Android `lmkd` kills.
-2. **Interoperability over duplication**: Allow `Desk Voice` to act as a standalone voice endpoint (Webhook / MQTT) usable alongside dashboards such as `PhoneBox` or Home Assistant.
-3. **MCP physical voice & presence server**: Expose speech playback, offline wake-word Q&A, mmWave presence, and Wake-on-LAN to desktop AI agents (Claude Code, Antigravity, Codex) via standard MCP.
+1. **Interoperability over duplication**: Allow `Desk Voice` to act as a standalone voice endpoint (Webhook / MQTT) usable alongside dashboards such as `PhoneBox` or Home Assistant.
+2. **Pluggable self-hosted TTS**: Add OpenAI-TTS-compatible / LAN local backends (e.g., Kokoro / CosyVoice on an awake PC) to remove single-point reliance on unofficial Edge TTS.
+3. **Lower Android install friction**: Consolidate the web shell and lightweight edge runtime into a single APK to reduce reliance on Termux.
 
 ---
 
@@ -146,8 +207,11 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/core/config` | `GET` / `POST` | Read/update PC Node, WOL, AI router, voiceprint policy, and TTS config |
 | `/api/extensions` | `GET` / `POST` | Toggle Voice, ESP32, Xiaomi Band Health, and Shared Life Memory modules |
 | `/api/assistant/command` | `POST` | Dual-track voice command handler with speaker policy & actions |
-| `/api/voice/stream` | `GET` | Real-time SSE stream (`voice`, `cancel`, `reminder`, `ui-cmd`) |
-| `/api/voice/cancel` | `POST` | Aborts speech playback, dismisses HUD, and restores ducked media |
+| `/api/voice/stream` | `GET` | Real-time SSE stream (`voice`, `cancel`, `reminder`, `speak`, `ask`, `ui-cmd`, optional `?role=voice`) |
+| `/api/voice/speak` | `POST` | Push proactive TTS playback to connected `Desk Voice` clients (falls back to notification card if offline) |
+| `/api/voice/ask` | `GET` / `POST` | Speak a prompt and await the user's spoken reply (delivered via `/api/voice/ask/reply`) |
+| `/api/voice/cancel` | `POST` | Aborts speech playback, cancels pending asks, dismisses HUD, and restores ducked media |
+| `/api/auth/enable` | `POST` | One-click persisted random token activation for existing installations |
 | `/api/reminders` | `GET` / `POST` | List or create persistent scheduled reminders |
 | `/api/tts/synthesize` | `GET` / `POST` | Synthesizes 24 kHz `audio/mpeg` speech with in-memory LRU cache |
 | `/api/notify` | `GET` / `POST` | 24h notification intake with automatic OTP extraction |
