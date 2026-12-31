@@ -48,7 +48,7 @@ function parseLinuxMemInfo(rawText) {
 function readEdgeMemory({ fsMod = fs, osMod = os, platform = process.platform, meminfoPath = '/proc/meminfo' } = {}) {
   const toGB = (bytes) => +(Math.max(0, Number(bytes) || 0) / (1024 ** 3)).toFixed(2);
 
-  if (platform === 'linux') {
+  if (platform === 'linux' || platform === 'android') {
     try {
       const raw = fsMod.readFileSync(meminfoPath, 'utf8');
       const info = parseLinuxMemInfo(raw);

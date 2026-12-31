@@ -76,6 +76,14 @@ test('边缘内存遥测：Linux /proc/meminfo 优先使用 MemAvailable 剔除�
   assert.equal(linuxMem.swapTotalGB, 2);
   assert.equal(linuxMem.swapUsedGB, 0.5);
 
+  const androidMem = readEdgeMemory({
+    platform: 'android',
+    fsMod: { readFileSync: () => sampleMemInfo },
+    osMod: { totalmem: () => 3774874 * 1024, freemem: () => 450000 * 1024 }
+  });
+  assert.equal(androidMem.memSource, 'proc-meminfo');
+  assert.equal(androidMem.memPercent, 60);
+
   const winMem = readEdgeMemory({
     platform: 'win32',
     osMod: { totalmem: () => 4 * 1024 ** 3, freemem: () => 1 * 1024 ** 3 }
