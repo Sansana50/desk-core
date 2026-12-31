@@ -30,20 +30,26 @@ import com.k2fsa.sherpa.onnx.VadModelConfig
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * 全离线双引擎语音内核 + Edge 神经语音硬件 MP3 播放器：
- *   1A) KWS 中文/混合引擎（zh-en-3M，低功耗单线程，maxActivePaths=8）
- *   1B) KWS 纯英文专用 BPE 引擎（gigaspeech-3.3M，仅配置英文唤醒词时按需常驻，彻底解决中式/美式英文漂移）
- *   2) Silero VAD 静音断句
+ * 全离线双引擎语音内核 + Edge 神经语音硬件 MP3 播放器（按需懒加载 + 空闲释放版）：
+ *   1A) KWS 中文/混合引擎（zh-en-3M，低功耗单线程，maxActivePaths=8，常驻）
+ *   1B) KWS 纯英文专用 BPE 引擎（gigaspeech-3.3M，仅配置英文唤醒词时按需常驻）
+ *   2) Silero VAD 静音断句（0.2 MB，常驻）
  *   3) 3D-Speaker CAM++ 离线声纹（192 维向量）
- *   4) Paraformer int8 离线中文识别
- *   5) VITS 离线中文兜底播报 + MediaPlayer 24kHz Edge 神经语音即时播放（均支持 <30ms 随时打断）
+ *   4) Paraformer int8 离线中文识别（78 MB，Tier 2：唤醒命中后台并行预热，回归 idle 后 120s 自动释放）
+ *   5) VITS 离线中文兜底播报（31 MB，Tier 1：完全懒加载，仅断网兜底/离线模式时加载，播完 60s 自动释放）
  */
 class VoiceEngine(private val assets: AssetManager, private val filesDir: File) {
     companion object {
@@ -51,9 +57,15 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
         const val SAMPLE_RATE = 16000
         private const val KWS_ZH_VERSION = "zh-en-3M-2025-12-20"
         private const val KWS_EN_VERSION = "gigaspeech-3.3M-2024-01-01"
+        const val VITS_IDLE_UNLOAD_MS = 60_000L
+        const val ASR_IDLE_UNLOAD_MS = 120_000L
     }
 
     private val kwsLock = Any()
+    private val asrLock = Any()
+    private val ttsLock = Any()
+    private val execLock = Any()
+
     private var kwsZh: KeywordSpotter? = null
     private var kwsZhStream: OnlineStream? = null
     private var kwsEn: KeywordSpotter? = null
@@ -62,6 +74,18 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
     private var speakerExtractor: SpeakerEmbeddingExtractor? = null
     private var asr: OfflineRecognizer? = null
     private var tts: OfflineTts? = null
+
+    private var prewarmExecutor: ExecutorService? = null
+    private var lifecycleExecutor: ScheduledExecutorService? = null
+    private var asrPrewarmFuture: Future<Boolean>? = null
+    private var asrUnloadTask: ScheduledFuture<*>? = null
+    private var ttsUnloadTask: ScheduledFuture<*>? = null
+    private var asrLastActiveAt: Long = 0L
+    private var ttsLastActiveAt: Long = 0L
+
+    private val released = AtomicBoolean(false)
+    private val asrBusy = AtomicBoolean(false)
+    private val ttsBusy = AtomicBoolean(false)
 
     @Volatile
     var isReady = false
@@ -210,13 +234,186 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
         )
     }
 
+    private fun getOrCreatePrewarmExecutor(): ExecutorService? = synchronized(execLock) {
+        if (released.get()) return null
+        val cur = prewarmExecutor
+        if (cur != null && !cur.isShutdown) return cur
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "DeskVoice-ModelPrewarm").apply { isDaemon = true }
+        }.also { prewarmExecutor = it }
+    }
+
+    private fun getOrCreateLifecycleExecutor(): ScheduledExecutorService? = synchronized(execLock) {
+        if (released.get()) return null
+        val cur = lifecycleExecutor
+        if (cur != null && !cur.isShutdown) return cur
+        Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "DeskVoice-ModelIdleReaper").apply { isDaemon = true }
+        }.also { lifecycleExecutor = it }
+    }
+
+    private fun ensureAsrLoadedLocked(): OfflineRecognizer? {
+        if (released.get()) return null
+        asr?.let { return it }
+        val t0 = System.currentTimeMillis()
+        val asrCfg = OfflineRecognizerConfig(
+            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+            modelConfig = OfflineModelConfig(
+                paraformer = OfflineParaformerModelConfig(
+                    model = "models/asr/model.int8.onnx"
+                ),
+                tokens = "models/asr/tokens.txt",
+                numThreads = 2,
+                debug = false,
+                provider = "cpu"
+            ),
+            decodingMethod = "greedy_search"
+        )
+        return try {
+            val loaded = OfflineRecognizer(assetManager = assets, config = asrCfg)
+            asr = loaded
+            asrLastActiveAt = System.currentTimeMillis()
+            Log.i(TAG, "Loaded offline Paraformer ASR on demand in ${asrLastActiveAt - t0}ms")
+            loaded
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to load offline Paraformer ASR: ${e.message}", e)
+            null
+        }
+    }
+
+    private fun ensureTtsLoadedLocked(): OfflineTts? {
+        if (released.get()) return null
+        tts?.let { return it }
+        val t0 = System.currentTimeMillis()
+        val ttsCfg = OfflineTtsConfig(
+            model = OfflineTtsModelConfig(
+                vits = OfflineTtsVitsModelConfig(
+                    model = "models/tts/model.onnx",
+                    lexicon = "models/tts/lexicon.txt",
+                    tokens = "models/tts/tokens.txt"
+                ),
+                numThreads = 2,
+                debug = false,
+                provider = "cpu"
+            ),
+            ruleFsts = "models/tts/phone.fst,models/tts/date.fst,models/tts/number.fst,models/tts/new_heteronym.fst",
+            maxNumSentences = 2,
+            silenceScale = 0.2f
+        )
+        return try {
+            val loaded = OfflineTts(assetManager = assets, config = ttsCfg)
+            tts = loaded
+            ttsLastActiveAt = System.currentTimeMillis()
+            Log.i(TAG, "Lazy-loaded offline VITS TTS in ${ttsLastActiveAt - t0}ms")
+            loaded
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to lazy-load offline VITS TTS: ${e.message}", e)
+            null
+        }
+    }
+
+    /**
+     * 取消待执行的 ASR 空闲释放任务
+     */
+    fun cancelAsrIdleUnload() {
+        synchronized(asrLock) {
+            try { asrUnloadTask?.cancel(false) } catch (_: Exception) {}
+            asrUnloadTask = null
+        }
+    }
+
+    /**
+     * Tier 2：唤醒命中 / 手动触发瞬间在后台线程池异步预热 Paraformer int8，
+     * 充分利用提示音与用户说话的 2–4 秒时间窗，不阻塞前台录音且避免常驻 ~190 MB 内存。
+     */
+    fun prewarmAsrAsync() {
+        if (released.get()) return
+        synchronized(asrLock) {
+            try { asrUnloadTask?.cancel(false) } catch (_: Exception) {}
+            asrUnloadTask = null
+            asrLastActiveAt = System.currentTimeMillis()
+            if (asr != null) return
+            val existing = asrPrewarmFuture
+            if (existing != null && !existing.isDone) return
+            val exec = getOrCreatePrewarmExecutor() ?: return
+            asrPrewarmFuture = exec.submit<Boolean> {
+                synchronized(asrLock) {
+                    if (released.get()) return@submit false
+                    ensureAsrLoadedLocked() != null
+                }
+            }
+        }
+    }
+
+    /**
+     * 对话彻底回到 idle 后启动 120 秒空闲倒计时；超时且未在识别时在 asrLock 保护下安全释放 native Session
+     */
+    fun scheduleAsrIdleUnload(delayMs: Long = ASR_IDLE_UNLOAD_MS) {
+        if (released.get()) return
+        val exec = getOrCreateLifecycleExecutor() ?: return
+        synchronized(asrLock) {
+            try { asrUnloadTask?.cancel(false) } catch (_: Exception) {}
+            asrUnloadTask = null
+            val scheduledAt = System.currentTimeMillis()
+            asrLastActiveAt = maxOf(asrLastActiveAt, scheduledAt)
+            if (asr == null && (asrPrewarmFuture == null || asrPrewarmFuture?.isDone == true)) return
+            asrUnloadTask = exec.schedule({
+                synchronized(asrLock) {
+                    if (released.get() || asrBusy.get()) return@schedule
+                    val pending = asrPrewarmFuture
+                    if (pending != null && !pending.isDone) return@schedule
+                    val elapsed = System.currentTimeMillis() - asrLastActiveAt
+                    if (elapsed < delayMs - 500L) return@schedule
+                    val cur = asr ?: return@schedule
+                    try { cur.release() } catch (e: Exception) {
+                        Log.w(TAG, "Idle ASR release error: ${e.message}")
+                    }
+                    asr = null
+                    asrPrewarmFuture = null
+                    asrUnloadTask = null
+                    Log.i(TAG, "Unloaded idle Paraformer ASR after ${elapsed / 1000}s")
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    /**
+     * Tier 1：离线 VITS 合成完毕后启动 60 秒空闲倒计时；超时且未在合成时在 ttsLock 保护下安全释放 native Session
+     */
+    private fun scheduleTtsIdleUnload(delayMs: Long = VITS_IDLE_UNLOAD_MS) {
+        if (released.get()) return
+        val exec = getOrCreateLifecycleExecutor() ?: return
+        synchronized(ttsLock) {
+            try { ttsUnloadTask?.cancel(false) } catch (_: Exception) {}
+            ttsUnloadTask = null
+            val scheduledAt = System.currentTimeMillis()
+            ttsLastActiveAt = maxOf(ttsLastActiveAt, scheduledAt)
+            if (tts == null) return
+            ttsUnloadTask = exec.schedule({
+                synchronized(ttsLock) {
+                    if (released.get() || ttsBusy.get()) return@schedule
+                    val elapsed = System.currentTimeMillis() - ttsLastActiveAt
+                    if (elapsed < delayMs - 500L) return@schedule
+                    val cur = tts ?: return@schedule
+                    try { cur.release() } catch (e: Exception) {
+                        Log.w(TAG, "Idle VITS release error: ${e.message}")
+                    }
+                    tts = null
+                    ttsUnloadTask = null
+                    Log.i(TAG, "Unloaded idle offline VITS TTS after ${elapsed / 1000}s")
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
     fun initAll(
         zhKeywordsContent: String,
         enKeywordsContent: String,
         keywordsThreshold: Float = 0.22f,
         onProgress: (String) -> Unit = {}
     ) {
-        release()
+        releaseModels()
+        released.set(false)
         onProgress("正在加载中英双引擎离线唤醒模型（中文 + 英文 BPE）...")
         reloadKeywords(zhKeywordsContent, enKeywordsContent, keywordsThreshold)
 
@@ -253,43 +450,10 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
             Log.w(TAG, "Speaker model init skipped: ${e.message}")
         }
 
-        onProgress("正在加载离线中文识别模型 (Paraformer)...")
-        val asrCfg = OfflineRecognizerConfig(
-            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
-            modelConfig = OfflineModelConfig(
-                paraformer = OfflineParaformerModelConfig(
-                    model = "models/asr/model.int8.onnx"
-                ),
-                tokens = "models/asr/tokens.txt",
-                numThreads = 2,
-                debug = false,
-                provider = "cpu"
-            ),
-            decodingMethod = "greedy_search"
-        )
-        asr = OfflineRecognizer(assetManager = assets, config = asrCfg)
-
-        onProgress("正在加载离线兜底中文语音 (VITS)...")
-        val ttsCfg = OfflineTtsConfig(
-            model = OfflineTtsModelConfig(
-                vits = OfflineTtsVitsModelConfig(
-                    model = "models/tts/model.onnx",
-                    lexicon = "models/tts/lexicon.txt",
-                    tokens = "models/tts/tokens.txt"
-                ),
-                numThreads = 2,
-                debug = false,
-                provider = "cpu"
-            ),
-            ruleFsts = "models/tts/phone.fst,models/tts/date.fst,models/tts/number.fst,models/tts/new_heteronym.fst",
-            maxNumSentences = 2,
-            silenceScale = 0.2f
-        )
-        tts = OfflineTts(assetManager = assets, config = ttsCfg)
-
+        // Tier 1 & Tier 2 内存瘦身：Paraformer ASR (78MB) 与离线 VITS (31MB) 启动阶段不预常驻，按需加载并空闲自动释放
         isReady = true
-        onProgress(if (speakerReady) "全部离线双语唤醒与声纹引擎就绪" else "离线语音引擎就绪（未检测到声纹模型）")
-        Log.i(TAG, "All offline models initialized successfully (speakerReady=$speakerReady, enKws=${kwsEn != null})")
+        onProgress(if (speakerReady) "双语唤醒与声纹就绪（ASR/VITS 按需懒加载省内存）" else "离线唤醒引擎就绪（ASR/VITS 按需懒加载）")
+        Log.i(TAG, "Standby models initialized (speakerReady=$speakerReady, enKws=${kwsEn != null}; ASR/VITS lazy-load enabled)")
     }
 
     /**
@@ -480,15 +644,37 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
     }
 
     fun transcribeOffline(samples: FloatArray): String {
-        val rec = asr ?: return ""
-        if (samples.size < SAMPLE_RATE / 5) return ""
-        val stream = rec.createStream()
-        return try {
-            stream.acceptWaveform(samples, SAMPLE_RATE)
-            rec.decode(stream)
-            rec.getResult(stream).text.trim()
-        } finally {
-            stream.release()
+        if (released.get() || samples.size < SAMPLE_RATE / 5) return ""
+        val pendingFuture: Future<Boolean>? = synchronized(asrLock) {
+            try { asrUnloadTask?.cancel(false) } catch (_: Exception) {}
+            asrUnloadTask = null
+            asrPrewarmFuture
+        }
+        // 在锁外等待后台预热任务完成，彻底避免与 prewarmExecutor 产生死锁
+        if (pendingFuture != null && !pendingFuture.isDone) {
+            try {
+                pendingFuture.get(15L, TimeUnit.SECONDS)
+            } catch (e: Exception) {
+                Log.w(TAG, "Wait for ASR prewarm interrupted: ${e.message}")
+            }
+        }
+        synchronized(asrLock) {
+            if (released.get()) return ""
+            asrBusy.set(true)
+            try {
+                val rec = ensureAsrLoadedLocked() ?: return ""
+                val stream = rec.createStream()
+                return try {
+                    stream.acceptWaveform(samples, SAMPLE_RATE)
+                    rec.decode(stream)
+                    rec.getResult(stream).text.trim()
+                } finally {
+                    stream.release()
+                }
+            } finally {
+                asrLastActiveAt = System.currentTimeMillis()
+                asrBusy.set(false)
+            }
         }
     }
 
@@ -553,20 +739,41 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
     }
 
     /**
-     * 离线中文语音合成兜底播放（VITS 8kHz，断网时自动接管）
+     * 离线中文语音合成兜底播放（VITS 8kHz，Tier 1 按需懒加载 + 播完 60s 空闲自动释放）
+     * 合成期在 ttsLock 互斥保护下完成，杜绝 native generate() 执行中途被空闲回收导致 JNI SIGSEGV。
      */
     fun speakBlocking(text: String, speakerId: Int = 10, speed: Float = 1.08f) {
-        val engine = tts ?: return
         val clean = text.trim()
-        if (clean.isEmpty() || cancelSpeech) return
+        if (released.get() || clean.isEmpty() || cancelSpeech) return
+        var samples: FloatArray? = null
+        var sampleRate = SAMPLE_RATE
         try {
-            val audio = engine.generate(text = clean, sid = speakerId, speed = speed)
-            if (cancelSpeech) return
-            if (audio.samples.isNotEmpty()) {
-                playFloatPcm(audio.samples, audio.sampleRate)
+            synchronized(ttsLock) {
+                if (released.get() || cancelSpeech) return
+                try { ttsUnloadTask?.cancel(false) } catch (_: Exception) {}
+                ttsUnloadTask = null
+                ttsBusy.set(true)
+                try {
+                    val engine = ensureTtsLoadedLocked() ?: return
+                    if (cancelSpeech) return
+                    val audio = engine.generate(text = clean, sid = speakerId, speed = speed)
+                    if (!cancelSpeech && audio.samples.isNotEmpty()) {
+                        samples = audio.samples
+                        sampleRate = audio.sampleRate
+                    }
+                } finally {
+                    ttsLastActiveAt = System.currentTimeMillis()
+                    ttsBusy.set(false)
+                }
+            }
+            val pcm = samples
+            if (pcm != null && !cancelSpeech) {
+                playFloatPcm(pcm, sampleRate)
             }
         } catch (e: Exception) {
             Log.e(TAG, "TTS speak error: ${e.message}", e)
+        } finally {
+            scheduleTtsIdleUnload(VITS_IDLE_UNLOAD_MS)
         }
     }
 
@@ -674,7 +881,7 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
         }
     }
 
-    fun release() {
+    private fun releaseModels() {
         isReady = false
         speakerReady = false
         synchronized(kwsLock) {
@@ -689,11 +896,33 @@ class VoiceEngine(private val assets: AssetManager, private val filesDir: File) 
         }
         try { vad?.release() } catch (_: Exception) {}
         try { speakerExtractor?.release() } catch (_: Exception) {}
-        try { asr?.release() } catch (_: Exception) {}
-        try { tts?.release() } catch (_: Exception) {}
         vad = null
         speakerExtractor = null
-        asr = null
-        tts = null
+
+        synchronized(asrLock) {
+            try { asrUnloadTask?.cancel(false) } catch (_: Exception) {}
+            try { asrPrewarmFuture?.cancel(false) } catch (_: Exception) {}
+            asrUnloadTask = null
+            asrPrewarmFuture = null
+            try { asr?.release() } catch (_: Exception) {}
+            asr = null
+        }
+        synchronized(ttsLock) {
+            try { ttsUnloadTask?.cancel(false) } catch (_: Exception) {}
+            ttsUnloadTask = null
+            try { tts?.release() } catch (_: Exception) {}
+            tts = null
+        }
+    }
+
+    fun release() {
+        released.set(true)
+        synchronized(execLock) {
+            try { lifecycleExecutor?.shutdownNow() } catch (_: Exception) {}
+            try { prewarmExecutor?.shutdownNow() } catch (_: Exception) {}
+            lifecycleExecutor = null
+            prewarmExecutor = null
+        }
+        releaseModels()
     }
 }

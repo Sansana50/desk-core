@@ -1170,6 +1170,8 @@ class VoiceWakeService : Service() {
                     }
 
                     if (detectedKw != null) {
+                        // Tier 2 内存瘦身：唤醒命中（含手动触发）瞬间异步预热 Paraformer int8，利用提示音+说话时间窗掩藏加载耗时
+                        eng.prewarmAsrAsync()
                         val initWakeSnippet = if (!triggeredManually) flattenFrames(ringFrames.toList().takeLast(44)) else FloatArray(0)
                         ringFrames.clear()
                         kwsBatch.clear()
@@ -1397,6 +1399,7 @@ class VoiceWakeService : Service() {
                             if (autoDuckOn) {
                                 duckExecutor.execute { postVoiceDuck("end") }
                             }
+                            eng.scheduleAsrIdleUnload()
                             eng.resetKws()
                             ensureRecording(recorder)
                             val cnt = VoiceprintStore.loadAll(this).size

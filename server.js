@@ -32,7 +32,9 @@ const {
   DEFAULT_CORE_CONFIG,
   isLoopbackIP,
   isAllowedIP,
-  getAuthToken,
+  createAuthTokenManager,
+  isSafeLoopbackBypass,
+  isLoopbackTokenRequired,
   isRequestAuthorized,
   buildPairingUrl,
   validateExternalHttpUrl,
@@ -77,6 +79,23 @@ const MI_HEALTH_FILE = path.join(DATA_DIR, 'mi-health.json');
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+const isFreshInstall = !fs.existsSync(CONFIG_FILE);
+const authTokenManager = createAuthTokenManager({
+  dataDir: DATA_DIR,
+  configFile: CONFIG_FILE,
+  envKeys: ['DESK_CORE_TOKEN', 'DESK_HUB_TOKEN']
+});
+const initialAuthState = authTokenManager.init({ isFreshInstall });
+
+function getAuthToken() {
+  return authTokenManager.getActiveToken();
+}
+
+function isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok) {
+  const allowLoopbackBypass = !isLoopbackTokenRequired(['DESK_REQUIRE_LOOPBACK_TOKEN', 'DESK_CORE_REQUIRE_LOOPBACK_TOKEN']);
+  return isRequestAuthorized(req, parsedUrl, expectedTok, { remoteIp, allowLoopbackBypass });
 }
 
 let appConfig = loadConfig(CONFIG_FILE);
@@ -838,7 +857,7 @@ function createDeskCoreServer() {
     }
 
     if (urlPath === '/api/network' && req.method === 'GET') {
-      const canEmbedTok = !!expectedTok && (isLoopbackIP(remoteIp) || isRequestAuthorized(req, parsedUrl, expectedTok));
+      const canEmbedTok = !!expectedTok && isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok);
       const urls = getNetworkUrls({ embedToken: canEmbedTok ? expectedTok : '' });
       return sendJson(res, 200, {
         ok: true,
@@ -851,11 +870,31 @@ function createDeskCoreServer() {
     }
 
     if (urlPath === '/qr' && req.method === 'GET') {
-      const canEmbedTok = !!expectedTok && (isLoopbackIP(remoteIp) || isRequestAuthorized(req, parsedUrl, expectedTok));
+      const canEmbedTok = !!expectedTok && isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok);
       const html = Buffer.from(renderCoreQrConnectPage({ embedToken: canEmbedTok ? expectedTok : '', authRequired: !!expectedTok }), 'utf8');
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': html.length });
       res.end(html);
       return;
+    }
+
+    if (urlPath === '/api/auth/enable' && req.method === 'POST') {
+      const loopbackTokRequired = isLoopbackTokenRequired(['DESK_REQUIRE_LOOPBACK_TOKEN', 'DESK_CORE_REQUIRE_LOOPBACK_TOKEN']);
+      const allowed = expectedTok
+        ? isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok)
+        : (!loopbackTokRequired && isSafeLoopbackBypass(req, remoteIp));
+      if (!allowed) {
+        return sendJson(res, 403, { ok: false, authError: true, msg: '仅允许本机安全请求或已认证设备启用访问口令' });
+      }
+      const enabled = authTokenManager.enableGeneratedToken();
+      if (!enabled.ok) {
+        return sendJson(res, 400, { ok: false, msg: enabled.msg });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        token: enabled.token,
+        authRequired: true,
+        msg: '已生成并启用随机访问口令（本机免填，局域网设备请扫码配对）'
+      });
     }
 
     if (urlPath === '/api/status' && req.method === 'GET') {
@@ -885,7 +924,7 @@ function createDeskCoreServer() {
       urlPath === '/api/clipboard' ||
       urlPath === '/api/life-memory' ||
       urlPath === '/api/voice/stream';
-    if (isProtectedRoute && !isRequestAuthorized(req, parsedUrl, expectedTok)) {
+    if (isProtectedRoute && !isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok)) {
       return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效，请配置 DESK_CORE_TOKEN' });
     }
 
@@ -898,7 +937,7 @@ function createDeskCoreServer() {
       if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '配置请求体过大' });
       const candidateUi = normalizeUiConfig({ ...appConfig.ui, ...(body.ui || body) });
       const guarded = guardCustomActionsWrite(candidateUi.customActions, appConfig.ui.customActions, {
-        isLoopback: isLoopbackIP(remoteIp),
+        isLoopback: isSafeLoopbackBypass(req, remoteIp),
         tokenConfigured: !!expectedTok
       });
       candidateUi.customActions = guarded.actions;
@@ -1285,7 +1324,8 @@ function createDeskCoreServer() {
       const cmdText = String(body.text || body.transcript || '').trim();
       const wakeWord = String(body.wakeWord || '小七小七').trim().slice(0, 20);
       const speaker = body.speaker && typeof body.speaker === 'object' ? body.speaker : null;
-      const fromLoopback = isLoopbackIP(remoteIp);
+      const loopbackTokRequired = isLoopbackTokenRequired(['DESK_REQUIRE_LOOPBACK_TOKEN', 'DESK_CORE_REQUIRE_LOOPBACK_TOKEN']);
+      const fromLoopback = !loopbackTokRequired && isSafeLoopbackBypass(req, remoteIp);
       const isTrustedOrigin = fromLoopback || (!!expectedTok && isRequestAuthorized(req, parsedUrl, expectedTok));
 
       // 记录本机 APK 上报的真实声纹库容量，防止外部裸请求通过省略 speaker 字段绕过已录声纹保护
@@ -1722,7 +1762,8 @@ function startBackgroundLoops() {
 if (require.main === module) {
   startBackgroundLoops();
   server.listen(PORT, '0.0.0.0', () => {
-    const tok = getAuthToken();
+    const authSt = authTokenManager.resolveState();
+    const tok = authSt.token;
     const urls = getNetworkUrls({ embedToken: tok });
     const primary = urls[0] ? urls[0].url : `http://127.0.0.1:${PORT}/`;
     const qrTarget = tok ? buildPairingUrl(primary, tok) : primary;
@@ -1735,7 +1776,10 @@ if (require.main === module) {
     for (const u of urls) {
       console.log(`  ${(u.type === 'tailscale' ? 'Tailscale' : 'LAN').padEnd(10, ' ')} : ${u.url} (${u.iface})`);
     }
-    if (tok) console.log(`  Auth Token : Enabled (embedded in terminal & localhost /qr codes)`);
+    if (tok) {
+      const srcNote = authSt.source === 'env' ? 'env' : (initialAuthState.generated ? 'auto-generated -> data/auth-token' : 'data/auth-token');
+      console.log(`  Auth Token : Enabled (${srcNote}; localhost exempt, LAN QR auto-pairs)`);
+    }
     console.log(`  PC Node    : ${appConfig.pcNode.baseUrl} (WOL MAC: ${appConfig.pcNode.mac})`);
     if (urls.length) {
       try {
@@ -1750,5 +1794,6 @@ if (require.main === module) {
 module.exports = {
   CORE_VERSION,
   createDeskCoreServer,
+  authTokenManager,
   pcDock
 };

@@ -10,6 +10,14 @@ const {
   isLoopbackIP,
   isAllowedIP,
   timingSafeTokenMatch,
+  isTokenExplicitlyDisabled,
+  generateRandomAuthToken,
+  writeAuthTokenFileSync,
+  createAuthTokenManager,
+  isLoopbackHostHeader,
+  isSafeLoopbackOrigin,
+  isSafeLoopbackBypass,
+  isLoopbackTokenRequired,
   isRequestAuthorized: baseIsRequestAuthorized,
   buildPairingUrl,
   validateExternalHttpUrl,
@@ -81,12 +89,18 @@ const DEFAULT_CORE_CONFIG = {
 };
 
 function getAuthToken() {
-  return String(process.env.DESK_CORE_TOKEN || process.env.DESK_HUB_TOKEN || '').trim();
+  const keys = ['DESK_CORE_TOKEN', 'DESK_HUB_TOKEN'];
+  for (const k of keys) {
+    const raw = String(process.env[k] || '').trim();
+    if (!raw) continue;
+    return isTokenExplicitlyDisabled(raw) ? '' : raw;
+  }
+  return '';
 }
 
-function isRequestAuthorized(req, parsedUrl, tokenOverride) {
+function isRequestAuthorized(req, parsedUrl, tokenOverride, options) {
   const token = tokenOverride !== undefined ? String(tokenOverride || '').trim() : getAuthToken();
-  return baseIsRequestAuthorized(req, parsedUrl, token);
+  return baseIsRequestAuthorized(req, parsedUrl, token, options);
 }
 
 function normalizeUiConfig(raw) {
@@ -214,6 +228,14 @@ module.exports = {
   isLoopbackIP,
   isAllowedIP,
   timingSafeTokenMatch,
+  isTokenExplicitlyDisabled,
+  generateRandomAuthToken,
+  writeAuthTokenFileSync,
+  createAuthTokenManager,
+  isLoopbackHostHeader,
+  isSafeLoopbackOrigin,
+  isSafeLoopbackBypass,
+  isLoopbackTokenRequired,
   getAuthToken,
   isRequestAuthorized,
   buildPairingUrl,

@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
@@ -156,7 +157,9 @@ test('流式 SSE 读取与首句 TTS 预热：跨字节分块解码且预热首�
 
 test('Desk Core HTTP Server 集成测试：全路由口令保护与 ESP32 毫米波雷达落座 SSE 唤醒', async () => {
   const prevTok = process.env.DESK_CORE_TOKEN;
+  const prevLoopReq = process.env.DESK_REQUIRE_LOOPBACK_TOKEN;
   process.env.DESK_CORE_TOKEN = 'core-test-secret';
+  process.env.DESK_REQUIRE_LOOPBACK_TOKEN = '1';
   pcDock.stopPolling();
   const srv = createDeskCoreServer();
 
@@ -170,12 +173,19 @@ test('Desk Core HTTP Server 集成测试：全路由口令保护与 ESP32 毫米
     assert.equal(h.version, CORE_VERSION);
     assert.equal(h.authRequired, true);
 
-    // 本机访问 /api/network 与 /qr 自动在二维码内嵌配对口令，且页面明文不直接回显口令
-    const net = await (await fetch(`${base}/api/network`)).json();
+    // 严格回环模式 (DESK_REQUIRE_LOOPBACK_TOKEN=1)：无口令不得从 /api/network 获取内嵌口令，/api/auth/enable 返回 403
+    const unauthNet = await (await fetch(`${base}/api/network`)).json();
+    assert.equal(unauthNet.ok, true);
+    assert.equal(unauthNet.authRequired, true);
+    assert.equal(unauthNet.tokenEmbedded, false);
+    assert.equal((await fetch(`${base}/api/auth/enable`, { method: 'POST' })).status, 403);
+
+    // 携带有效口令后 /api/network 与 /qr 正常在二维码内嵌配对口令，且页面明文不直接回显口令
+    const net = await (await fetch(`${base}/api/network`, { headers: { 'X-DeskHub-Token': 'core-test-secret' } })).json();
     assert.equal(net.ok, true);
     assert.equal(net.authRequired, true);
     assert.equal(net.tokenEmbedded, true);
-    const qrPage = await (await fetch(`${base}/qr`)).text();
+    const qrPage = await (await fetch(`${base}/qr`, { headers: { 'X-DeskHub-Token': 'core-test-secret' } })).text();
     assert.match(qrPage, /已自动内嵌访问口令/);
     assert.equal(qrPage.includes('core-test-secret'), false, '/qr HTML 文本不得明文泄露访问口令');
 
@@ -261,8 +271,109 @@ test('Desk Core HTTP Server 集成测试：全路由口令保护与 ESP32 毫米
   } finally {
     if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
     else process.env.DESK_CORE_TOKEN = prevTok;
+    if (prevLoopReq === undefined) delete process.env.DESK_REQUIRE_LOOPBACK_TOKEN;
+    else process.env.DESK_REQUIRE_LOOPBACK_TOKEN = prevLoopReq;
     await new Promise(resolve => srv.close(resolve));
   }
+});
+
+test('Desk Core HTTP Server 默认模式：本机回环豁免防跨站/DNS Rebinding 与 /api/auth/enable 守卫', async () => {
+  const prevTok = process.env.DESK_CORE_TOKEN;
+  const prevLoopReq = process.env.DESK_REQUIRE_LOOPBACK_TOKEN;
+  const prevCoreLoopReq = process.env.DESK_CORE_REQUIRE_LOOPBACK_TOKEN;
+  delete process.env.DESK_REQUIRE_LOOPBACK_TOKEN;
+  delete process.env.DESK_CORE_REQUIRE_LOOPBACK_TOKEN;
+  process.env.DESK_CORE_TOKEN = 'core-loopback-guard-token';
+
+  pcDock.stopPolling();
+  const srv = createDeskCoreServer();
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const port = srv.address().port;
+  const base = `http://127.0.0.1:${port}`;
+
+  const rawHttpGet = (reqPath, headersObj) => new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: reqPath,
+      method: 'GET',
+      headers: headersObj
+    }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  try {
+    // 合法本机回环请求（如 Desk Voice / 本机浏览器）免 Token 访问敏感路由
+    assert.equal((await fetch(`${base}/api/life-memory`)).status, 200);
+
+    // 恶意跨站 Origin / Origin: null / Sec-Fetch-Site: cross-site / 外部 Referer / DNS Rebinding Host 严格返回 401
+    assert.equal(await rawHttpGet('/api/life-memory', { Host: `127.0.0.1:${port}`, Origin: 'https://evil.example' }), 401);
+    assert.equal(await rawHttpGet('/api/life-memory', { Host: `127.0.0.1:${port}`, Origin: 'null' }), 401);
+    assert.equal(await rawHttpGet('/api/life-memory', { Host: `127.0.0.1:${port}`, 'Sec-Fetch-Site': 'cross-site' }), 401);
+    assert.equal(await rawHttpGet('/api/life-memory', { Host: `127.0.0.1:${port}`, Referer: 'https://evil.example/page' }), 401);
+    assert.equal(await rawHttpGet('/api/life-memory', { Host: 'evil.rebind.test:8890' }), 401);
+
+    // 跨站访问 /api/network 不得内嵌口令
+    const evilNet = await (await fetch(`${base}/api/network`, {
+      headers: { Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' }
+    })).json();
+    assert.equal(evilNet.authRequired, true);
+    assert.equal(evilNet.tokenEmbedded, false);
+
+    // 跨站调用 /api/auth/enable 返回 403；本机合法调用成功生成持久化口令
+    assert.equal((await fetch(`${base}/api/auth/enable`, {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example' }
+    })).status, 403);
+
+    delete process.env.DESK_CORE_TOKEN;
+    const localEnable = await fetch(`${base}/api/auth/enable`, { method: 'POST' });
+    assert.equal(localEnable.status, 200);
+    const enabled = await localEnable.json();
+    assert.equal(enabled.ok, true);
+    assert.equal(enabled.token.length, 24);
+  } finally {
+    if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
+    else process.env.DESK_CORE_TOKEN = prevTok;
+    if (prevLoopReq === undefined) delete process.env.DESK_REQUIRE_LOOPBACK_TOKEN;
+    else process.env.DESK_REQUIRE_LOOPBACK_TOKEN = prevLoopReq;
+    if (prevCoreLoopReq === undefined) delete process.env.DESK_CORE_REQUIRE_LOOPBACK_TOKEN;
+    else process.env.DESK_CORE_REQUIRE_LOOPBACK_TOKEN = prevCoreLoopReq;
+    await new Promise(resolve => srv.close(resolve));
+  }
+});
+
+test('Desk Voice Tier 1/2 按需懒加载与防 JNI SIGSEGV 并发锁回归守卫', () => {
+  const ve = fs.readFileSync(
+    path.join(CORE_ROOT, 'android-voice', 'app', 'src', 'main', 'java', 'com', 'deskcore', 'voice', 'VoiceEngine.kt'),
+    'utf8'
+  );
+  const vws = fs.readFileSync(
+    path.join(CORE_ROOT, 'android-voice', 'app', 'src', 'main', 'java', 'com', 'deskcore', 'voice', 'VoiceWakeService.kt'),
+    'utf8'
+  );
+
+  // 1) initAll 启动阶段不得预加载 Paraformer ASR 与离线 VITS
+  const initBlock = ve.match(/fun initAll\([\s\S]*?\n    \}/);
+  assert.ok(initBlock, 'VoiceEngine.kt 应包含 initAll');
+  assert.equal(/OfflineRecognizer\s*\(/.test(initBlock[0]), false, 'initAll 不应预加载 78MB Paraformer ASR');
+  assert.equal(/OfflineTts\s*\(/.test(initBlock[0]), false, 'initAll 不应预加载 31MB 离线 VITS');
+
+  // 2) 专用互斥锁与空闲回收常量存在
+  assert.match(ve, /const val VITS_IDLE_UNLOAD_MS\s*=\s*60_000L/);
+  assert.match(ve, /const val ASR_IDLE_UNLOAD_MS\s*=\s*120_000L/);
+  assert.match(ve, /private val asrLock\s*=\s*Any\(\)/);
+  assert.match(ve, /private val ttsLock\s*=\s*Any\(\)/);
+  assert.match(ve, /fun prewarmAsrAsync\s*\(/);
+  assert.match(ve, /fun scheduleAsrIdleUnload\s*\(/);
+
+  // 3) VoiceWakeService 在唤醒命中时触发异步预热、在回归待机 finally 中安排空闲卸载
+  assert.match(vws, /eng\.prewarmAsrAsync\s*\(\s*\)/);
+  assert.match(vws, /eng\.scheduleAsrIdleUnload\s*\(\s*\)/);
 });
 
 test('双端版本号统一校验：CORE_VERSION === package.json === Desk Voice build.gradle.kts', () => {

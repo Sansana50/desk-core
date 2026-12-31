@@ -141,8 +141,12 @@ function Invoke-SampleOnce {
       $voicePss = Get-PkgPssMb 'com.deskcore.voice'
       $viaPss = Get-PkgPssMb 'mark.via'
       $termuxPss = Get-PkgPssMb 'com.termux'
-      $lmkdOut = & $AdbPath -s $AdbTarget shell "logcat -d -s lowmemorykiller lmkd | grep -iE 'kill|deskcore|termux|mark\.via' | wc -l" 2>$null
-      if ($lmkdOut) { $lmkdEvents = ($lmkdOut | Out-String).Trim() }
+      $lmkdCmd = 'ev=$(logcat -d -b events 2>/dev/null | grep -E "am_kill|am_low_memory" | wc -l); kr=$(logcat -d -b kernel 2>/dev/null | grep -iE "lowmemorykiller|lmkd" | wc -l); echo "$((ev + kr))"'
+      $lmkdOut = & $AdbPath -s $AdbTarget shell $lmkdCmd 2>$null
+      if ($lmkdOut) {
+        $parsedCnt = ($lmkdOut | Out-String).Trim()
+        if ($parsedCnt -match '^\d+$') { $lmkdEvents = $parsedCnt }
+      }
     } catch {}
   }
 
