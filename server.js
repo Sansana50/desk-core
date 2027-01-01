@@ -270,25 +270,63 @@ function handlePresenceTransition(prevPresence, nextPresence, device) {
   }
 }
 
-function handleSensorKnobEvent(knobEventRaw, device, knobStepsRaw) {
+let lastKnobForwardErrLogAt = 0;
+
+function forwardKnobVolumeToPc(pcAct, steps) {
+  let chain = Promise.resolve();
+  for (let i = 0; i < steps; i++) {
+    chain = chain.then(() => pcDock.proxyPcJson('/api/action', 'POST', { action: pcAct }, 2500));
+  }
+  chain.catch((err) => {
+    const now = Date.now();
+    if (now - lastKnobForwardErrLogAt > 10000) {
+      lastKnobForwardErrLogAt = now;
+      console.warn(`[esp32-knob] forward ${pcAct} x${steps} failed:`, (err && err.message) || err);
+    }
+  });
+}
+
+function handleSensorKnobEvent(knobEventRaw, device, knobStepsRaw, targetAskIdRaw) {
   const ev = String(knobEventRaw || '').trim().toLowerCase();
   if (!ev) return null;
   const steps = Math.max(1, Math.min(3, parseInt(knobStepsRaw, 10) || 1));
+  const requestedAskId = String(targetAskIdRaw || '').trim().slice(0, 64);
+  const knobActor = { channel: 'esp32-knob', device, verified: false, isOwner: null, score: null };
 
   if (ev === 'click') {
-    // 物理审批旋钮：当存在活跃的 MCP / 语音提问等待确认时，短按直接物理批准
     if (activeVoiceAskId && pendingVoiceAsks.has(activeVoiceAskId)) {
       const targetAskId = activeVoiceAskId;
+      const activeEntry = pendingVoiceAsks.get(targetAskId);
+      // 若调用方显式指定 askId 且已过期/不匹配，直接忽略，避免误批下一题
+      if (requestedAskId && requestedAskId !== targetAskId) {
+        return { event: 'click', action: 'stale_ask_ignored', requestedAskId, activeAskId: targetAskId };
+      }
+      // 仅确认/审批型提问（kind === 'confirm'）允许物理旋钮短按批准；开放式提问只唤醒屏幕
+      if (!activeEntry || activeEntry.kind !== 'confirm') {
+        dispatchUiCommand('wake', 'esp32-knob');
+        return { event: 'click', action: 'wake_only_open_ask', askId: targetAskId, kind: (activeEntry && activeEntry.kind) || 'open' };
+      }
       const settled = settlePendingVoiceAsk(targetAskId, {
         ok: true,
         askId: targetAskId,
         answered: true,
+        approved: true,
+        inputMethod: 'knob',
         text: '已通过物理旋钮确认批准',
         reason: 'knob_confirm',
-        speaker: { isOwner: true, name: device, score: 1 }
+        speaker: knobActor
       });
+      if (settled) {
+        broadcastSseRaw('ask-settled', { askId: targetAskId, reason: 'knob_confirm', inputMethod: 'knob', device, ts: Date.now() });
+        if (!activeVoiceAskId) {
+          updateVoiceState({ state: 'idle', wakeWord: '', transcript: '', reply: '', speaker: null });
+        }
+      }
       dispatchUiCommand('wake', 'esp32-knob-confirm');
       return { event: 'click', action: 'ask_confirmed', askId: targetAskId, settled };
+    }
+    if (requestedAskId) {
+      return { event: 'click', action: 'stale_ask_ignored', requestedAskId, activeAskId: null };
     }
     dispatchUiCommand('wake', 'esp32-knob');
     return { event: 'click', action: 'wake' };
@@ -297,16 +335,30 @@ function handleSensorKnobEvent(knobEventRaw, device, knobStepsRaw) {
   if (ev === 'long_press') {
     if (activeVoiceAskId && pendingVoiceAsks.has(activeVoiceAskId)) {
       const targetAskId = activeVoiceAskId;
+      if (requestedAskId && requestedAskId !== targetAskId) {
+        return { event: 'long_press', action: 'stale_ask_ignored', requestedAskId, activeAskId: targetAskId };
+      }
       const settled = settlePendingVoiceAsk(targetAskId, {
         ok: true,
         askId: targetAskId,
         answered: false,
+        approved: false,
+        inputMethod: 'knob',
         text: '',
         reason: 'knob_reject',
-        speaker: { isOwner: true, name: device, score: 1 }
+        speaker: knobActor
       });
-      broadcastVoiceCancel('esp32-knob');
+      if (settled) {
+        // 仅广播单条 ask-settled，绝不调 broadcastVoiceCancel，避免误杀排队中的下一题
+        broadcastSseRaw('ask-settled', { askId: targetAskId, reason: 'knob_reject', inputMethod: 'knob', device, ts: Date.now() });
+        if (!activeVoiceAskId) {
+          updateVoiceState({ state: 'idle', wakeWord: '', transcript: '', reply: '', speaker: null });
+        }
+      }
       return { event: 'long_press', action: 'ask_rejected', askId: targetAskId, settled };
+    }
+    if (requestedAskId) {
+      return { event: 'long_press', action: 'stale_ask_ignored', requestedAskId, activeAskId: null };
     }
     const seq = broadcastVoiceCancel('esp32-knob');
     return { event: 'long_press', action: 'voice_canceled', seq };
@@ -315,9 +367,7 @@ function handleSensorKnobEvent(knobEventRaw, device, knobStepsRaw) {
   if (ev === 'cw' || ev === 'ccw') {
     const pcAct = ev === 'cw' ? 'vol-up' : 'vol-down';
     if (pcState.online) {
-      for (let i = 0; i < steps; i++) {
-        pcDock.proxyPcJson('/api/action', 'POST', { action: pcAct }, 2500).catch(() => {});
-      }
+      forwardKnobVolumeToPc(pcAct, steps);
       return { event: ev, action: pcAct, steps, forwardedToPc: true };
     }
     return { event: ev, action: pcAct, steps, forwardedToPc: false };
@@ -330,20 +380,29 @@ function reportSensor(payload) {
   const device = String(payload.device || payload.id || 'esp32-desk').trim().slice(0, 32) || 'esp32-desk';
   const prev = sensorMap[device] || null;
   const prevPresence = prev ? prev.presence : null;
+  const hasTelemetry = (payload.tempC != null && Number.isFinite(Number(payload.tempC)))
+    || (payload.humidity != null && Number.isFinite(Number(payload.humidity)))
+    || (payload.lightLux != null && Number.isFinite(Number(payload.lightLux)))
+    || (payload.batteryPct != null && Number.isFinite(Number(payload.batteryPct)));
+  const presenceProvided = typeof payload.presence === 'boolean';
+  const presenceChanged = presenceProvided && payload.presence !== prevPresence;
+  const isPureKnobEvent = !!String(payload.knobEvent || '').trim() && !hasTelemetry && !presenceChanged;
+
   const entry = {
     device,
     label: String(payload.label || (prev && prev.label) || device).trim().slice(0, 24),
     tempC: payload.tempC != null && Number.isFinite(Number(payload.tempC)) ? +Number(payload.tempC).toFixed(1) : (prev ? prev.tempC : null),
     humidity: payload.humidity != null && Number.isFinite(Number(payload.humidity)) ? Math.round(Number(payload.humidity)) : (prev ? prev.humidity : null),
-    presence: typeof payload.presence === 'boolean' ? payload.presence : (prev ? prev.presence : null),
+    presence: presenceProvided ? payload.presence : (prev ? prev.presence : null),
     lightLux: payload.lightLux != null && Number.isFinite(Number(payload.lightLux)) ? Math.round(Number(payload.lightLux)) : (prev ? prev.lightLux : null),
     batteryPct: payload.batteryPct != null && Number.isFinite(Number(payload.batteryPct)) ? Math.round(Number(payload.batteryPct)) : (prev ? prev.batteryPct : null),
     updatedAt: Date.now()
   };
   sensorMap[device] = entry;
-  saveSensors();
+  // 纯旋钮控制事件跳过同步写盘，降低 Flash 写入与按键延迟
+  if (!isPureKnobEvent) saveSensors();
   handlePresenceTransition(prevPresence, entry.presence, device);
-  const knobAction = handleSensorKnobEvent(payload.knobEvent, device, payload.knobSteps);
+  const knobAction = handleSensorKnobEvent(payload.knobEvent, device, payload.knobSteps, payload.askId);
   return { entry, knobAction };
 }
 
@@ -1618,6 +1677,7 @@ function createDeskCoreServer() {
       const pending = Array.from(pendingVoiceAsks.values()).map(x => ({
         askId: x.askId,
         prompt: x.prompt,
+        kind: x.kind || 'open',
         source: x.source,
         active: x.askId === activeVoiceAskId,
         createdAt: x.createdAt
@@ -1634,6 +1694,7 @@ function createDeskCoreServer() {
       if (!prompt) return sendJson(res, 400, { ok: false, msg: '缺少提问内容 prompt' });
       const timeoutSec = Math.max(5, Math.min(60, parseInt(body.timeoutSec, 10) || 20));
       const source = String(body.source || 'MCP').trim().slice(0, 24) || 'MCP';
+      const kind = String(body.kind || 'open').trim().toLowerCase() === 'confirm' ? 'confirm' : 'open';
       const wakeWord = String(body.wakeWord || `🎙️ ${source}`).trim().slice(0, 24);
       const wakeScreen = body.wakeScreen !== false;
       const fallbackNotify = body.fallbackNotify !== false;
@@ -1668,7 +1729,7 @@ function createDeskCoreServer() {
       }
 
       const askId = 'ask-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
-      const payload = { askId, prompt, timeoutSec, source, wakeWord, wakeScreen, ts: Date.now() };
+      const payload = { askId, prompt, kind, timeoutSec, source, wakeWord, wakeScreen, ts: Date.now() };
       const waitMs = (timeoutSec + 20) * 1000;
       const queued = !!(activeVoiceAskId && pendingVoiceAsks.has(activeVoiceAskId));
 
@@ -1676,6 +1737,7 @@ function createDeskCoreServer() {
         const entry = {
           askId,
           prompt,
+          kind,
           source,
           wakeWord,
           timeoutSec,

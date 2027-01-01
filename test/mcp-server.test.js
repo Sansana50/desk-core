@@ -234,6 +234,26 @@ test('MCP handler end-to-end: initialize, tools/list, notify_card, create_remind
     assert.equal(askDone.result.structuredContent.answered, true);
     assert.equal(askDone.result.structuredContent.text, '好的，现在推送吧');
     assert.equal(askDone.result.structuredContent.speaker.isOwner, true);
+
+    // 5. ask_user_by_voice schema 必须暴露 kind: ['open', 'confirm']，且默认透传 'open'
+    const askTool = listRes.result.tools.find(t => t.name === 'ask_user_by_voice');
+    assert.deepEqual(askTool.inputSchema.properties.kind.enum, ['open', 'confirm']);
+    const confirmAskP = handler.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'tools/call',
+      params: { name: 'ask_user_by_voice', arguments: { prompt: '确认发版？', kind: 'confirm', timeoutSec: 10, source: 'Antigravity' } }
+    });
+    await new Promise(r => setTimeout(r, 80));
+    const askEv2 = sseClient.events.filter(e => e.event === 'ask').pop();
+    assert.equal(askEv2.data.kind, 'confirm');
+    assert.equal(askEv.data.kind, 'open');
+    await fetch(`${env.baseUrl}/api/voice/ask/reply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DeskCore-Token': env.token },
+      body: JSON.stringify({ askId: askEv2.data.askId, answered: true, text: '确认' })
+    });
+    await confirmAskP;
   } finally {
     if (sseClient) sseClient.close();
     await env.close();

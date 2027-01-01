@@ -7,17 +7,19 @@
 //        - 旋转 (cw / ccw)：调节 PC 音量（120ms 合并防抖，不打爆 Wi-Fi）
 //        - 短按 (click)：当 MCP 语音提问激活时直接物理批准确认；平时唤醒平板屏幕
 //        - 长按 (long_press >= 650ms)：拒绝当前 MCP 提问或一键打断小七播报
-//   4. 全非阻塞 Wi-Fi 退避重连 + 零第三方库依赖（仅 ESP32 内置 WiFi/HTTPClient/Wire）
+//   4. 全非阻塞 Wi-Fi 退避重连 + FreeRTOS 队列异步 HTTP 上报 + 零第三方库依赖
+//      （仅 ESP32 内置 WiFi/HTTPClient/Wire/FreeRTOS）
 // =========================================================================
 
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Wire.h>
+#include <string.h>
 
 // ==================== 用户配置区 ====================
 const char* WIFI_SSID       = "YOUR_WIFI_SSID";
 const char* WIFI_PASS       = "YOUR_WIFI_PASSWORD";
-const char* DESK_CORE_URL   = "http://192.168.2.112:8890/api/sensor/report";
+const char* DESK_CORE_URL   = "http://192.168.1.88:8890/api/sensor/report";
 const char* DESK_CORE_TOKEN = "";           // 填写平板 ~/desk-core/data/auth-token 的 24 位口令
 const char* DEVICE_ID       = "esp32-desk";
 const char* DEVICE_LABEL    = "书桌感知与旋钮节点";
@@ -34,8 +36,20 @@ const unsigned long HEARTBEAT_MS         = 30000;  // 常规温湿度心跳周�
 const unsigned long DEBOUNCE_MS          = 350;    // 雷达跳变防抖：350ms
 const unsigned long WIFI_RETRY_MS        = 15000;  // 断网非阻塞重连间隔：15s（绝不卡死旋钮）
 const unsigned long KNOB_COALESCE_MS     = 120;    // 旋钮脉冲合并窗口：120ms
+const unsigned long KNOB_PENDING_TTL_MS  = 10000;  // 断网暂存旋钮事件有效期：10s（防重连误触发旧操作）
 const unsigned long SW_DEBOUNCE_MS       = 35;     // 按键消抖：35ms
 const unsigned long SW_LONG_PRESS_MS     = 650;    // 长按阈值：650ms
+
+struct SensorReportMsg {
+  bool presence;
+  bool isKnob;
+  char knobEvent[16];
+  int knobSteps;
+  unsigned long createdMs;
+};
+
+QueueHandle_t gReportQueue = nullptr;
+TaskHandle_t gHttpTaskHandle = nullptr;
 
 bool lastPresence = false;
 bool hasInitialReport = false;
@@ -46,6 +60,10 @@ bool pendingCandidate = false;
 
 bool hasSht30 = false;
 bool hasBh1750 = false;
+
+// 断网/队列满时的单槽旋钮事件暂存（仅在 loop() 单线程读写，零数据竞争）
+bool hasPendingKnob = false;
+SensorReportMsg pendingKnobMsg = {};
 
 // EC11 硬件中断状态（IRAM_ATTR 防 Flash Cache 冲突）
 volatile int32_t isrKnobDelta = 0;
@@ -111,32 +129,44 @@ void tickWifiNonBlocking(unsigned long now) {
   }
 }
 
-void postReport(bool presenceNow, const char* knobEvent = nullptr, int knobSteps = 0) {
+void sendReportBlocking(const SensorReportMsg &msg) {
   if (WiFi.status() != WL_CONNECTED) return;
 
+  // I2C 采集（含 SHT30 的 18ms 等待）仅在后台 HTTP 任务内执行，主循环零阻塞
   float tC = 0.0f;
   int hum = -1;
-  bool okTh = (knobEvent == nullptr) ? readSht30(tC, hum) : false;
-  int lux = (knobEvent == nullptr) ? readBh1750Lux() : -1;
+  bool okTh = (!msg.isKnob) ? readSht30(tC, hum) : false;
+  int lux = (!msg.isKnob) ? readBh1750Lux() : -1;
 
-  String json = "{";
-  json += "\"device\":\"" + String(DEVICE_ID) + "\",";
-  json += "\"label\":\"" + String(DEVICE_LABEL) + "\",";
-  json += "\"presence\":" + String(presenceNow ? "true" : "false");
+  char json[280];
+  int offset = snprintf(
+    json,
+    sizeof(json),
+    "{\"device\":\"%s\",\"label\":\"%s\",\"presence\":%s",
+    DEVICE_ID,
+    DEVICE_LABEL,
+    msg.presence ? "true" : "false"
+  );
+  if (offset < 0 || offset >= (int)sizeof(json)) return;
+
   if (okTh) {
-    json += ",\"tempC\":" + String(tC, 1);
-    json += ",\"humidity\":" + String(hum);
+    int n = snprintf(json + offset, sizeof(json) - offset, ",\"tempC\":%.1f,\"humidity\":%d", tC, hum);
+    if (n > 0 && offset + n < (int)sizeof(json)) offset += n;
   }
   if (lux >= 0) {
-    json += ",\"lightLux\":" + String(lux);
+    int n = snprintf(json + offset, sizeof(json) - offset, ",\"lightLux\":%d", lux);
+    if (n > 0 && offset + n < (int)sizeof(json)) offset += n;
   }
-  if (knobEvent != nullptr && strlen(knobEvent) > 0) {
-    json += ",\"knobEvent\":\"" + String(knobEvent) + "\"";
-    if (knobSteps > 0) {
-      json += ",\"knobSteps\":" + String(knobSteps);
-    }
+  if (msg.isKnob && msg.knobEvent[0] != '\0') {
+    int n = snprintf(json + offset, sizeof(json) - offset, ",\"knobEvent\":\"%s\",\"knobSteps\":%d", msg.knobEvent, msg.knobSteps);
+    if (n > 0 && offset + n < (int)sizeof(json)) offset += n;
   }
-  json += "}";
+  if (offset + 2 <= (int)sizeof(json)) {
+    json[offset++] = '}';
+    json[offset] = '\0';
+  } else {
+    return;
+  }
 
   HTTPClient http;
   http.setConnectTimeout(1200);
@@ -146,9 +176,77 @@ void postReport(bool presenceNow, const char* knobEvent = nullptr, int knobSteps
     if (strlen(DESK_CORE_TOKEN) > 0) {
       http.addHeader("X-DeskCore-Token", DESK_CORE_TOKEN);
     }
-    int code = http.POST(json);
-    Serial.printf("[DeskSensor] POST %d -> %s\n", code, json.c_str());
+    int code = http.POST((uint8_t*)json, strlen(json));
+    if (code >= 200 && code < 300) {
+      Serial.printf("[DeskSensor] POST %d OK -> %s\n", code, json);
+    } else if (code == 401 || code == 403) {
+      Serial.printf("[DeskSensor][AUTH] HTTP %d rejected: check DESK_CORE_TOKEN\n", code);
+    } else if (code == 503) {
+      Serial.println("[DeskSensor][EXT] HTTP 503: ESP32 extension disabled on Desk Core");
+    } else {
+      Serial.printf("[DeskSensor][ERR] POST failed code=%d\n", code);
+    }
     http.end();
+  }
+}
+
+void httpWorkerTask(void *param) {
+  (void)param;
+  SensorReportMsg msg = {};
+  for (;;) {
+    if (gReportQueue != nullptr && xQueueReceive(gReportQueue, &msg, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (msg.isKnob && (millis() - msg.createdMs) > KNOB_PENDING_TTL_MS) {
+        Serial.printf("[DeskSensor] Dropped stale knob event (%s)\n", msg.knobEvent);
+        continue;
+      }
+      sendReportBlocking(msg);
+    }
+  }
+}
+
+bool enqueueReport(bool presenceNow, const char* knobEvent = nullptr, int knobSteps = 0) {
+  SensorReportMsg msg = {};
+  msg.presence = presenceNow;
+  msg.createdMs = millis();
+  if (knobEvent != nullptr && knobEvent[0] != '\0') {
+    msg.isKnob = true;
+    strncpy(msg.knobEvent, knobEvent, sizeof(msg.knobEvent) - 1);
+    msg.knobEvent[sizeof(msg.knobEvent) - 1] = '\0';
+    msg.knobSteps = knobSteps > 0 ? knobSteps : 1;
+  }
+
+  // 断网时暂存最新旋钮事件（带 10s TTL，防重连后误触发陈旧审批）
+  if (WiFi.status() != WL_CONNECTED) {
+    if (msg.isKnob) {
+      pendingKnobMsg = msg;
+      hasPendingKnob = true;
+      Serial.printf("[DeskSensor] Wi-Fi offline, cached knob event (%s)\n", msg.knobEvent);
+    }
+    return false;
+  }
+
+  if (gReportQueue == nullptr) return false;
+  if (xQueueSend(gReportQueue, &msg, 0) == pdTRUE) {
+    return true;
+  }
+  if (msg.isKnob) {
+    pendingKnobMsg = msg;
+    hasPendingKnob = true;
+    Serial.printf("[DeskSensor] Report queue busy, cached knob event (%s)\n", msg.knobEvent);
+  }
+  return false;
+}
+
+void flushPendingKnob(unsigned long now) {
+  if (!hasPendingKnob) return;
+  if ((now - pendingKnobMsg.createdMs) > KNOB_PENDING_TTL_MS) {
+    hasPendingKnob = false;
+    Serial.println("[DeskSensor] Pending knob event expired (>10s)");
+    return;
+  }
+  if (WiFi.status() != WL_CONNECTED || gReportQueue == nullptr) return;
+  if (xQueueSend(gReportQueue, &pendingKnobMsg, 0) == pdTRUE) {
+    hasPendingKnob = false;
   }
 }
 
@@ -163,7 +261,7 @@ void tickKnobEvents(unsigned long now) {
       lastKnobFlushMs = now;
       int steps = abs((int)delta);
       if (steps > 3) steps = 3;
-      postReport(lastPresence, delta > 0 ? "cw" : "ccw", steps);
+      enqueueReport(lastPresence, delta > 0 ? "cw" : "ccw", steps);
     }
   }
 
@@ -181,11 +279,11 @@ void tickKnobEvents(unsigned long now) {
       swLongFired = false;
     } else if (pressedNow && swStablePressed && !swLongFired && (now - swPressedAtMs) >= SW_LONG_PRESS_MS) {
       swLongFired = true;
-      postReport(lastPresence, "long_press", 1);
+      enqueueReport(lastPresence, "long_press", 1);
     } else if (!pressedNow && swStablePressed) {
       swStablePressed = false;
       if (!swLongFired) {
-        postReport(lastPresence, "click", 1);
+        enqueueReport(lastPresence, "click", 1);
       }
     }
   }
@@ -208,6 +306,12 @@ void setup() {
     Wire.endTransmission();
   }
 
+  gReportQueue = xQueueCreate(8, sizeof(SensorReportMsg));
+  if (gReportQueue != nullptr) {
+    // 后台任务钉在 Core 0，避免阻塞 Core 1 的 loop() 旋钮与雷达实时采样
+    xTaskCreatePinnedToCore(httpWorkerTask, "desk_http", 6144, nullptr, 1, &gHttpTaskHandle, 0);
+  }
+
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
@@ -220,6 +324,7 @@ void setup() {
 void loop() {
   unsigned long now = millis();
   tickWifiNonBlocking(now);
+  flushPendingKnob(now);
   tickKnobEvents(now);
 
   bool rawPresence = (digitalRead(PIN_RADAR_OUT) == HIGH);
@@ -231,17 +336,14 @@ void loop() {
   if (WiFi.status() == WL_CONNECTED && !hasInitialReport) {
     hasInitialReport = true;
     lastPresence = pendingCandidate;
-    postReport(lastPresence);
+    enqueueReport(lastPresence);
     lastReportMs = now;
-    return;
-  }
-
-  if (pendingCandidate != lastPresence && (now - lastEdgeMs) >= DEBOUNCE_MS) {
+  } else if (pendingCandidate != lastPresence && (now - lastEdgeMs) >= DEBOUNCE_MS) {
     lastPresence = pendingCandidate;
-    postReport(lastPresence);
+    enqueueReport(lastPresence);
     lastReportMs = now;
   } else if ((now - lastReportMs) >= HEARTBEAT_MS) {
-    postReport(lastPresence);
+    enqueueReport(lastPresence);
     lastReportMs = now;
   }
 

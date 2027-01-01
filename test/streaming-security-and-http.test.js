@@ -1026,16 +1026,30 @@ test('Phase 0 发布链与引导脚本守卫：固定签名配置、keystore 忽
   assert.match(installSh, /boot-termux\.sh/, 'Termux 引导脚本应自动配置开机自启');
 });
 
-test('ESP32-S3 EC11 物理审批旋钮 ↔ MCP /api/voice/ask 联动：短按批准、长按拒绝 + 固件非阻塞守卫', async () => {
-  // 1. 静态守卫：ESP32-S3 固件必须使用非阻塞重连、硬件中断与 X-DeskCore-Token
-  const ino = fs.readFileSync(path.resolve(__dirname, '..', 'hardware', 'esp32-desk-sensor', 'esp32_desk_sensor.ino'), 'utf8');
+test('ESP32-S3 EC11 物理审批旋钮 ↔ MCP /api/voice/ask 联动：confirm/open 语义分离、askId 防过期、长按不误杀队列 + 异步固件/ESPHome 守卫', async () => {
+  // 1. 静态守卫：ESP32-S3 固件必须使用 FreeRTOS 队列异步上报、IRAM_ATTR 硬件中断、响应码校验且不含真实内网 IP
+  const hwDir = path.resolve(__dirname, '..', 'hardware', 'esp32-desk-sensor');
+  const ino = fs.readFileSync(path.join(hwDir, 'esp32_desk_sensor.ino'), 'utf8');
+  const hwReadme = fs.readFileSync(path.join(hwDir, 'README.md'), 'utf8');
+  const esphomeYaml = fs.readFileSync(path.join(hwDir, 'esphome-desk-sensor.yaml'), 'utf8');
   assert.match(ino, /IRAM_ATTR/, 'EC11 旋转编码器必须采用 IRAM_ATTR 硬件中断');
   assert.match(ino, /X-DeskCore-Token/, 'ESP32 固件请求头应统一使用 X-DeskCore-Token');
+  assert.match(ino, /xTaskCreatePinnedToCore/, 'ESP32 固件必须将 HTTP POST 移入独立 FreeRTOS 任务');
+  assert.match(ino, /xQueueCreate/, 'ESP32 固件必须通过队列解耦采样与 HTTP 上报');
+  assert.match(ino, /code\s*>=\s*200\s*&&\s*code\s*<\s*300/, 'ESP32 固件必须校验 HTTP 2xx 响应码');
+  assert.equal(/192\.168\.2\./.test(ino), false, 'ESP32 固件严禁硬编码真实局域网 IP');
+  assert.equal(/192\.168\.2\./.test(hwReadme), false, 'ESP32 README 严禁硬编码真实局域网 IP');
   assert.equal(/while\s*\(\s*WiFi\.status\(\)\s*!=\s*WL_CONNECTED/.test(ino), false, 'ESP32 固件严禁在主循环中使用阻塞式 Wi-Fi 重连循环');
+  assert.match(esphomeYaml, /X-DeskCore-Token:\s*!secret\s+desk_core_token/, 'ESPHome 配置必须携带 X-DeskCore-Token 鉴权头');
 
-  // 2. 真实 HTTP 端到端验证：MCP 发起提问 -> ESP32 上报 click 秒批 -> 第二条提问上报 long_press 秒拒
+  // 2. 真实 HTTP 端到端验证（使用独立临时 data dir 隔离落盘验证）
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcore-knob-e2e-'));
   const prevTok = process.env.DESK_CORE_TOKEN;
+  const prevDataDir = process.env.DESK_CORE_DATA_DIR;
   process.env.DESK_CORE_TOKEN = 'esp32-knob-test-tok';
+  process.env.DESK_CORE_DATA_DIR = tmpDataDir;
+  const serverModPath = require.resolve('../server');
+  delete require.cache[serverModPath];
   const { createDeskCoreServer } = require('../server');
   const srv = createDeskCoreServer();
   await new Promise(r => srv.listen(0, '127.0.0.1', r));
@@ -1043,9 +1057,26 @@ test('ESP32-S3 EC11 物理审批旋钮 ↔ MCP /api/voice/ask 联动：短按批
   const base = `http://127.0.0.1:${port}`;
   const hdr = { 'Content-Type': 'application/json', 'X-DeskCore-Token': 'esp32-knob-test-tok' };
 
-  // 先开启 esp32 拓展开关，并挂载一个模拟 Desk Voice SSE
+  const sseEvents = [];
   await fetch(`${base}/api/extensions`, { method: 'POST', headers: hdr, body: JSON.stringify({ esp32: true, voice: true }) });
-  const sseReq = http.get(`${base}/api/voice/stream?role=voice&token=esp32-knob-test-tok`, (res) => { res.resume(); });
+  const sseReq = http.get(`${base}/api/voice/stream?role=voice&token=esp32-knob-test-tok`, (res) => {
+    let buf = '';
+    let curEvent = '';
+    res.setEncoding('utf8');
+    res.on('data', (chunk) => {
+      buf += chunk;
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) curEvent = '';
+        else if (line.startsWith('event:')) curEvent = line.slice(6).trim();
+        else if (line.startsWith('data:')) {
+          try { sseEvents.push({ event: curEvent, data: JSON.parse(line.slice(5).trim()) }); } catch (_) {}
+        }
+      }
+    });
+  });
 
   try {
     for (let i = 0; i < 20; i++) {
@@ -1054,13 +1085,31 @@ test('ESP32-S3 EC11 物理审批旋钮 ↔ MCP /api/voice/ask 联动：短按批
       await new Promise(r => setTimeout(r, 25));
     }
 
-    // 场景 A：短按 EC11 旋钮直接物理批准活跃 MCP 提问
+    // 先上报一次常规遥测以生成 sensors.json 基准时间戳
+    await fetch(`${base}/api/sensor/report`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ device: 'esp32-desk', presence: true, tempC: 24.5, humidity: 45 })
+    });
+    const sensorsPath = path.join(tmpDataDir, 'sensors.json');
+    const beforeMtime = fs.existsSync(sensorsPath) ? fs.statSync(sensorsPath).mtimeMs : 0;
+    await new Promise(r => setTimeout(r, 25));
+
+    // 场景 A：kind='confirm' 短按直接物理批准，且不伪造声纹满分
     const askConfirmP = fetch(`${base}/api/voice/ask`, {
       method: 'POST',
       headers: hdr,
-      body: JSON.stringify({ prompt: '确认部署生产版本？', timeoutSec: 15, source: 'Antigravity' })
+      body: JSON.stringify({ prompt: '确认部署生产版本？', kind: 'confirm', timeoutSec: 15, source: 'Antigravity' })
     }).then(r => r.json());
     await new Promise(r => setTimeout(r, 60));
+
+    // askId 不匹配时严禁误批当前提问
+    const staleRes = await (await fetch(`${base}/api/sensor/report`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ device: 'esp32-desk', knobEvent: 'click', knobSteps: 1, askId: 'ask-stale-000' })
+    })).json();
+    assert.equal(staleRes.knobAction.action, 'stale_ask_ignored');
 
     const knobClickRes = await (await fetch(`${base}/api/sensor/report`, {
       method: 'POST',
@@ -1072,31 +1121,104 @@ test('ESP32-S3 EC11 物理审批旋钮 ↔ MCP /api/voice/ask 联动：短按批
 
     const askConfirmDone = await askConfirmP;
     assert.equal(askConfirmDone.answered, true);
+    assert.equal(askConfirmDone.approved, true);
+    assert.equal(askConfirmDone.inputMethod, 'knob');
     assert.equal(askConfirmDone.reason, 'knob_confirm');
+    assert.equal(askConfirmDone.speaker.channel, 'esp32-knob');
+    assert.equal(askConfirmDone.speaker.isOwner, null);
+    assert.equal(askConfirmDone.speaker.score, null);
 
-    // 场景 B：长按 EC11 旋钮直接拒绝活跃 MCP 提问并广播打断
-    const askRejectP = fetch(`${base}/api/voice/ask`, {
+    // 验证纯旋钮事件跳过 sensors.json 同步写盘
+    const afterKnobMtime = fs.existsSync(sensorsPath) ? fs.statSync(sensorsPath).mtimeMs : 0;
+    assert.equal(afterKnobMtime, beforeMtime, '纯旋钮事件不应触发 sensors.json 同步落盘');
+
+    // 场景 B：默认开放式提问（kind='open'）短按只唤醒屏幕，绝不伪造“已批准”
+    const askOpenP = fetch(`${base}/api/voice/ask`, {
       method: 'POST',
       headers: hdr,
-      body: JSON.stringify({ prompt: '确认清空临时缓存？', timeoutSec: 15, source: 'Antigravity' })
+      body: JSON.stringify({ prompt: '今晚想吃什么？', timeoutSec: 15, source: 'Antigravity' })
     }).then(r => r.json());
     await new Promise(r => setTimeout(r, 60));
+
+    const openClickRes = await (await fetch(`${base}/api/sensor/report`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ device: 'esp32-desk', knobEvent: 'click', knobSteps: 1 })
+    })).json();
+    assert.equal(openClickRes.knobAction.action, 'wake_only_open_ask');
+
+    const openPending = await (await fetch(`${base}/api/voice/ask`, { headers: hdr })).json();
+    assert.equal(openPending.pending.length, 1);
+    assert.equal(openPending.pending[0].kind, 'open');
+
+    // 模拟用户随后用语音正常回答开放式问题
+    await fetch(`${base}/api/voice/ask/reply`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ askId: openPending.activeAskId, answered: true, text: '拉面吧' })
+    });
+    const askOpenDone = await askOpenP;
+    assert.equal(askOpenDone.answered, true);
+    assert.equal(askOpenDone.text, '拉面吧');
+
+    // 场景 C：队列同时存在提问 A 与提问 B 时，长按只拒绝 A、不发全局 cancel、B 顺利接棒
+    sseEvents.length = 0;
+    const askAP = fetch(`${base}/api/voice/ask`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ prompt: 'A：确认清空临时缓存？', kind: 'confirm', timeoutSec: 15, source: 'Antigravity' })
+    }).then(r => r.json());
+    await new Promise(r => setTimeout(r, 50));
+    const askBP = fetch(`${base}/api/voice/ask`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ prompt: 'B：确认重启服务？', kind: 'confirm', timeoutSec: 15, source: 'Antigravity' })
+    }).then(r => r.json());
+    await new Promise(r => setTimeout(r, 50));
 
     const knobLongRes = await (await fetch(`${base}/api/sensor/report`, {
       method: 'POST',
       headers: hdr,
-      body: JSON.stringify({ device: 'esp32-desk', presence: true, knobEvent: 'long_press', knobSteps: 1 })
+      body: JSON.stringify({ device: 'esp32-desk', knobEvent: 'long_press', knobSteps: 1 })
     })).json();
     assert.equal(knobLongRes.ok, true);
     assert.equal(knobLongRes.knobAction.action, 'ask_rejected');
 
-    const askRejectDone = await askRejectP;
-    assert.equal(askRejectDone.answered, false);
-    assert.equal(askRejectDone.reason, 'knob_reject');
+    const askADone = await askAP;
+    assert.equal(askADone.answered, false);
+    assert.equal(askADone.approved, false);
+    assert.equal(askADone.reason, 'knob_reject');
+    assert.equal(askADone.speaker.channel, 'esp32-knob');
+    assert.equal(askADone.speaker.isOwner, null);
+
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(sseEvents.some(e => e.event === 'cancel'), false, '拒绝队列中的 A 时严禁广播全局 cancel');
+    assert.equal(sseEvents.some(e => e.event === 'ask-settled' && e.data.askId === askADone.askId), true, '应广播 scoped ask-settled 事件');
+
+    // 验证 B 依然存活且短按可直接批准
+    const bPending = await (await fetch(`${base}/api/voice/ask`, { headers: hdr })).json();
+    assert.equal(bPending.pending.length, 1);
+    assert.equal(bPending.activeAskId === askADone.askId, false);
+
+    const bClickRes = await (await fetch(`${base}/api/sensor/report`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ device: 'esp32-desk', knobEvent: 'click', knobSteps: 1, askId: bPending.activeAskId })
+    })).json();
+    assert.equal(bClickRes.knobAction.action, 'ask_confirmed');
+    const askBDone = await askBP;
+    assert.equal(askBDone.answered, true);
+    assert.equal(askBDone.approved, true);
+    assert.equal(askBDone.reason, 'knob_confirm');
   } finally {
     sseReq.destroy();
+    if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
+    await new Promise(r => srv.close(r));
     if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
     else process.env.DESK_CORE_TOKEN = prevTok;
-    await new Promise(r => srv.close(r));
+    if (prevDataDir === undefined) delete process.env.DESK_CORE_DATA_DIR;
+    else process.env.DESK_CORE_DATA_DIR = prevDataDir;
+    delete require.cache[serverModPath];
+    try { fs.rmSync(tmpDataDir, { recursive: true, force: true }); } catch (_) {}
   }
 });

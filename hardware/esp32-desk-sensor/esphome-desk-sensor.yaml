@@ -1,6 +1,7 @@
 # =========================================================================
 # Desk Core · ESPHome 一键传感器节点配置 (ESP32-S3 + LD2410 毫米波雷达 + SHT3X + BH1750)
 # 适用：已部署 ESPHome / Home Assistant 的极客桌搭玩家，直接编译刷入即可向 Desk Core 实时上报
+# 注意：请在 ESPHome 的 secrets.yaml 中补充 wifi_ssid、wifi_password 与 desk_core_token（平板 ~/desk-core/data/auth-token）
 # =========================================================================
 
 substitutions:
@@ -73,6 +74,7 @@ script:
           url: ${desk_core_url}
           headers:
             Content-Type: application/json
+            X-DeskCore-Token: !secret desk_core_token
           json: |-
             root["device"] = "${device_name}";
             root["label"] = "${friendly_name}";

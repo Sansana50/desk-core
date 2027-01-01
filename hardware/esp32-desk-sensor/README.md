@@ -38,7 +38,7 @@
 ## 刷入方式（二选一）
 
 ### 方案 A：Arduino IDE 零第三方库直刷（推荐）
-1. 打开 [`esp32_desk_sensor.ino`](./esp32_desk_sensor.ino)，修改顶部的 `WIFI_SSID`、`WIFI_PASS`、`DESK_CORE_URL`（如 `http://192.168.2.112:8890/api/sensor/report`）与 `DESK_CORE_TOKEN`（填写平板 `~/desk-core/data/auth-token` 中的 24 位口令）。
+1. 打开 [`esp32_desk_sensor.ino`](./esp32_desk_sensor.ino)，修改顶部的 `WIFI_SSID`、`WIFI_PASS`、`DESK_CORE_URL`（如 `http://192.168.1.88:8890/api/sensor/report`）与 `DESK_CORE_TOKEN`（填写平板 `~/desk-core/data/auth-token` 中的 24 位口令）。
 2. 在 Arduino IDE 选择开发板 **`ESP32S3 Dev Module`**（无需安装任何外部第三方库），一键编译上传。
 3. 在平板前端点击 **「⚙️ 设置 → 🧩 拓展」** 开启 **「ESP32 桌面传感器」**，串口监视器看到 `POST 200` 即刻生效。
 

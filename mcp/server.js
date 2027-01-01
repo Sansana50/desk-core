@@ -5,7 +5,7 @@
 // 的桌面物理输入输出外设：语音播报、语音提问、桌前在场感知、流光通知卡、WOL 开机与离线提醒。
 //
 // 环境变量：
-//   DESK_CORE_URL        默认 http://127.0.0.1:8890（例如 http://192.168.2.112:8890）
+//   DESK_CORE_URL        默认 http://127.0.0.1:8890（例如 http://192.168.1.88:8890）
 //   DESK_CORE_TOKEN      可选访问口令（平板开启 DESK_CORE_TOKEN 时必填）
 //   DESK_CORE_TOKEN_FILE 可选口令文件路径
 // =========================================================================
@@ -58,13 +58,18 @@ const TOOLS = [
   },
   {
     name: 'ask_user_by_voice',
-    description: 'Speak a question aloud on the Desk Core tablet and listen for the user\'s spoken reply via on-device Paraformer ASR + CAM++ speaker verification. Ideal for hands-free confirmations or approval prompts when away from the keyboard. IMPORTANT: Always inspect `answered === true` (not just `ok === true`) before treating the result as a confirmed user reply; timeouts or offline fallback notifications return `ok: true, answered: false` with a `reason`.',
+    description: 'Speak a question aloud on the Desk Core tablet and listen for the user\'s spoken reply via on-device Paraformer ASR + CAM++ speaker verification. Set `kind: "confirm"` for yes/no approvals so the user may also short-press the physical EC11 knob to approve (`reason: "knob_confirm"`, `approved: true`, `inputMethod: "knob"`, `speaker.channel: "esp32-knob"` with no voiceprint score). Default `kind: "open"` prevents physical short-presses from answering open-ended questions. IMPORTANT: Always inspect `answered === true` (and `approved` / `inputMethod` when relevant), not just `ok === true`.',
     inputSchema: {
       type: 'object',
       properties: {
         prompt: {
           type: 'string',
           description: 'Concise question to speak aloud to the user (max 400 chars).'
+        },
+        kind: {
+          type: 'string',
+          enum: ['open', 'confirm'],
+          description: 'Question type: "confirm" for approval/yes-no prompts (allows physical EC11 knob short-press approval), or "open" for free-form spoken answers (default: "open").'
         },
         timeoutSec: {
           type: 'integer',
@@ -210,7 +215,10 @@ function resolveRuntimeConfig(env = process.env) {
   let tokenFile = String(env.DESK_CORE_TOKEN_FILE || '').trim();
   if (!envToken && !tokenFile && isLoopbackUrl(rawUrl)) {
     const localTokenPath = path.join(__dirname, '..', 'data', 'auth-token');
-    if (fs.existsSync(localTokenPath)) tokenFile = localTokenPath;
+    if (fs.existsSync(localTokenPath)) {
+      tokenFile = localTokenPath;
+      process.stderr.write('[desk-core-mcp] Using local loopback auth-token file for automatic authentication.\n');
+    }
   }
   const token = envToken || readTokenFileSafe(tokenFile);
   return { coreUrl: rawUrl || 'http://127.0.0.1:8890', coreToken: token, tokenFile };
@@ -298,10 +306,22 @@ function createMcpHandler({ coreUrl, coreToken = '', tokenFile = '', fetchImpl =
   const staticToken = String(coreToken || '').trim();
   const dynamicTokenFile = String(tokenFile || '').trim();
 
+  let warnedFallbackToken = false;
+
   function getActiveToken() {
     // 优先动态读取 tokenFile，支持写入或轮换平板口令后无需重启 MCP 进程即可热生效
-    const fileTok = readTokenFileSafe(dynamicTokenFile);
-    return fileTok || staticToken;
+    if (dynamicTokenFile) {
+      const fileTok = readTokenFileSafe(dynamicTokenFile);
+      if (fileTok) {
+        warnedFallbackToken = false;
+        return fileTok;
+      }
+      if (staticToken && !warnedFallbackToken) {
+        warnedFallbackToken = true;
+        process.stderr.write('[desk-core-mcp] Token file is empty or unreadable; falling back to static token.\n');
+      }
+    }
+    return staticToken;
   }
 
   async function callCoreApi(endpoint, method = 'GET', body = null, timeoutMs = 10000) {
@@ -365,8 +385,10 @@ function createMcpHandler({ coreUrl, coreToken = '', tokenFile = '', fetchImpl =
       const prompt = String(args.prompt || '').trim();
       if (!prompt) throw new Error('Parameter "prompt" is required and must be non-empty.');
       const timeoutSec = Math.max(5, Math.min(60, parseInt(args.timeoutSec, 10) || 20));
+      const kind = args.kind === 'confirm' ? 'confirm' : 'open';
       const res = await callCoreApi('/api/voice/ask', 'POST', {
         prompt,
+        kind,
         timeoutSec,
         source: String(args.source || 'AI Agent').trim().slice(0, 24),
         wakeScreen: args.wakeScreen !== false,
