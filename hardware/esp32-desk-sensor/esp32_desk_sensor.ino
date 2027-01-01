@@ -60,6 +60,9 @@ bool pendingCandidate = false;
 
 bool hasSht30 = false;
 bool hasBh1750 = false;
+volatile bool gWifiConnecting = false;
+volatile bool gWifiConnectedEvent = false;
+volatile uint8_t gWifiLastReason = 0;
 
 // 断网/队列满时的单槽旋钮事件暂存（仅在 loop() 单线程读写，零数据竞争）
 bool hasPendingKnob = false;
@@ -117,14 +120,37 @@ int readBh1750Lux() {
   return (int)(raw / 1.2f);
 }
 
-// 非阻塞 Wi-Fi 维护：绝不用长 while(delay) 卡住主循环与旋钮采样
+void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+    gWifiConnecting = false;
+    gWifiConnectedEvent = true;
+  } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    gWifiConnecting = false;
+    gWifiLastReason = info.wifi_sta_disconnected.reason;
+  }
+}
+
+// 非阻塞 Wi-Fi 维护：避免在连接过程中重复调用 WiFi.begin 打断握手
 void tickWifiNonBlocking(unsigned long now) {
-  if (WiFi.status() == WL_CONNECTED) return;
+  if (gWifiConnectedEvent) {
+    gWifiConnectedEvent = false;
+    Serial.printf("[DeskSensor] Wi-Fi connected, IP=%s, RSSI=%d\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    gWifiConnecting = false;
+    return;
+  }
+  if (gWifiLastReason != 0) {
+    Serial.printf("[DeskSensor] Wi-Fi disconnected (reason=%u)\n", gWifiLastReason);
+    gWifiLastReason = 0;
+  }
+  if (gWifiConnecting && (now - lastWifiAttemptMs) < (WIFI_RETRY_MS * 2)) {
+    return;
+  }
   if (lastWifiAttemptMs == 0 || (now - lastWifiAttemptMs) >= WIFI_RETRY_MS) {
     lastWifiAttemptMs = now;
-    WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    gWifiConnecting = true;
+    WiFi.reconnect();
     Serial.println("[DeskSensor] Wi-Fi reconnecting (non-blocking)...");
   }
 }
@@ -312,9 +338,12 @@ void setup() {
     xTaskCreatePinnedToCore(httpWorkerTask, "desk_http", 6144, nullptr, 1, &gHttpTaskHandle, 0);
   }
 
+  WiFi.onEvent(onWifiEvent);
   WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
+  WiFi.setAutoReconnect(false);
+  Serial.printf("[DeskSensor] Booting, SSID=%s, sht30=%d, bh1750=%d\n", WIFI_SSID, hasSht30 ? 1 : 0, hasBh1750 ? 1 : 0);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  gWifiConnecting = true;
   lastWifiAttemptMs = millis();
 
   lastPresence = (digitalRead(PIN_RADAR_OUT) == HIGH);
