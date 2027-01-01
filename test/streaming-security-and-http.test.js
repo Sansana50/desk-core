@@ -920,3 +920,88 @@ test('Voice Ask 调用方中途断连 (res.close) 立即释放队列 + 多条排
     await new Promise(resolve => srv.close(resolve));
   }
 });
+
+test('readBodyOrReject 路由级断连/带内污染防副作用：半截断连不清空便签、不误触发 rotate，且伪造 __tooLarge 不误报 413', async () => {
+  const { EventEmitter } = require('node:events');
+  const { readJsonBodyResult } = require('../src/security');
+  const { createDeskCoreServer } = require('../server');
+
+  // 1. 客户端发送合法 JSON {"__tooLarge":true} 属于正常载荷，绝不得被带内误判为超限
+  const spoofReq = new EventEmitter();
+  const spoofPromise = readJsonBodyResult(spoofReq, 4096, 1000);
+  spoofReq.emit('data', Buffer.from('{"__tooLarge":true,"text":"valid"}'));
+  spoofReq.emit('end');
+  const spoofRes = await spoofPromise;
+  assert.equal(spoofRes.ok, true);
+  assert.equal(spoofRes.body.text, 'valid');
+
+  // 2. 真实 HTTP 服务器路由级验证：半截断连 POST /api/notes 与 POST /api/auth/enable 绝不执行写副作用
+  const prevTok = process.env.DESK_CORE_TOKEN;
+  delete process.env.DESK_CORE_TOKEN;
+  const srv = createDeskCoreServer();
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const en = await (await fetch(`${base}/api/auth/enable`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    })).json();
+    const tok = en.token;
+
+    // 先写入一条正常便签
+    const w1 = await fetch(`${base}/api/notes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DeskHub-Token': tok },
+      body: JSON.stringify({ text: '宝贵便签内容不能被断连清空' })
+    });
+    assert.equal(w1.status, 200);
+
+    // 发送半截断连 POST /api/notes（宣称 200 字节，只发 8 字节后立即销毁 TCP 连接）
+    await new Promise((resolve) => {
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port,
+        path: '/api/notes',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': '200',
+          'X-DeskHub-Token': tok
+        }
+      });
+      req.on('error', () => {});
+      req.write('{"text":');
+      setTimeout(() => { req.destroy(); setTimeout(resolve, 120); }, 40);
+    });
+
+    const afterNote = await (await fetch(`${base}/api/notes`, { headers: { 'X-DeskHub-Token': tok } })).json();
+    assert.equal(afterNote.text, '宝贵便签内容不能被断连清空', '半截断连请求绝不得清空既有便签');
+
+    // 发送半截断连 POST /api/auth/enable（带本机合法身份但体未发完即断连）：绝不得触发轮换或破坏现口令
+    await new Promise((resolve) => {
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port,
+        path: '/api/auth/enable',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': '100',
+          'X-DeskHub-Token': tok
+        }
+      });
+      req.on('error', () => {});
+      req.write('{"rotate":tr');
+      setTimeout(() => { req.destroy(); setTimeout(resolve, 120); }, 40);
+    });
+
+    assert.equal((await fetch(`${base}/api/status`, { headers: { 'X-DeskHub-Token': tok } })).status, 200, '半截断连 enable 请求绝不得改变现行口令');
+  } finally {
+    if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
+    else process.env.DESK_CORE_TOKEN = prevTok;
+    await new Promise(r => srv.close(r));
+  }
+});

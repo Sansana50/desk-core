@@ -42,7 +42,7 @@ const {
   validateExternalHttpUrl,
   guardCustomActionsWrite,
   writeJsonAtomicSync,
-  readJsonBody,
+  readBodyOrReject,
   normalizeUiConfig,
   normalizeExtensions,
   normalizePcNode,
@@ -424,7 +424,7 @@ function getNonVoiceSseClientCount() {
   return count;
 }
 
-function closeAllVoiceSseClients() {
+function closeAllSseClients() {
   let closedCount = 0;
   for (const [clientRes, meta] of Array.from(voiceSseClients.entries())) {
     closedCount += 1;
@@ -974,6 +974,10 @@ const MIME = {
   '.ico': 'image/x-icon'
 };
 
+function readBody(req, res, opts) {
+  return readBodyOrReject(req, res, { sendJson, ...opts });
+}
+
 // ==================== HTTP 服务器 ====================
 function createDeskCoreServer() {
   return http.createServer(async (req, res) => {
@@ -1047,9 +1051,8 @@ function createDeskCoreServer() {
           msg: '仅允许本机安全请求或已认证设备启用访问口令'
         });
       }
-      const body = await readJsonBody(req, 4096, 5000);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
-      if (body.__timeout) return sendJson(res, 408, { ok: false, msg: '请求体读取超时' });
+      const body = await readBody(req, res, { maxBytes: 4096, timeoutMs: 5000 });
+      if (!body) return;
       const wantsRotate = !!(body && body.rotate);
       // 轮换全局口令 (rotate: true) 严格限定仅本机安全回环可操作（已有口令时同时需通过常规认证，防止远程配对设备踢掉全网设备）
       if (wantsRotate && !safeLocal) {
@@ -1065,7 +1068,7 @@ function createDeskCoreServer() {
       }
       // 轮换口令或首次由无口令切换为有口令保护时，立即断开所有存量 SSE 长连接（合法端自动重连，旧口令端 401 彻底驱逐）
       const kickedSseClients = (wantsRotate || (!hasActiveToken && !enabled.alreadyEnabled))
-        ? closeAllVoiceSseClients()
+        ? closeAllSseClients()
         : 0;
       return sendJson(res, 200, {
         ok: true,
@@ -1121,8 +1124,8 @@ function createDeskCoreServer() {
       return sendJson(res, 200, { ok: true, ui: appConfig.ui, authRequired: !!expectedTok });
     }
     if (urlPath === '/api/config' && req.method === 'POST') {
-      const body = await readJsonBody(req, 128 * 1024);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '配置请求体过大' });
+      const body = await readBody(req, res, { maxBytes: 128 * 1024, tooLargeMsg: '配置请求体过大' });
+      if (!body) return;
       const candidateUi = normalizeUiConfig({ ...appConfig.ui, ...(body.ui || body) });
       const guarded = guardCustomActionsWrite(candidateUi.customActions, appConfig.ui.customActions, {
         isLoopback: isSafeLoopbackBypass(req, remoteIp),
@@ -1173,8 +1176,8 @@ function createDeskCoreServer() {
       });
     }
     if (urlPath === '/api/core/config' && req.method === 'POST') {
-      const body = await readJsonBody(req, 128 * 1024);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res, { maxBytes: 128 * 1024 });
+      if (!body) return;
       if (body.pcNode) {
         const mergedPc = { ...appConfig.pcNode, ...body.pcNode };
         if (body.pcNode.clearToken) {
@@ -1232,8 +1235,8 @@ function createDeskCoreServer() {
       return sendJson(res, 200, { ok: true, extensions: normalizeExtensions(appConfig.extensions) });
     }
     if (urlPath === '/api/extensions' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       const patch = body.extensions && typeof body.extensions === 'object' ? body.extensions : body;
       const prevVoice = isExtEnabled('voice');
       appConfig.extensions = normalizeExtensions({ ...appConfig.extensions, ...patch });
@@ -1255,8 +1258,8 @@ function createDeskCoreServer() {
       return sendJson(res, 200, { ok: true, voice: normalizeVoicePrefs(appConfig.voice), memory: assistant.getMemoryStats() });
     }
     if (urlPath === '/api/voice/config' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       const incoming = body.voice || body;
       appConfig.voice = normalizeVoicePrefs({
         ...appConfig.voice,
@@ -1276,8 +1279,8 @@ function createDeskCoreServer() {
       if (!isExtEnabled('voice')) {
         return sendJson(res, 200, { ok: true, skipped: true, disabled: true });
       }
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       const act = String((body && body.action) || '').trim().toLowerCase();
       if (act === 'begin' || act === 'pause') {
         return sendJson(res, 200, await voiceDuck.begin());
@@ -1294,8 +1297,8 @@ function createDeskCoreServer() {
       return sendJson(res, r.ok ? 200 : 503, r.ok ? { ...r, msg: `已同步 ${r.summary.fileCount} 份共享记忆文件` } : { ok: false, msg: r.offline ? '主机当前离线，平板继续使用本地缓存记忆' : (r.msg || '同步失败') });
     }
     if (urlPath === '/api/life-memory/memo' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       const r = await appendSharedLifeMemo(body.text || '', body.file || 'memo.md');
       return sendJson(res, r.ok ? 200 : 400, r);
     }
@@ -1320,8 +1323,8 @@ function createDeskCoreServer() {
       return sendJson(res, 200, { ok: true, items: reminders.getActive() });
     }
     if (urlPath === '/api/reminders' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       let triggerAt = Number(body.triggerAt);
       if (!Number.isFinite(triggerAt) || triggerAt <= 0) {
         if (body.delaySec != null && Number.isFinite(Number(body.delaySec))) {
@@ -1334,8 +1337,8 @@ function createDeskCoreServer() {
       return sendJson(res, r.ok ? 200 : 400, r.ok ? { ...r, msg: '定时提醒已创建' } : r);
     }
     if (urlPath === '/api/reminders/delete' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       const r = reminders.deleteById(body.id);
       return sendJson(res, r.ok ? 200 : 404, r.ok ? { ...r, msg: '提醒已取消' } : r);
     }
@@ -1352,8 +1355,8 @@ function createDeskCoreServer() {
       return sendJson(res, 200, { ok: true, policy: appConfig.aiRouter.voiceprintPolicy || 'tiered' });
     }
     if (urlPath === '/api/voice/policy' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       const p = String(body.policy || '').trim();
       if (!['tiered', 'strict', 'identify'].includes(p)) {
         return sendJson(res, 400, { ok: false, msg: '无效的声纹策略（支持 tiered / strict / identify）' });
@@ -1371,8 +1374,8 @@ function createDeskCoreServer() {
       return sendJson(res, 200, { ok: true, tts: normalizeTtsConfig(appConfig.tts) });
     }
     if (urlPath === '/api/tts/config' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       appConfig.tts = normalizeTtsConfig({ ...appConfig.tts, ...(body.tts || body) });
       saveConfig(CONFIG_FILE, appConfig);
       return sendJson(res, 200, { ok: true, tts: appConfig.tts, msg: '语音音色配置已保存并同步' });
@@ -1391,8 +1394,10 @@ function createDeskCoreServer() {
           msg: `语音合成请求过于频繁，请 ${rateLimit.retryAfterSec} 秒后再试`
         });
       }
-      const body = req.method === 'POST' ? await readJsonBody(req) : {};
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '待合成文本过大' });
+      const body = req.method === 'POST'
+        ? await readBody(req, res, { tooLargeMsg: '待合成文本过大' })
+        : {};
+      if (!body) return;
       const ttsCfg = normalizeTtsConfig(appConfig.tts);
       const text = String((req.method === 'POST' ? body.text : parsedUrl.searchParams.get('text')) || '').trim();
       const voice = String((req.method === 'POST' ? body.voice : parsedUrl.searchParams.get('voice')) || ttsCfg.edgeVoice).trim();
@@ -1422,8 +1427,8 @@ function createDeskCoreServer() {
 
     // 智能两阶段唤醒：先尝试唤醒电脑 Desk Hub 服务，确认主机确实离线才发 UDP WOL 魔术包
     if (urlPath === '/api/wol' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       try {
         const r = await smartWakePc({
           pcNode: appConfig.pcNode,
@@ -1447,8 +1452,8 @@ function createDeskCoreServer() {
       if (!isExtEnabled('esp32')) {
         return sendJson(res, 503, { ok: false, disabled: true, msg: 'ESP32 硬件外设拓展已关闭' });
       }
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       const entry = reportSensor(body);
       return sendJson(res, 200, { ok: true, sensor: entry });
     }
@@ -1508,8 +1513,8 @@ function createDeskCoreServer() {
       if (!isExtEnabled('voice')) {
         return sendJson(res, 503, { ok: false, disabled: true, msg: 'AI 语音助手拓展已关闭' });
       }
-      const body = await readJsonBody(req, 32 * 1024);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '播报文本过大' });
+      const body = await readBody(req, res, { maxBytes: 32 * 1024, tooLargeMsg: '播报文本过大' });
+      if (!body) return;
       const text = String(body.text || '').trim().slice(0, 600);
       if (!text) return sendJson(res, 400, { ok: false, msg: '缺少待播报文本 text' });
       const source = String(body.source || 'MCP').trim().slice(0, 24) || 'MCP';
@@ -1566,8 +1571,8 @@ function createDeskCoreServer() {
       if (!isExtEnabled('voice')) {
         return sendJson(res, 503, { ok: false, disabled: true, answered: false, reason: 'voice_disabled', msg: 'AI 语音助手拓展已关闭' });
       }
-      const body = await readJsonBody(req, 32 * 1024);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '提问内容过大' });
+      const body = await readBody(req, res, { maxBytes: 32 * 1024, tooLargeMsg: '提问内容过大' });
+      if (!body) return;
       const prompt = String(body.prompt || body.question || body.text || '').trim().slice(0, 400);
       if (!prompt) return sendJson(res, 400, { ok: false, msg: '缺少提问内容 prompt' });
       const timeoutSec = Math.max(5, Math.min(60, parseInt(body.timeoutSec, 10) || 20));
@@ -1656,8 +1661,8 @@ function createDeskCoreServer() {
     }
 
     if (urlPath === '/api/voice/ask/reply' && req.method === 'POST') {
-      const body = await readJsonBody(req, 32 * 1024);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '回复内容过大' });
+      const body = await readBody(req, res, { maxBytes: 32 * 1024, tooLargeMsg: '回复内容过大' });
+      if (!body) return;
       const askId = String(body.askId || '').trim();
       if (!askId) return sendJson(res, 400, { ok: false, msg: '缺少 askId' });
       if (pendingVoiceAsks.has(askId) && askId !== activeVoiceAskId) {
@@ -1692,23 +1697,24 @@ function createDeskCoreServer() {
       if (!isExtEnabled('voice')) {
         return sendJson(res, 503, { ok: false, disabled: true, voice: { ...voiceState, state: 'idle' }, cancelSeq: voiceCancelSeq });
       }
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       const vs = updateVoiceState(body);
       return sendJson(res, 200, { ok: true, voice: vs, cancelSeq: voiceCancelSeq });
     }
 
     // 一键打断 / 退出当前 AI 语音交互
     if (urlPath === '/api/voice/cancel' && req.method === 'POST') {
-      const body = await readJsonBody(req);
+      const body = await readBody(req, res);
+      if (!body) return;
       const seq = broadcastVoiceCancel((body && body.reason) || 'ui');
       return sendJson(res, 200, { ok: true, seq, msg: '已打断并退出语音助手' });
     }
 
     // 测试 AI 引擎连通性
     if (urlPath === '/api/ai/test' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       const mergedAi = normalizeAiRouter({
         ...appConfig.aiRouter,
         ...(body.aiRouter || body || {})
@@ -1728,8 +1734,8 @@ function createDeskCoreServer() {
       if (!isExtEnabled('voice')) {
         return sendJson(res, 503, { ok: false, disabled: true, reply: '', msg: 'AI 语音助手拓展已关闭' });
       }
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '指令文本过大' });
+      const body = await readBody(req, res, { tooLargeMsg: '指令文本过大' });
+      if (!body) return;
       const cmdText = String(body.text || body.transcript || '').trim();
       const wakeWord = String(body.wakeWord || '小七小七').trim().slice(0, 20);
       const speaker = body.speaker && typeof body.speaker === 'object' ? body.speaker : null;
@@ -1918,8 +1924,8 @@ function createDeskCoreServer() {
 
     // 独立天气城市切换
     if (urlPath === '/api/weather/city' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       if (body.auto) {
         appConfig.weather = { auto: true, city: '', lat: null, lon: null };
         saveConfig(CONFIG_FILE, appConfig);
@@ -1986,8 +1992,8 @@ function createDeskCoreServer() {
     if (urlPath === '/api/notify' && (req.method === 'POST' || req.method === 'GET')) {
       let payload = {};
       if (req.method === 'POST') {
-        payload = await readJsonBody(req);
-        if (payload.__tooLarge) return sendJson(res, 413, { ok: false, msg: '通知内容超出上限' });
+        payload = await readBody(req, res, { tooLargeMsg: '通知内容超出上限' });
+        if (!payload) return;
       } else {
         for (const [k, v] of parsedUrl.searchParams.entries()) payload[k] = v;
       }
@@ -2007,8 +2013,8 @@ function createDeskCoreServer() {
       return sendJson(res, 200, { ok: true, text: localClipboardCache, source: 'core' });
     }
     if (urlPath === '/api/clipboard' && req.method === 'POST') {
-      const body = await readJsonBody(req, 256 * 1024);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '剪贴板文本超出 256KB 上限' });
+      const body = await readBody(req, res, { maxBytes: 256 * 1024, tooLargeMsg: '剪贴板文本超出 256KB 上限' });
+      if (!body) return;
       localClipboardCache = String(body.text || '');
       if (pcState.online) {
         const r = await pcDock.proxyPcJson('/api/clipboard', 'POST', { text: localClipboardCache });
@@ -2020,15 +2026,15 @@ function createDeskCoreServer() {
     // 24h 本地便签
     if (urlPath === '/api/notes' && req.method === 'GET') return sendJson(res, 200, readNotes());
     if (urlPath === '/api/notes' && req.method === 'POST') {
-      const body = await readJsonBody(req, 128 * 1024);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '便签内容超出上限' });
+      const body = await readBody(req, res, { maxBytes: 128 * 1024, tooLargeMsg: '便签内容超出上限' });
+      if (!body) return;
       return sendJson(res, 200, writeNotes(body.text || ''));
     }
 
     // 快捷操作
     if (urlPath === '/api/action' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       const act = String(body.action || '');
       if (act === 'refresh-all') {
         sampleEdgeTelemetry();
@@ -2104,8 +2110,8 @@ function createDeskCoreServer() {
 
     // 自定义快捷宏
     if (urlPath === '/api/custom-action' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      const body = await readBody(req, res);
+      if (!body) return;
       const id = String(body.id || '');
       const list = (appConfig.ui && appConfig.ui.customActions) || [];
       const item = list.find(x => x.id === id);

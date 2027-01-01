@@ -26,6 +26,8 @@ const {
   isSafeAppTarget,
   guardCustomActionsWrite,
   writeJsonAtomicSync,
+  readJsonBodyResult,
+  readBodyOrReject,
   readJsonBody
 } = require('./security');
 const {
@@ -249,6 +251,8 @@ module.exports = {
   isSafeAppTarget,
   guardCustomActionsWrite,
   writeJsonAtomicSync,
+  readJsonBodyResult,
+  readBodyOrReject,
   readJsonBody,
   normalizeServiceMode,
   normalizeLunarMode,

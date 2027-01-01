@@ -4,7 +4,7 @@
 // 唯一真相源 (Source of Truth)：desk-core
 //
 // 用法：
-//   - node scripts/sync-shared-ui.js             将 9 个共享文件从 desk-core 同步到 ../desk-hub 并刷新双仓 shared-ui.manifest.json
+//   - node scripts/sync-shared-ui.js             将共享文件从 desk-core 同步到 ../desk-hub 并刷新双仓 shared-ui.manifest.json
 //   - node scripts/sync-shared-ui.js --check     Fail-Closed 硬校验：无论兄弟仓是否存在，均校验 manifest 哈希 + DOM 契约；兄弟仓存在时再校验跨仓零漂移与双端白名单闭合
 //   - node scripts/sync-shared-ui.js --manifest  仅基于当前 desk-core 刷新本仓 shared-ui.manifest.json（用于无兄弟仓环境）
 // =========================================================================
@@ -25,6 +25,7 @@ const SHARED_FILES = [
   'public/style.css',
   'public/highlight-card.css',
   'src/security.js',
+  'src/doctor-kit.js',
   'src/config-schema.js',
   'src/otp.js',
   'src/weather.js',
