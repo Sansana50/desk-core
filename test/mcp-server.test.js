@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const { createMcpHandler, summarizeDeskPresence } = require('../mcp/server');
+const { createMcpHandler, resolveRuntimeConfig, summarizeDeskPresence } = require('../mcp/server');
 
 async function startTempCoreServer() {
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'desk-core-mcp-test-'));
@@ -265,4 +265,50 @@ test('MCP stdio subprocess responds cleanly over newline-delimited JSON-RPC', as
   assert.equal(lines[0].result.protocolVersion, '2025-03-26');
   assert.equal(lines[1].id, 11);
   assert.deepEqual(lines[1].result, {});
+});
+
+test('MCP handler dynamically reloads DESK_CORE_TOKEN_FILE without restarting the process', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcore-mcp-tokfile-'));
+  const tokFile = path.join(tmpDir, 'pad-auth-token');
+  const seenTokens = [];
+  try {
+    const cfg = resolveRuntimeConfig({ DESK_CORE_URL: 'http://192.168.1.99:8890', DESK_CORE_TOKEN_FILE: tokFile });
+    assert.equal(cfg.tokenFile, tokFile);
+    assert.equal(cfg.coreToken, '');
+
+    const handler = createMcpHandler({
+      ...cfg,
+      fetchImpl: async (url, opts) => {
+        seenTokens.push(opts.headers['X-DeskCore-Token'] || '');
+        if (opts.headers['X-DeskCore-Token'] !== 'rotated-pad-tok-2') {
+          return { ok: false, status: 401, text: async () => JSON.stringify({ ok: false, msg: '访问口令无效' }) };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ core: { mode: 'autonomous' } }) };
+      }
+    });
+
+    // 首次文件尚不存在 -> 收到 401 且错误提示指引写入 tokenFile
+    const r1 = await handler.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 21,
+      method: 'tools/call',
+      params: { name: 'get_desk_presence', arguments: {} }
+    });
+    assert.equal(r1.result.isError, true);
+    assert.match(r1.result.content[0].text, /pad-auth-token/);
+
+    // 运行期写入最新平板口令 -> 无需重启 handler 立刻调用成功
+    fs.writeFileSync(tokFile, 'rotated-pad-tok-2\n', 'utf8');
+    const r2 = await handler.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 22,
+      method: 'tools/call',
+      params: { name: 'get_desk_presence', arguments: {} }
+    });
+    assert.equal(r2.result.isError, false);
+    assert.equal(r2.result.structuredContent.mode, 'autonomous');
+    assert.deepEqual(seenTokens, ['', 'rotated-pad-tok-2']);
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+  }
 });

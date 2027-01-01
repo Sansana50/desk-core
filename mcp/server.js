@@ -195,23 +195,25 @@ function isLoopbackUrl(urlStr) {
   }
 }
 
+function readTokenFileSafe(filePath) {
+  if (!filePath) return '';
+  try {
+    return fs.readFileSync(String(filePath).trim(), 'utf8').trim();
+  } catch (_) {
+    return '';
+  }
+}
+
 function resolveRuntimeConfig(env = process.env) {
   const rawUrl = String(env.DESK_CORE_URL || 'http://127.0.0.1:8890').trim().replace(/\/+$/, '');
-  let token = String(env.DESK_CORE_TOKEN || env.DESK_HUB_TOKEN || '').trim();
-  if (!token && env.DESK_CORE_TOKEN_FILE) {
-    try {
-      token = fs.readFileSync(String(env.DESK_CORE_TOKEN_FILE).trim(), 'utf8').trim();
-    } catch (_) {}
-  }
-  if (!token && isLoopbackUrl(rawUrl)) {
+  const envToken = String(env.DESK_CORE_TOKEN || env.DESK_HUB_TOKEN || '').trim();
+  let tokenFile = String(env.DESK_CORE_TOKEN_FILE || '').trim();
+  if (!envToken && !tokenFile && isLoopbackUrl(rawUrl)) {
     const localTokenPath = path.join(__dirname, '..', 'data', 'auth-token');
-    try {
-      if (fs.existsSync(localTokenPath)) {
-        token = fs.readFileSync(localTokenPath, 'utf8').trim();
-      }
-    } catch (_) {}
+    if (fs.existsSync(localTokenPath)) tokenFile = localTokenPath;
   }
-  return { coreUrl: rawUrl || 'http://127.0.0.1:8890', coreToken: token };
+  const token = envToken || readTokenFileSafe(tokenFile);
+  return { coreUrl: rawUrl || 'http://127.0.0.1:8890', coreToken: token, tokenFile };
 }
 
 function summarizeDeskPresence(statusData, { includeHealth = false, includeReminders = true } = {}) {
@@ -291,9 +293,16 @@ function summarizeDeskPresence(statusData, { includeHealth = false, includeRemin
   return out;
 }
 
-function createMcpHandler({ coreUrl, coreToken = '', fetchImpl = fetch } = {}) {
+function createMcpHandler({ coreUrl, coreToken = '', tokenFile = '', fetchImpl = fetch } = {}) {
   const baseUrl = String(coreUrl || 'http://127.0.0.1:8890').replace(/\/+$/, '');
-  const token = String(coreToken || '').trim();
+  const staticToken = String(coreToken || '').trim();
+  const dynamicTokenFile = String(tokenFile || '').trim();
+
+  function getActiveToken() {
+    // 优先动态读取 tokenFile，支持写入或轮换平板口令后无需重启 MCP 进程即可热生效
+    const fileTok = readTokenFileSafe(dynamicTokenFile);
+    return fileTok || staticToken;
+  }
 
   async function callCoreApi(endpoint, method = 'GET', body = null, timeoutMs = 10000) {
     const ctrl = new AbortController();
@@ -302,6 +311,7 @@ function createMcpHandler({ coreUrl, coreToken = '', fetchImpl = fetch } = {}) {
       'Accept': 'application/json',
       'User-Agent': `${SERVER_NAME}/${SERVER_VERSION}`
     };
+    const token = getActiveToken();
     if (token) {
       headers['X-DeskCore-Token'] = token;
       headers['Authorization'] = `Bearer ${token}`;
@@ -319,7 +329,9 @@ function createMcpHandler({ coreUrl, coreToken = '', fetchImpl = fetch } = {}) {
       if (!resp.ok) {
         const msg = (data && data.msg) || `HTTP ${resp.status}`;
         const hint = resp.status === 401
-          ? ' (check DESK_CORE_TOKEN environment variable)'
+          ? (dynamicTokenFile
+              ? ` (save tablet Desk Core token into ${dynamicTokenFile} or set DESK_CORE_TOKEN)`
+              : ' (check DESK_CORE_TOKEN / DESK_CORE_TOKEN_FILE environment variable)')
           : '';
         throw new Error(`Desk Core ${method} ${endpoint} failed: ${msg}${hint}`);
       }
