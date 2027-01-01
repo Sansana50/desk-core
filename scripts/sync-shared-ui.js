@@ -5,7 +5,7 @@
 //
 // 用法：
 //   - node scripts/sync-shared-ui.js             将 9 个共享文件从 desk-core 同步到 ../desk-hub 并刷新双仓 shared-ui.manifest.json
-//   - node scripts/sync-shared-ui.js --check     Fail-Closed 硬校验：无论兄弟仓是否存在，均校验 manifest 哈希 + DOM 契约；兄弟仓存在时再校验跨仓零漂移
+//   - node scripts/sync-shared-ui.js --check     Fail-Closed 硬校验：无论兄弟仓是否存在，均校验 manifest 哈希 + DOM 契约；兄弟仓存在时再校验跨仓零漂移与双端白名单闭合
 //   - node scripts/sync-shared-ui.js --manifest  仅基于当前 desk-core 刷新本仓 shared-ui.manifest.json（用于无兄弟仓环境）
 // =========================================================================
 
@@ -31,15 +31,41 @@ const SHARED_FILES = [
   'src/widgets.js'
 ];
 
-// app.js 中仅在 Desk Hub 独立壳存在的条件判空元素 ID
+// app.js 中仅在对端外壳存在的条件判空元素 ID（兄弟仓存在时会反向断言对端 HTML 确有定义，防止白名单腐烂）
 const CORE_OPTIONAL_CROSS_SHELL_IDS = new Set([
   'hubLifeMemDesc',
   'btnHubSyncMiHealth'
 ]);
+const HUB_OPTIONAL_CROSS_SHELL_IDS = new Set([
+  'modalCore'
+]);
+
+// 精确匹配 HTML 标签 id="..." 属性（排除 data-id="..." 等自定义属性）
+const HTML_ID_ATTR_RE = /(?:^|[\s<])id="([^"]+)"/g;
+// 精确匹配独立函数调用 $('id') / el('id') / document.getElementById('id')（加前置词边界，杜绝 cancel('x') / label('x') 误报）
+const JS_DOM_ID_REF_RE = /(?<![A-Za-z0-9_$.])(?:\$|el|document\.getElementById)\s*\(\s*['"]([A-Za-z][A-Za-z0-9_-]+)['"]\s*\)/g;
 
 function sha256Normalized(filePath) {
   const text = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
   return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function extractHtmlIds(htmlText) {
+  const htmlIds = new Set();
+  const dupIds = [];
+  for (const m of htmlText.matchAll(HTML_ID_ATTR_RE)) {
+    if (htmlIds.has(m[1])) dupIds.push(m[1]);
+    htmlIds.add(m[1]);
+  }
+  return { htmlIds, dupIds };
+}
+
+function extractJsDomRefs(jsText) {
+  const refs = new Set();
+  for (const m of jsText.matchAll(JS_DOM_ID_REF_RE)) {
+    refs.add(m[1]);
+  }
+  return refs;
 }
 
 function computeManifest(rootDir) {
@@ -61,12 +87,7 @@ function computeManifest(rootDir) {
 function verifyDomContract(rootDir, jsRelFiles, optionalIds) {
   const htmlPath = path.join(rootDir, 'public', 'index.html');
   const html = fs.readFileSync(htmlPath, 'utf8');
-  const htmlIds = new Set();
-  const dupIds = [];
-  for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
-    if (htmlIds.has(m[1])) dupIds.push(m[1]);
-    htmlIds.add(m[1]);
-  }
+  const { htmlIds, dupIds } = extractHtmlIds(html);
   if (dupIds.length > 0) {
     throw new Error(`${path.basename(rootDir)}/public/index.html 存在重复 DOM id: ${dupIds.join(', ')}`);
   }
@@ -82,11 +103,9 @@ function verifyDomContract(rootDir, jsRelFiles, optionalIds) {
   const missingDom = [];
   for (const jf of jsRelFiles) {
     const js = fs.readFileSync(path.join(rootDir, jf), 'utf8');
-    const seenRefs = new Set();
-    for (const m of js.matchAll(/(?:\$|el|document\.getElementById)\(\s*['"]([A-Za-z][A-Za-z0-9_-]+)['"]\s*\)/g)) {
-      const id = m[1];
-      if (seenRefs.has(id) || optionalIds.has(id)) continue;
-      seenRefs.add(id);
+    const refs = extractJsDomRefs(js);
+    for (const id of refs) {
+      if (optionalIds.has(id)) continue;
       if (!htmlIds.has(id)) missingDom.push(`${jf}:#${id}`);
     }
     for (const m of js.matchAll(/uiIcon\(\s*['"]([a-z0-9-]+)['"]/g)) {
@@ -97,6 +116,7 @@ function verifyDomContract(rootDir, jsRelFiles, optionalIds) {
   if (missingDom.length > 0) {
     throw new Error(`DOM 契约校验失败（JS 引用了 index.html 中不存在的元素或图标）:\n  - ${missingDom.join('\n  - ')}`);
   }
+  return htmlIds;
 }
 
 function readManifestStrict(rootDir) {
@@ -105,8 +125,19 @@ function readManifestStrict(rootDir) {
     throw new Error(`Missing ${MANIFEST_NAME} in ${rootDir} (run "node scripts/sync-shared-ui.js" in desk-core)`);
   }
   const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  if (!parsed || parsed.sourceOfTruth !== 'desk-core' || !parsed.sharedFiles || typeof parsed.sharedFiles !== 'object') {
-    throw new Error(`Invalid ${MANIFEST_NAME} format in ${rootDir}`);
+  if (
+    !parsed ||
+    parsed.schemaVersion !== 1 ||
+    parsed.sourceOfTruth !== 'desk-core' ||
+    !parsed.sharedFiles ||
+    typeof parsed.sharedFiles !== 'object'
+  ) {
+    throw new Error(`Invalid ${MANIFEST_NAME} format or schemaVersion in ${rootDir}`);
+  }
+  const actualKeys = Object.keys(parsed.sharedFiles).sort();
+  const expectedKeys = [...SHARED_FILES].sort();
+  if (actualKeys.length !== expectedKeys.length || actualKeys.some((k, i) => k !== expectedKeys[i])) {
+    throw new Error(`${MANIFEST_NAME} key set mismatch in ${rootDir} (expected ${expectedKeys.length} exact entries)`);
   }
   return parsed;
 }
@@ -132,9 +163,9 @@ function runCheck() {
   }
 
   // 2. 始终强制校验 desk-core 的 DOM 契约闭合
-  verifyDomContract(CORE_ROOT, ['public/app.js', 'public/core-addon.js'], CORE_OPTIONAL_CROSS_SHELL_IDS);
+  const coreHtmlIds = verifyDomContract(CORE_ROOT, ['public/app.js', 'public/core-addon.js'], CORE_OPTIONAL_CROSS_SHELL_IDS);
 
-  // 3. 若相邻 ../desk-hub 存在，进一步执行跨仓字节级零漂移断言
+  // 3. 若相邻 ../desk-hub 存在，联动校验跨仓零漂移、desk-hub DOM 契约以及跨壳白名单对端存在性
   if (fs.existsSync(HUB_ROOT)) {
     const hubManifest = readManifestStrict(HUB_ROOT);
     const crossDrifted = [];
@@ -151,26 +182,40 @@ function runCheck() {
       console.error(`[sync-shared] Drift detected between desk-core (source) and ../desk-hub:\n  - ${crossDrifted.join('\n  - ')}`);
       process.exit(1);
     }
-    console.log(`[sync-shared] OK: manifest verified, DOM contract closed, and all ${SHARED_FILES.length} shared files match ../desk-hub.`);
+
+    const hubHtmlIds = verifyDomContract(HUB_ROOT, ['public/app.js'], HUB_OPTIONAL_CROSS_SHELL_IDS);
+    for (const id of CORE_OPTIONAL_CROSS_SHELL_IDS) {
+      if (!hubHtmlIds.has(id)) {
+        throw new Error(`Stale CORE_OPTIONAL_CROSS_SHELL_IDS entry: #${id} does not exist in ../desk-hub/public/index.html`);
+      }
+    }
+    for (const id of HUB_OPTIONAL_CROSS_SHELL_IDS) {
+      if (!coreHtmlIds.has(id)) {
+        throw new Error(`Stale HUB_OPTIONAL_CROSS_SHELL_IDS entry: #${id} does not exist in desk-core/public/index.html`);
+      }
+    }
+
+    console.log(`[sync-shared] OK: manifest verified, both DOM contracts closed, and all ${SHARED_FILES.length} shared files match ../desk-hub.`);
   } else {
     console.log(`[sync-shared] OK (standalone CI): manifest verified & DOM contract closed for all ${SHARED_FILES.length} shared files.`);
   }
 }
 
 function runSync({ manifestOnly = false } = {}) {
+  // 先校验目标条件再落盘，防止缺少兄弟仓时半途写脏 desk-core manifest
+  if (!manifestOnly && !fs.existsSync(HUB_ROOT)) {
+    console.error(`[sync-shared] Sibling ../desk-hub not found at ${HUB_ROOT}. Use --manifest to refresh desk-core manifest only.`);
+    process.exit(1);
+  }
+
   verifyDomContract(CORE_ROOT, ['public/app.js', 'public/core-addon.js'], CORE_OPTIONAL_CROSS_SHELL_IDS);
   const manifest = computeManifest(CORE_ROOT);
   const manifestJson = JSON.stringify(manifest, null, 2) + '\n';
-  fs.writeFileSync(path.join(CORE_ROOT, MANIFEST_NAME), manifestJson, 'utf8');
 
   if (manifestOnly) {
+    fs.writeFileSync(path.join(CORE_ROOT, MANIFEST_NAME), manifestJson, 'utf8');
     console.log(`[sync-shared] Updated desk-core/${MANIFEST_NAME} (${SHARED_FILES.length} files).`);
     return;
-  }
-
-  if (!fs.existsSync(HUB_ROOT)) {
-    console.error(`[sync-shared] Sibling ../desk-hub not found at ${HUB_ROOT}. Use --manifest to refresh desk-core manifest only.`);
-    process.exit(1);
   }
 
   let synced = 0;
@@ -185,8 +230,10 @@ function runSync({ manifestOnly = false } = {}) {
       console.log(`[sync-shared] desk-core -> desk-hub: ${rel}`);
     }
   }
+  fs.writeFileSync(path.join(CORE_ROOT, MANIFEST_NAME), manifestJson, 'utf8');
   fs.writeFileSync(path.join(HUB_ROOT, MANIFEST_NAME), manifestJson, 'utf8');
-  console.log(`[sync-shared] Completed desk-core -> desk-hub (${synced} updated, ${SHARED_FILES.length - synced} up-to-date, manifests synced).`);
+  verifyDomContract(HUB_ROOT, ['public/app.js'], HUB_OPTIONAL_CROSS_SHELL_IDS);
+  console.log(`[sync-shared] Completed desk-core -> desk-hub (${synced} updated, ${SHARED_FILES.length - synced} up-to-date, manifests & DOM contracts verified).`);
 }
 
 if (require.main === module) {
@@ -205,6 +252,9 @@ module.exports = {
   SHARED_FILES,
   MANIFEST_NAME,
   sha256Normalized,
+  extractHtmlIds,
+  extractJsDomRefs,
   computeManifest,
+  readManifestStrict,
   verifyDomContract
 };

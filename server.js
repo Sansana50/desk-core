@@ -116,6 +116,7 @@ const CORE_PUBLIC_API_ROUTES = new Set([
   'POST /api/auth/enable'
 ]);
 const MAX_SSE_CLIENTS = 32;
+const MAX_NON_VOICE_SSE_CLIENTS = 28; // 至少为 role=voice (Desk Voice APK) 保留 4 个专属槽位，防止被普通客户端饿死
 const MAX_VOICE_ASK_QUEUE = 5;
 const ttsRateLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 45 });
 const ttsConcurrencyLimiter = createConcurrencyLimiter(2);
@@ -414,8 +415,37 @@ function broadcastSseRaw(eventName, dataObj) {
   }
 }
 
+function getNonVoiceSseClientCount() {
+  let count = 0;
+  for (const meta of voiceSseClients.values()) {
+    if (!meta || meta.role !== 'voice') count += 1;
+  }
+  return count;
+}
+
 function activateVoiceAskEntry(entry) {
   if (!entry || !pendingVoiceAsks.has(entry.askId)) return;
+  // 排队等待期间若平板语音伴侣断连，立刻降级结算而不向空气广播白等超时
+  if (getConnectedVoiceClientCount() <= 0) {
+    const item = entry.fallbackNotify ? addLocalNotification({
+      source: entry.source,
+      title: `❓ ${entry.source} 语音提问（语音客户端已离线）`,
+      body: entry.prompt
+    }) : null;
+    activeVoiceAskId = entry.askId;
+    settlePendingVoiceAsk(entry.askId, {
+      ok: true,
+      askId: entry.askId,
+      answered: false,
+      text: '',
+      reason: 'no_voice_client',
+      voiceClients: 0,
+      fallbackNotified: !!item,
+      speaker: null,
+      msg: item ? '排队期间语音客户端已离线，已自动降级为桌面通知卡片' : '排队期间语音客户端已离线'
+    });
+    return;
+  }
   activeVoiceAskId = entry.askId;
   entry.active = true;
   entry.timer = setTimeout(() => {
@@ -989,24 +1019,40 @@ function createDeskCoreServer() {
     }
 
     if (urlPath === '/api/auth/enable' && req.method === 'POST') {
-      // 若已存在有效口令则要求通过正常认证；若尚未配置口令（或处于文件损坏恢复态），允许本机合法回环初始化口令（修复严格回环 403 死锁）
-      const allowed = (expectedTok && !authSt.failClosed)
-        ? isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt)
-        : isSafeLoopbackBypass(req, remoteIp);
-      if (!allowed) {
-        return sendJson(res, 403, { ok: false, authError: true, msg: '仅允许本机安全请求或已认证设备启用访问口令' });
-      }
       const body = await readJsonBody(req, 4096);
-      const enabled = authTokenManager.enableGeneratedToken({ rotate: !!(body && body.rotate) });
+      const wantsRotate = !!(body && body.rotate);
+      const safeLocal = isSafeLoopbackBypass(req, remoteIp);
+      // 轮换全局口令 (rotate: true) 严格限定仅本机安全回环可操作（已有口令时还需通过常规认证，防止远程配对设备把主人和全网设备踢下线）
+      let allowed = false;
+      if (wantsRotate) {
+        allowed = safeLocal && (!(expectedTok && !authSt.failClosed) || isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt));
+      } else {
+        allowed = (expectedTok && !authSt.failClosed)
+          ? isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt)
+          : safeLocal;
+      }
+      if (!allowed) {
+        return sendJson(res, 403, {
+          ok: false,
+          authError: true,
+          msg: wantsRotate
+            ? '出于安全考虑，仅允许本机安全请求轮换全局访问口令'
+            : '仅允许本机安全请求或已认证设备启用访问口令'
+        });
+      }
+      const enabled = authTokenManager.enableGeneratedToken({ rotate: wantsRotate });
       if (!enabled.ok) {
-        return sendJson(res, enabled.busy ? 409 : 400, { ok: false, msg: enabled.msg });
+        return sendJson(res, 400, { ok: false, msg: enabled.msg });
       }
       return sendJson(res, 200, {
         ok: true,
         token: enabled.token,
         authRequired: true,
         alreadyEnabled: !!enabled.alreadyEnabled,
-        msg: '已生成并启用随机访问口令（本机免填，局域网设备请扫码配对）'
+        rotated: wantsRotate,
+        msg: wantsRotate
+          ? '已轮换全局访问口令（局域网设备需重新扫码配对）'
+          : '已生成并启用随机访问口令（本机免填，局域网设备请扫码配对）'
       });
     }
 
@@ -1386,13 +1432,16 @@ function createDeskCoreServer() {
       return sendJson(res, 200, { ok: true, ...getSensorsSummary() });
     }
 
-    // AI 语音助手毫秒级 SSE 实时状态流（含上限控制与完整异常清理，防句柄与定时器泄露）
+    // AI 语音助手毫秒级 SSE 实时状态流（含分角色配额保护与完整异常清理，防句柄与定时器泄露）
     if (urlPath === '/api/voice/stream' && req.method === 'GET') {
-      if (voiceSseClients.size >= MAX_SSE_CLIENTS) {
-        return sendJson(res, 503, { ok: false, msg: '实时语音事件流连接数已达上限' });
-      }
       const roleRaw = String(parsedUrl.searchParams.get('role') || 'other').trim().toLowerCase();
       const role = (roleRaw === 'ui' || roleRaw === 'voice') ? roleRaw : 'other';
+      const overQuota = voiceSseClients.size >= MAX_SSE_CLIENTS
+        || (role !== 'voice' && getNonVoiceSseClientCount() >= MAX_NON_VOICE_SSE_CLIENTS);
+      if (overQuota) {
+        res.setHeader('Retry-After', '5');
+        return sendJson(res, 503, { ok: false, msg: '实时语音事件流连接数已达上限，请稍后重试' });
+      }
       if (role === 'ui') lastUiSeenAt = Date.now();
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1483,9 +1532,10 @@ function createDeskCoreServer() {
         askId: x.askId,
         prompt: x.prompt,
         source: x.source,
+        active: x.askId === activeVoiceAskId,
         createdAt: x.createdAt
       }));
-      return sendJson(res, 200, { ok: true, voiceClients: getConnectedVoiceClientCount(), pending });
+      return sendJson(res, 200, { ok: true, voiceClients: getConnectedVoiceClientCount(), activeAskId: activeVoiceAskId, pending });
     }
     if (urlPath === '/api/voice/ask' && req.method === 'POST') {
       if (!isExtEnabled('voice')) {
@@ -1543,6 +1593,7 @@ function createDeskCoreServer() {
           wakeWord,
           timeoutSec,
           waitMs,
+          fallbackNotify,
           payload,
           active: false,
           createdAt: Date.now(),
@@ -1581,6 +1632,9 @@ function createDeskCoreServer() {
       if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '回复内容过大' });
       const askId = String(body.askId || '').trim();
       if (!askId) return sendJson(res, 400, { ok: false, msg: '缺少 askId' });
+      if (pendingVoiceAsks.has(askId) && askId !== activeVoiceAskId) {
+        return sendJson(res, 409, { ok: false, askId, settled: false, queued: true, msg: '该提问仍在排队中，尚未激活播报' });
+      }
       const text = String(body.text || '').trim().slice(0, 600);
       const answered = body.answered === true && text.length > 0;
       const reason = String(body.reason || (answered ? 'ok' : 'empty')).trim().slice(0, 32);

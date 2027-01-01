@@ -368,6 +368,30 @@ test('Desk Core HTTP Server 默认模式：本机回环豁免防跨站/DNS Rebin
     const enabled = await localEnable.json();
     assert.equal(enabled.ok, true);
     assert.equal(enabled.token.length, 24);
+
+    // rotate: true 严格仅允许本机安全回环：携带有效口令但跨站 Origin 必须 403
+    assert.equal((await fetch(`${base}/api/auth/enable`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-DeskHub-Token': enabled.token,
+        Origin: 'https://evil.example'
+      },
+      body: JSON.stringify({ rotate: true })
+    })).status, 403);
+
+    const rotRes = await fetch(`${base}/api/auth/enable`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-DeskHub-Token': enabled.token
+      },
+      body: JSON.stringify({ rotate: true })
+    });
+    assert.equal(rotRes.status, 200);
+    const rotJson = await rotRes.json();
+    assert.equal(rotJson.rotated, true);
+    assert.notEqual(rotJson.token, enabled.token);
   } finally {
     if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
     else process.env.DESK_CORE_TOKEN = prevTok;
@@ -532,8 +556,20 @@ test('MCP /api/voice/ask 串行提问排队隔离：多 Agent 并发提问按序
     }).then(r => r.json());
 
     await new Promise(r => setTimeout(r, 80));
-    // 第一条尚未回复前，平板侧只能收到 1 条 ask 事件
+    // 第一条尚未回复前，平板侧只能收到 1 条 ask 事件，且查询列表可区分 active 与 queued
     assert.equal(askEvents.length, 1, '第二条提问应当排队等待，不得提前广播抢麦');
+    const qState = await (await fetch(`${base}/api/voice/ask`, { headers: { 'X-DeskHub-Token': 'ask-queue-test-tok' } })).json();
+    assert.equal(qState.pending.length, 2);
+    const queuedAsk = qState.pending.find(x => !x.active);
+    assert.ok(queuedAsk, '队列中应存在尚未激活的第二条提问');
+
+    // 对仍在排队中的 askId 发 reply 必须拒绝返回 409，防止乱序误答
+    const earlyReply = await fetch(`${base}/api/voice/ask/reply`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ askId: queuedAsk.askId, answered: true, text: '提前抢答' })
+    });
+    assert.equal(earlyReply.status, 409);
 
     // 回复第一条后，第二条自动出队派发
     await fetch(`${base}/api/voice/ask/reply`, {
@@ -549,6 +585,21 @@ test('MCP /api/voice/ask 串行提问排队隔离：多 Agent 并发提问按序
     assert.equal(askEvents.length, 2, '第一条结束后第二条必须自动出队广播');
     assert.equal(askEvents[1].prompt, '第二个确认问题？');
 
+    // 追加第 3 条排队，然后断开 voice 客户端再回复第 2 条：第 3 条出队时必须立刻触发离线降级卡片而不死等
+    const p3 = fetch(`${base}/api/voice/ask`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ prompt: '第三个离线降级问题？', timeoutSec: 10, source: 'AgentC', fallbackNotify: true })
+    }).then(r => r.json());
+    await new Promise(r => setTimeout(r, 50));
+
+    sseReq.destroy();
+    for (let i = 0; i < 20; i++) {
+      const h = await (await fetch(`${base}/api/health`)).json();
+      if (h.voiceClients === 0) break;
+      await new Promise(r => setTimeout(r, 25));
+    }
+
     await fetch(`${base}/api/voice/ask/reply`, {
       method: 'POST',
       headers: hdr,
@@ -557,10 +608,40 @@ test('MCP /api/voice/ask 串行提问排队隔离：多 Agent 并发提问按序
     const res2 = await p2;
     assert.equal(res2.answered, true);
     assert.equal(res2.text, '同意第二条');
+
+    const res3 = await p3;
+    assert.equal(res3.answered, false);
+    assert.equal(res3.reason, 'no_voice_client');
+    assert.equal(res3.fallbackNotified, true);
   } finally {
     sseReq.destroy();
     if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
     else process.env.DESK_CORE_TOKEN = prevTok;
     await new Promise(resolve => srv.close(resolve));
   }
+});
+
+test('sync-shared-ui DOM 契约提取正则边界：杜绝 cancel()/label() 误报与 data-id 误吞', () => {
+  const { extractHtmlIds, extractJsDomRefs } = require('../scripts/sync-shared-ui');
+  const htmlSample = '<div id="realBox" data-id="fakeAttr" class="x"><span id="okBtn"></span></div>';
+  const { htmlIds, dupIds } = extractHtmlIds(htmlSample);
+  assert.deepEqual(dupIds, []);
+  assert.equal(htmlIds.has('realBox'), true);
+  assert.equal(htmlIds.has('okBtn'), true);
+  assert.equal(htmlIds.has('fakeAttr'), false, 'data-id 不得被误解析为 DOM id');
+
+  const jsSample = `
+    $('realBox');
+    el('okBtn');
+    document.getElementById('realBox');
+    cancel('notADomId');
+    label('alsoNotDom');
+    obj.el('methodCallNotGlobal');
+  `;
+  const refs = extractJsDomRefs(jsSample);
+  assert.equal(refs.has('realBox'), true);
+  assert.equal(refs.has('okBtn'), true);
+  assert.equal(refs.has('notADomId'), false, 'cancel() 不得被 el() 规则误判');
+  assert.equal(refs.has('alsoNotDom'), false, 'label() 不得被 el() 规则误判');
+  assert.equal(refs.has('methodCallNotGlobal'), false, 'obj.el() 不得被全局 el() 规则误判');
 });
