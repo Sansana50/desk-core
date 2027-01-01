@@ -339,7 +339,7 @@ async function runDoctorDiagnostics({
       });
     } else {
       const wakePort = Number(pcNode.wakePort) || 8898;
-      const wgRes = await httpProbe(`http://${pcHost}:${wakePort}/api/health`, { timeoutMs: 2000 });
+      const wgRes = await httpProbe(`http://${pcHost}:${wakePort}/api/wake-health`, { timeoutMs: 2000 });
       checks.push({
         name: 'PC 端 Desk Hub 联动',
         status: 'WARN',
