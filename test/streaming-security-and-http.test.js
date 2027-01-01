@@ -189,13 +189,33 @@ test('Desk Core HTTP Server 集成测试：全路由口令保护与 ESP32 毫米
     assert.match(qrPage, /已自动内嵌访问口令/);
     assert.equal(qrPage.includes('core-test-secret'), false, '/qr HTML 文本不得明文泄露访问口令');
 
-    // 之前漏鉴权的 /api/life-memory、/api/voice/duck 与 /api/voice/stream 现必须拦截无口令请求
-    assert.equal((await fetch(`${base}/api/life-memory`)).status, 401);
+    // 声明式默认拒绝校验：匿名与错误口令访问全部敏感 GET 读接口、写接口、TTS 与 SSE 均严格返回 401
+    for (const privPath of [
+      '/api/notifications',
+      '/api/notes',
+      '/api/mi-health',
+      '/api/reminders',
+      '/api/status',
+      '/api/config',
+      '/api/core/config',
+      '/api/widgets',
+      '/api/sensors',
+      '/api/tts/voices',
+      '/api/tts/synthesize?text=hi',
+      '/api/life-memory',
+      '/api/voice/stream?role=ui'
+    ]) {
+      assert.equal((await fetch(`${base}${privPath}`)).status, 401, `匿名 GET ${privPath} 必须返回 401`);
+      assert.equal((await fetch(`${base}${privPath}`, {
+        headers: { 'X-DeskHub-Token': 'wrong-secret' }
+      })).status, 401, `错误口令 GET ${privPath} 必须返回 401`);
+    }
     assert.equal((await fetch(`${base}/api/voice/duck`, { method: 'POST', body: '{}' })).status, 401);
-    assert.equal((await fetch(`${base}/api/voice/stream?role=ui`)).status, 401);
 
     // 携带正确口令均可正常访问
-    assert.equal((await fetch(`${base}/api/life-memory`, { headers: { 'X-DeskHub-Token': 'core-test-secret' } })).status, 200);
+    for (const okPath of ['/api/notifications', '/api/notes', '/api/mi-health', '/api/reminders', '/api/status', '/api/core/config', '/api/life-memory']) {
+      assert.equal((await fetch(`${base}${okPath}`, { headers: { 'X-DeskHub-Token': 'core-test-secret' } })).status, 200, `认证 GET ${okPath} 应返回 200`);
+    }
 
     // 订阅 SSE 并验证 ESP32 毫米波雷达上报 presence: true 时实时收到 wake-standby UI 指令
     const abortCtrl = new AbortController();
@@ -307,11 +327,15 @@ test('Desk Core HTTP Server 默认模式：本机回环豁免防跨站/DNS Rebin
   });
 
   try {
-    // 合法本机回环请求（如 Desk Voice / 本机浏览器）免 Token 访问敏感路由
-    assert.equal((await fetch(`${base}/api/life-memory`)).status, 200);
+    // 合法本机回环请求（如 Desk Voice / 本机浏览器）免 Token 访问全部敏感读路由
+    for (const localPath of ['/api/life-memory', '/api/notifications', '/api/notes', '/api/mi-health', '/api/reminders']) {
+      assert.equal((await fetch(`${base}${localPath}`)).status, 200, `合法本机回环 GET ${localPath} 应放行`);
+    }
 
     // 恶意跨站 Origin / Origin: null / Sec-Fetch-Site: cross-site / 外部 Referer / DNS Rebinding Host 严格返回 401
     assert.equal(await rawHttpGet('/api/life-memory', { Host: `127.0.0.1:${port}`, Origin: 'https://evil.example' }), 401);
+    assert.equal(await rawHttpGet('/api/notifications', { Host: `127.0.0.1:${port}`, Origin: 'https://evil.example' }), 401);
+    assert.equal(await rawHttpGet('/api/notes', { Host: `127.0.0.1:${port}`, 'Sec-Fetch-Site': 'cross-site' }), 401);
     assert.equal(await rawHttpGet('/api/life-memory', { Host: `127.0.0.1:${port}`, Origin: 'null' }), 401);
     assert.equal(await rawHttpGet('/api/life-memory', { Host: `127.0.0.1:${port}`, 'Sec-Fetch-Site': 'cross-site' }), 401);
     assert.equal(await rawHttpGet('/api/life-memory', { Host: `127.0.0.1:${port}`, Referer: 'https://evil.example/page' }), 401);
@@ -331,6 +355,14 @@ test('Desk Core HTTP Server 默认模式：本机回环豁免防跨站/DNS Rebin
     })).status, 403);
 
     delete process.env.DESK_CORE_TOKEN;
+    const authFile = path.join(TEST_CORE_DATA_DIR, 'auth-token');
+    // 运行期误删 auth-token：内存缓存仍保持激活，严格回环无口令拒绝 403（杜绝 Silent Fail-Open）
+    try { fs.unlinkSync(authFile); } catch (_) {}
+    process.env.DESK_REQUIRE_LOOPBACK_TOKEN = '1';
+    assert.equal((await fetch(`${base}/api/auth/enable`, { method: 'POST' })).status, 403);
+
+    // 显式无口令态且开启 DESK_REQUIRE_LOOPBACK_TOKEN=1：本机合法回环可正常初始化口令（修复 403 死锁）
+    fs.writeFileSync(authFile, 'off\n', 'utf8');
     const localEnable = await fetch(`${base}/api/auth/enable`, { method: 'POST' });
     assert.equal(localEnable.status, 200);
     const enabled = await localEnable.json();
@@ -442,4 +474,93 @@ test('小米手环健康离线缓存库：持久化落盘、离线保底不清�
   assert.match(prompt, /7小时45分/);
   assert.match(prompt, /最新心率 68 bpm/);
   assert.match(prompt, /血氧 99%/);
+});
+
+test('MCP /api/voice/ask 串行提问排队隔离：多 Agent 并发提问按序派发不互相覆盖抢麦', async () => {
+  const prevTok = process.env.DESK_CORE_TOKEN;
+  process.env.DESK_CORE_TOKEN = 'ask-queue-test-tok';
+  pcDock.stopPolling();
+  const srv = createDeskCoreServer();
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const port = srv.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  const hdr = { 'Content-Type': 'application/json', 'X-DeskHub-Token': 'ask-queue-test-tok' };
+
+  const askEvents = [];
+  const sseReq = http.get(`${base}/api/voice/stream?role=voice`, { headers: { 'X-DeskHub-Token': 'ask-queue-test-tok' } }, (res) => {
+    let buf = '';
+    let evName = '';
+    res.setEncoding('utf8');
+    res.on('data', (chunk) => {
+      buf += chunk;
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) evName = '';
+        else if (line.startsWith('event:')) evName = line.slice(6).trim();
+        else if (line.startsWith('data:') && evName === 'ask') {
+          try { askEvents.push(JSON.parse(line.slice(5).trim())); } catch (_) {}
+        }
+      }
+    });
+  });
+
+  try {
+    // 等待 voice 客户端上线
+    for (let i = 0; i < 20; i++) {
+      const h = await (await fetch(`${base}/api/health`)).json();
+      if (h.voiceClients >= 1) break;
+      await new Promise(r => setTimeout(r, 30));
+    }
+
+    // 并发发起两条提问：第一条立刻派发，第二条必须排队而非覆盖第一条
+    const p1 = fetch(`${base}/api/voice/ask`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ prompt: '第一个确认问题？', timeoutSec: 10, source: 'AgentA' })
+    }).then(r => r.json());
+
+    for (let i = 0; i < 20 && askEvents.length < 1; i++) await new Promise(r => setTimeout(r, 25));
+    assert.equal(askEvents.length, 1);
+    assert.equal(askEvents[0].prompt, '第一个确认问题？');
+
+    const p2 = fetch(`${base}/api/voice/ask`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ prompt: '第二个确认问题？', timeoutSec: 10, source: 'AgentB' })
+    }).then(r => r.json());
+
+    await new Promise(r => setTimeout(r, 80));
+    // 第一条尚未回复前，平板侧只能收到 1 条 ask 事件
+    assert.equal(askEvents.length, 1, '第二条提问应当排队等待，不得提前广播抢麦');
+
+    // 回复第一条后，第二条自动出队派发
+    await fetch(`${base}/api/voice/ask/reply`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ askId: askEvents[0].askId, answered: true, text: '同意第一条' })
+    });
+    const res1 = await p1;
+    assert.equal(res1.answered, true);
+    assert.equal(res1.text, '同意第一条');
+
+    for (let i = 0; i < 20 && askEvents.length < 2; i++) await new Promise(r => setTimeout(r, 25));
+    assert.equal(askEvents.length, 2, '第一条结束后第二条必须自动出队广播');
+    assert.equal(askEvents[1].prompt, '第二个确认问题？');
+
+    await fetch(`${base}/api/voice/ask/reply`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ askId: askEvents[1].askId, answered: true, text: '同意第二条' })
+    });
+    const res2 = await p2;
+    assert.equal(res2.answered, true);
+    assert.equal(res2.text, '同意第二条');
+  } finally {
+    sseReq.destroy();
+    if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
+    else process.env.DESK_CORE_TOKEN = prevTok;
+    await new Promise(resolve => srv.close(resolve));
+  }
 });

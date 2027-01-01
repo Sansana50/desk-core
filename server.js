@@ -36,6 +36,8 @@ const {
   isSafeLoopbackBypass,
   isLoopbackTokenRequired,
   isRequestAuthorized,
+  createRateLimiter,
+  createConcurrencyLimiter,
   buildPairingUrl,
   validateExternalHttpUrl,
   guardCustomActionsWrite,
@@ -90,14 +92,33 @@ const authTokenManager = createAuthTokenManager({
 });
 const initialAuthState = authTokenManager.init({ isFreshInstall });
 
-function getAuthToken() {
-  return authTokenManager.getActiveToken();
+function getAuthState() {
+  return authTokenManager.resolveState();
 }
 
-function isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok) {
-  const allowLoopbackBypass = !isLoopbackTokenRequired(['DESK_REQUIRE_LOOPBACK_TOKEN', 'DESK_CORE_REQUIRE_LOOPBACK_TOKEN']);
-  return isRequestAuthorized(req, parsedUrl, expectedTok, { remoteIp, allowLoopbackBypass });
+function getAuthToken() {
+  return getAuthState().token;
 }
+
+function isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authState) {
+  const allowLoopbackBypass = !isLoopbackTokenRequired(['DESK_REQUIRE_LOOPBACK_TOKEN', 'DESK_CORE_REQUIRE_LOOPBACK_TOKEN']);
+  return isRequestAuthorized(req, parsedUrl, expectedTok, {
+    remoteIp,
+    allowLoopbackBypass,
+    failClosed: !!(authState && authState.failClosed)
+  });
+}
+
+// 声明式最小公开 API 白名单（其余全部 /api/* 默认拒绝并要求通过口令或合法本机回环鉴权）
+const CORE_PUBLIC_API_ROUTES = new Set([
+  'GET /api/health',
+  'GET /api/network',
+  'POST /api/auth/enable'
+]);
+const MAX_SSE_CLIENTS = 32;
+const MAX_VOICE_ASK_QUEUE = 5;
+const ttsRateLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 45 });
+const ttsConcurrencyLimiter = createConcurrencyLimiter(2);
 
 let appConfig = loadConfig(CONFIG_FILE);
 
@@ -367,8 +388,10 @@ const voiceDuck = createVoiceDuckController({
 
 // ==================== AI 语音交互浮窗状态总线 & 前端指令实时分发 ====================
 let latestUiCommand = { id: 0, cmd: '', arg: null, ts: 0 };
-const voiceSseClients = new Map(); // res -> { role: 'ui' | 'voice' | 'other', connectedAt }
-const pendingVoiceAsks = new Map(); // askId -> { askId, prompt, source, createdAt, resolve, timer }
+const voiceSseClients = new Map(); // res -> { role: 'ui' | 'voice' | 'other', connectedAt, cleanup }
+const pendingVoiceAsks = new Map(); // askId -> { askId, prompt, source, createdAt, resolve, timer, active, payload, wakeWord, timeoutSec, waitMs }
+const voiceAskQueue = []; // 串行提问排队队列，杜绝多 Agent 同时提问互相覆盖抢麦
+let activeVoiceAskId = null;
 
 function getConnectedVoiceClientCount() {
   let count = 0;
@@ -381,8 +404,51 @@ function getConnectedVoiceClientCount() {
 function broadcastSseRaw(eventName, dataObj) {
   if (!voiceSseClients.size) return;
   const payload = `event: ${eventName}\ndata: ${JSON.stringify(dataObj)}\n\n`;
-  for (const clientRes of Array.from(voiceSseClients.keys())) {
-    try { clientRes.write(payload); } catch (_) { voiceSseClients.delete(clientRes); }
+  for (const [clientRes, meta] of Array.from(voiceSseClients.entries())) {
+    try {
+      clientRes.write(payload);
+    } catch (_) {
+      if (meta && typeof meta.cleanup === 'function') meta.cleanup();
+      else voiceSseClients.delete(clientRes);
+    }
+  }
+}
+
+function activateVoiceAskEntry(entry) {
+  if (!entry || !pendingVoiceAsks.has(entry.askId)) return;
+  activeVoiceAskId = entry.askId;
+  entry.active = true;
+  entry.timer = setTimeout(() => {
+    settlePendingVoiceAsk(entry.askId, {
+      ok: true,
+      askId: entry.askId,
+      answered: false,
+      text: '',
+      reason: 'timeout',
+      speaker: null
+    });
+  }, entry.waitMs);
+  if (typeof entry.timer.unref === 'function') entry.timer.unref();
+  broadcastSseRaw('ask', entry.payload);
+  updateVoiceState({
+    state: 'speaking',
+    wakeWord: entry.wakeWord,
+    transcript: entry.source,
+    reply: entry.prompt,
+    computeSource: 'mcp'
+  });
+}
+
+function dispatchNextVoiceAsk() {
+  if (activeVoiceAskId && pendingVoiceAsks.has(activeVoiceAskId)) return;
+  activeVoiceAskId = null;
+  while (voiceAskQueue.length > 0) {
+    const nextId = voiceAskQueue.shift();
+    const nextEntry = pendingVoiceAsks.get(nextId);
+    if (nextEntry) {
+      activateVoiceAskEntry(nextEntry);
+      return;
+    }
   }
 }
 
@@ -390,12 +456,19 @@ function settlePendingVoiceAsk(askId, result) {
   const entry = pendingVoiceAsks.get(askId);
   if (!entry) return false;
   pendingVoiceAsks.delete(askId);
+  const qIdx = voiceAskQueue.indexOf(askId);
+  if (qIdx >= 0) voiceAskQueue.splice(qIdx, 1);
   if (entry.timer) clearTimeout(entry.timer);
+  const wasActive = activeVoiceAskId === askId;
+  if (wasActive) activeVoiceAskId = null;
   try { entry.resolve(result); } catch (_) {}
+  if (wasActive) dispatchNextVoiceAsk();
   return true;
 }
 
 function cancelAllPendingVoiceAsks(reason = 'canceled') {
+  voiceAskQueue.length = 0;
+  activeVoiceAskId = null;
   for (const askId of Array.from(pendingVoiceAsks.keys())) {
     settlePendingVoiceAsk(askId, {
       ok: true,
@@ -874,7 +947,8 @@ function createDeskCoreServer() {
         return;
       }
       const urlPath = parsedUrl.pathname;
-    const expectedTok = getAuthToken();
+    const authSt = getAuthState();
+    const expectedTok = authSt.token;
 
     if (urlPath === '/api/health' && req.method === 'GET') {
       const now = Date.now();
@@ -884,7 +958,9 @@ function createDeskCoreServer() {
         version: CORE_VERSION,
         mode: pcState.online ? 'pc-docked' : 'autonomous',
         pcOnline: pcState.online,
-        authRequired: !!expectedTok,
+        authRequired: !!expectedTok || !!authSt.failClosed,
+        authStatus: authSt.source,
+        authError: !!authSt.failClosed,
         voiceClients: getConnectedVoiceClientCount(),
         lastUiSeenAgoSec: lastUiSeenAt > 0 ? Math.max(0, Math.floor((now - lastUiSeenAt) / 1000)) : -1,
         uptimeSec: Math.floor(process.uptime())
@@ -892,12 +968,12 @@ function createDeskCoreServer() {
     }
 
     if (urlPath === '/api/network' && req.method === 'GET') {
-      const canEmbedTok = !!expectedTok && isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok);
+      const canEmbedTok = !authSt.failClosed && !!expectedTok && isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt);
       const urls = getNetworkUrls({ embedToken: canEmbedTok ? expectedTok : '' });
       return sendJson(res, 200, {
         ok: true,
         port: PORT,
-        authRequired: !!expectedTok,
+        authRequired: !!expectedTok || !!authSt.failClosed,
         tokenEmbedded: canEmbedTok,
         primaryUrl: urls[0] ? urls[0].url : `http://127.0.0.1:${PORT}/`,
         urls
@@ -905,31 +981,57 @@ function createDeskCoreServer() {
     }
 
     if (urlPath === '/qr' && req.method === 'GET') {
-      const canEmbedTok = !!expectedTok && isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok);
-      const html = Buffer.from(renderCoreQrConnectPage({ embedToken: canEmbedTok ? expectedTok : '', authRequired: !!expectedTok }), 'utf8');
+      const canEmbedTok = !authSt.failClosed && !!expectedTok && isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt);
+      const html = Buffer.from(renderCoreQrConnectPage({ embedToken: canEmbedTok ? expectedTok : '', authRequired: !!expectedTok || !!authSt.failClosed }), 'utf8');
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': html.length });
       res.end(html);
       return;
     }
 
     if (urlPath === '/api/auth/enable' && req.method === 'POST') {
-      const loopbackTokRequired = isLoopbackTokenRequired(['DESK_REQUIRE_LOOPBACK_TOKEN', 'DESK_CORE_REQUIRE_LOOPBACK_TOKEN']);
-      const allowed = expectedTok
-        ? isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok)
-        : (!loopbackTokRequired && isSafeLoopbackBypass(req, remoteIp));
+      // 若已存在有效口令则要求通过正常认证；若尚未配置口令（或处于文件损坏恢复态），允许本机合法回环初始化口令（修复严格回环 403 死锁）
+      const allowed = (expectedTok && !authSt.failClosed)
+        ? isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt)
+        : isSafeLoopbackBypass(req, remoteIp);
       if (!allowed) {
         return sendJson(res, 403, { ok: false, authError: true, msg: '仅允许本机安全请求或已认证设备启用访问口令' });
       }
-      const enabled = authTokenManager.enableGeneratedToken();
+      const body = await readJsonBody(req, 4096);
+      const enabled = authTokenManager.enableGeneratedToken({ rotate: !!(body && body.rotate) });
       if (!enabled.ok) {
-        return sendJson(res, 400, { ok: false, msg: enabled.msg });
+        return sendJson(res, enabled.busy ? 409 : 400, { ok: false, msg: enabled.msg });
       }
       return sendJson(res, 200, {
         ok: true,
         token: enabled.token,
         authRequired: true,
+        alreadyEnabled: !!enabled.alreadyEnabled,
         msg: '已生成并启用随机访问口令（本机免填，局域网设备请扫码配对）'
       });
+    }
+
+    if (urlPath === '/local-theme.css' && req.method === 'GET') {
+      const localCssPath = path.join(PUBLIC_DIR, 'local-theme.css');
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'no-store' });
+      if (fs.existsSync(localCssPath)) fs.createReadStream(localCssPath).pipe(res);
+      else res.end('/* optional local theme override */\n');
+      return;
+    }
+
+    // 声明式默认拒绝守卫：除显式白名单 CORE_PUBLIC_API_ROUTES 外，全部 /api/*（含所有敏感 GET 读接口）默认校验口令
+    const routeKey = `${req.method} ${urlPath}`;
+    if (urlPath.startsWith('/api/') && !CORE_PUBLIC_API_ROUTES.has(routeKey)) {
+      if (authSt.failClosed) {
+        return sendJson(res, 503, {
+          ok: false,
+          authError: true,
+          failClosed: true,
+          msg: '访问口令文件异常不可读，服务已进入 Fail-Closed 保护模式，请检查 data/auth-token'
+        });
+      }
+      if (!isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt)) {
+        return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效，请配置 DESK_CORE_TOKEN' });
+      }
     }
 
     if (urlPath === '/api/status' && req.method === 'GET') {
@@ -942,26 +1044,6 @@ function createDeskCoreServer() {
       const force = parsedUrl.searchParams.get('refresh') === '1';
       const items = await refreshWidgets(force);
       return sendJson(res, 200, { ok: true, items });
-    }
-
-    if (urlPath === '/local-theme.css' && req.method === 'GET') {
-      const localCssPath = path.join(PUBLIC_DIR, 'local-theme.css');
-      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'no-store' });
-      if (fs.existsSync(localCssPath)) fs.createReadStream(localCssPath).pipe(res);
-      else res.end('/* optional local theme override */\n');
-      return;
-    }
-
-    // 统一访问口令守卫：所有写操作 (POST) 以及涉及私人记忆/剪贴板/SSE 控制流的敏感读接口均校验 DESK_CORE_TOKEN
-    const isProtectedRoute =
-      (urlPath.startsWith('/api/') && req.method === 'POST') ||
-      urlPath === '/api/notify' ||
-      urlPath === '/api/clipboard' ||
-      urlPath === '/api/life-memory' ||
-      urlPath === '/api/voice/stream' ||
-      urlPath === '/api/voice/ask';
-    if (isProtectedRoute && !isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok)) {
-      return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效，请配置 DESK_CORE_TOKEN' });
     }
 
     // 读取/保存 UI 配置
@@ -1229,6 +1311,16 @@ function createDeskCoreServer() {
       if (!isExtEnabled('voice')) {
         return sendJson(res, 503, { ok: false, disabled: true, msg: 'AI 语音助手拓展已关闭' });
       }
+      const rateLimit = ttsRateLimiter.check(remoteIp, isLoopbackIP(remoteIp) ? 120 : 45);
+      if (!rateLimit.allowed) {
+        res.setHeader('Retry-After', String(rateLimit.retryAfterSec));
+        return sendJson(res, 429, {
+          ok: false,
+          rateLimited: true,
+          retryAfterSec: rateLimit.retryAfterSec,
+          msg: `语音合成请求过于频繁，请 ${rateLimit.retryAfterSec} 秒后再试`
+        });
+      }
       const body = req.method === 'POST' ? await readJsonBody(req) : {};
       if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '待合成文本过大' });
       const ttsCfg = normalizeTtsConfig(appConfig.tts);
@@ -1237,6 +1329,10 @@ function createDeskCoreServer() {
       const rate = String((req.method === 'POST' ? body.rate : parsedUrl.searchParams.get('rate')) || ttsCfg.edgeRate).trim();
       const pitch = String((req.method === 'POST' ? body.pitch : parsedUrl.searchParams.get('pitch')) || ttsCfg.edgePitch).trim();
       if (!text) return sendJson(res, 400, { ok: false, msg: '缺少待合成文本' });
+      const releaseSlot = ttsConcurrencyLimiter.acquire();
+      if (!releaseSlot) {
+        return sendJson(res, 429, { ok: false, busy: true, msg: '语音合成并发已达上限，请稍后重试' });
+      }
       try {
         const mp3Buf = await edgeTts.synthesizeEdgeTts(text, { voice, rate, pitch, timeoutMs: 8500 });
         res.writeHead(200, {
@@ -1248,6 +1344,8 @@ function createDeskCoreServer() {
         res.end(mp3Buf);
       } catch (err) {
         return sendJson(res, 502, { ok: false, msg: 'Edge TTS 合成失败：' + (err && err.message) });
+      } finally {
+        releaseSlot();
       }
       return;
     }
@@ -1288,8 +1386,11 @@ function createDeskCoreServer() {
       return sendJson(res, 200, { ok: true, ...getSensorsSummary() });
     }
 
-    // AI 语音助手毫秒级 SSE 实时状态流
+    // AI 语音助手毫秒级 SSE 实时状态流（含上限控制与完整异常清理，防句柄与定时器泄露）
     if (urlPath === '/api/voice/stream' && req.method === 'GET') {
+      if (voiceSseClients.size >= MAX_SSE_CLIENTS) {
+        return sendJson(res, 503, { ok: false, msg: '实时语音事件流连接数已达上限' });
+      }
       const roleRaw = String(parsedUrl.searchParams.get('role') || 'other').trim().toLowerCase();
       const role = (roleRaw === 'ui' || roleRaw === 'voice') ? roleRaw : 'other';
       if (role === 'ui') lastUiSeenAt = Date.now();
@@ -1299,15 +1400,32 @@ function createDeskCoreServer() {
         'Connection': 'keep-alive',
         'X-Accel-Buffering': 'no'
       });
-      res.write(`event: voice\ndata: ${JSON.stringify({ voice: voiceState, compute: pcDock.getComputeRouteInfo() })}\n\n`);
-      voiceSseClients.set(res, { role, connectedAt: Date.now() });
-      const keepAlive = setInterval(() => {
-        try { res.write(': ping\n\n'); } catch (_) {}
-      }, 15000);
-      req.on('close', () => {
-        clearInterval(keepAlive);
+      let closed = false;
+      let keepAlive = null;
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (keepAlive) clearInterval(keepAlive);
+        keepAlive = null;
         voiceSseClients.delete(res);
-      });
+        try { if (!res.writableEnded) res.end(); } catch (_) {}
+      };
+      voiceSseClients.set(res, { role, connectedAt: Date.now(), cleanup });
+      try {
+        res.write(`event: voice\ndata: ${JSON.stringify({ voice: voiceState, compute: pcDock.getComputeRouteInfo() })}\n\n`);
+      } catch (_) {
+        cleanup();
+        return;
+      }
+      keepAlive = setInterval(() => {
+        if (closed || res.writableEnded || res.destroyed) return cleanup();
+        try { res.write(': ping\n\n'); } catch (_) { cleanup(); }
+      }, 15000);
+      if (typeof keepAlive.unref === 'function') keepAlive.unref();
+      req.on('close', cleanup);
+      req.on('aborted', cleanup);
+      res.on('error', cleanup);
+      res.on('close', cleanup);
       return;
     }
 
@@ -1402,36 +1520,45 @@ function createDeskCoreServer() {
         });
       }
 
+      if (pendingVoiceAsks.size >= MAX_VOICE_ASK_QUEUE) {
+        return sendJson(res, 429, {
+          ok: false,
+          answered: false,
+          reason: 'queue_full',
+          voiceClients,
+          msg: '当前语音提问队列已满，请稍后再试'
+        });
+      }
+
       const askId = 'ask-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
       const payload = { askId, prompt, timeoutSec, source, wakeWord, wakeScreen, ts: Date.now() };
       const waitMs = (timeoutSec + 20) * 1000;
+      const queued = !!(activeVoiceAskId && pendingVoiceAsks.has(activeVoiceAskId));
 
       const replyPromise = new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          settlePendingVoiceAsk(askId, {
-            ok: true,
-            askId,
-            answered: false,
-            text: '',
-            reason: 'timeout',
-            speaker: null
-          });
-        }, waitMs);
-        if (typeof timer.unref === 'function') timer.unref();
-        pendingVoiceAsks.set(askId, { askId, prompt, source, createdAt: Date.now(), resolve, timer });
-      });
-
-      broadcastSseRaw('ask', payload);
-      updateVoiceState({
-        state: 'speaking',
-        wakeWord,
-        transcript: source,
-        reply: prompt,
-        computeSource: 'mcp'
+        const entry = {
+          askId,
+          prompt,
+          source,
+          wakeWord,
+          timeoutSec,
+          waitMs,
+          payload,
+          active: false,
+          createdAt: Date.now(),
+          resolve,
+          timer: null
+        };
+        pendingVoiceAsks.set(askId, entry);
+        if (queued) {
+          voiceAskQueue.push(askId);
+        } else {
+          activateVoiceAskEntry(entry);
+        }
       });
 
       if (!wait) {
-        return sendJson(res, 200, { ok: true, askId, dispatched: true, voiceClients, timeoutSec });
+        return sendJson(res, 200, { ok: true, askId, dispatched: !queued, queued, voiceClients, timeoutSec });
       }
       const onClientClose = () => {
         settlePendingVoiceAsk(askId, {

@@ -951,7 +951,7 @@
     } catch (_) {
       // 若首次请求异常，快速补发一次保证取消信号抵达服务端
       try {
-        await fetch('./api/voice/cancel', {
+        await getFetcher()('./api/voice/cancel', {
           method: 'POST',
           keepalive: true,
           headers: { 'Content-Type': 'application/json' },
