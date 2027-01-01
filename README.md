@@ -159,17 +159,12 @@ node server.js
 ### 方式二：旧安卓平板 24/7 常驻运行（Termux + Termux:Boot）
 
 1. 从官方 GitHub Releases 安装同签名的 **Termux** 与 **Termux:Boot**，并在系统电池设置中设为「不受限制」。
-2. 在 Termux 中执行：
+2. 在 Termux 中粘贴一行命令即可完成依赖安装、开机自启配置、启动中枢并运行内置 `doctor` 体检（后续升级也可重复执行同一条命令）：
    ```sh
-   pkg update && pkg upgrade -y
-   pkg install -y nodejs-lts git
-   git clone https://github.com/Sansana50/desk-core.git ~/desk-core
-   mkdir -p ~/.termux/boot
-   cp ~/desk-core/boot-termux.sh ~/.termux/boot/start-desk-core.sh
-   chmod 755 ~/desk-core/*.sh ~/.termux/boot/start-desk-core.sh
-   sh ~/desk-core/start-termux.sh
+   curl -fsSL https://raw.githubusercontent.com/Sansana50/desk-core/main/scripts/install-termux.sh | sh
    ```
-3. 使用平板浏览器（推荐 Via 浏览器全屏）打开 `http://127.0.0.1:8890/`。
+   > 若需国内镜像或手动分步安装，可先 `pkg install -y nodejs-lts git && git clone https://github.com/Sansana50/desk-core.git ~/desk-core`，再执行 `sh ~/desk-core/scripts/install-termux.sh`。
+3. 使用平板浏览器（推荐 Via 浏览器全屏）打开 `http://127.0.0.1:8890/`；任意时刻可运行 `npm run doctor`（支持 `--json`）一键诊断端口、口令 / Fail-Closed、PC 联动与共享清单状态。
 4. 如需验证老平板长期常驻内存稳定性，可运行内置 72 小时压测记录脚本（采集真实 `MemAvailable` 与各进程 PSS）：
    ```sh
    sh ~/desk-core/scripts/soak-monitor-pad.sh
@@ -186,6 +181,8 @@ powershell -ExecutionPolicy Bypass -File .\fetch-models.ps1
 .\gradlew.bat :app:assembleRelease
 adb install -r .\app\build\outputs\apk\release\app-release.apk
 ```
+
+> **关于跨版本无损覆盖升级签名**：`android-voice/app/build.gradle.kts` 优先读取本地 `android-voice/keystore.properties`（已 `.gitignore`）或 CI 环境变量 `DESK_VOICE_KEYSTORE_PATH` / `DESK_VOICE_STORE_PASSWORD` / `DESK_VOICE_KEY_ALIAS` / `DESK_VOICE_KEY_PASSWORD`；在 GitHub Actions 配置 `DESK_VOICE_KEYSTORE_BASE64` 等 4 项 Secrets 后，每次发版均保持同一签名证书，可直接覆盖安装升级而不丢失 CAM++ 主人声纹档案（本地个人开发未配置时自动回退本机 `debug` 签名）。
 
 ---
 

@@ -4,6 +4,11 @@ node_modules/
 .DS_Store
 public/local-theme.css
 android-voice/local.properties
+android-voice/keystore.properties
+android-voice/*.keystore
+android-voice/*.jks
+android-voice/app/*.keystore
+android-voice/app/*.jks
 android-voice/.gradle/
 android-voice/build/
 android-voice/app/build/

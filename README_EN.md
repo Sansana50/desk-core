@@ -149,17 +149,11 @@ Open `http://127.0.0.1:8890/`, click the top Core status pill, and configure you
 ### Option B: 24/7 on an Android Tablet via Termux + Termux:Boot
 
 1. Install matching-signature **Termux** and **Termux:Boot** from GitHub Releases and disable battery optimization for both.
-2. Inside Termux:
+2. Run the idempotent one-line bootstrapper inside Termux (installs dependencies, configures `Termux:Boot`, starts Desk Core, and runs `npm run doctor`; safe to re-run for upgrades):
    ```sh
-   pkg update && pkg upgrade -y
-   pkg install -y nodejs-lts git
-   git clone https://github.com/Sansana50/desk-core.git ~/desk-core
-   mkdir -p ~/.termux/boot
-   cp ~/desk-core/boot-termux.sh ~/.termux/boot/start-desk-core.sh
-   chmod 755 ~/desk-core/*.sh ~/.termux/boot/start-desk-core.sh
-   sh ~/desk-core/start-termux.sh
+   curl -fsSL https://raw.githubusercontent.com/Sansana50/desk-core/main/scripts/install-termux.sh | sh
    ```
-3. Open `http://127.0.0.1:8890/` in your tablet browser (Via Browser fullscreen recommended).
+3. Open `http://127.0.0.1:8890/` in your tablet browser (Via Browser fullscreen recommended). Run `npm run doctor` (or `npm run doctor -- --json`) anytime to inspect auth, Fail-Closed, PC dock, and manifest health.
 4. To verify long-term memory stability on constrained tablets, run the included 72-hour soak monitor (tracks Linux `MemAvailable` and per-process PSS):
    ```sh
    sh ~/desk-core/scripts/soak-monitor-pad.sh
@@ -168,6 +162,8 @@ Open `http://127.0.0.1:8890/`, click the top Core status pill, and configure you
 ### Option C: Install or Build the Desk Voice Companion (`android-voice/`)
 
 Download `DeskVoice-arm64-release.apk` from **[GitHub Releases](https://github.com/Sansana50/desk-core/releases)**, or fetch models and build locally:
+
+> **Persistent release signing for in-place upgrades**: `android-voice/app/build.gradle.kts` reads a persistent release keystore from gitignored `android-voice/keystore.properties` or CI secrets (`DESK_VOICE_KEYSTORE_BASE64`, `DESK_VOICE_STORE_PASSWORD`, `DESK_VOICE_KEY_ALIAS`, `DESK_VOICE_KEY_PASSWORD`) so updates preserve local CAM++ voiceprints. Unconfigured local developer builds gracefully fall back to the local debug keystore.
 
 ```powershell
 cd android-voice

@@ -1005,3 +1005,23 @@ test('readBodyOrReject 路由级断连/带内污染防副作用：半截断连�
     await new Promise(r => srv.close(r));
   }
 });
+
+test('Phase 0 发布链与引导脚本守卫：固定签名配置、keystore 忽略规则与 Termux 一键脚本完整性', () => {
+  const rootDir = path.resolve(__dirname, '..');
+  const gradle = fs.readFileSync(path.join(rootDir, 'android-voice', 'app', 'build.gradle.kts'), 'utf8');
+  const workflow = fs.readFileSync(path.join(rootDir, '.github', 'workflows', 'android-apk.yml'), 'utf8');
+  const gitignore = fs.readFileSync(path.join(rootDir, '.gitignore'), 'utf8');
+  const installSh = fs.readFileSync(path.join(rootDir, 'scripts', 'install-termux.sh'), 'utf8');
+
+  assert.match(gradle, /create\("release"\)/, 'build.gradle.kts 必须支持固定 release signingConfig');
+  assert.match(gradle, /DESK_VOICE_KEYSTORE_PATH/, 'build.gradle.kts 必须支持 CI 环境变量注入签名路径');
+  assert.match(gradle, /keystore\.properties/, 'build.gradle.kts 必须支持本地 keystore.properties');
+  assert.match(workflow, /DESK_VOICE_KEYSTORE_BASE64/, 'android-apk.yml 必须支持固定 keystore secret 解码');
+  assert.match(workflow, /rm -f release\.keystore/, 'CI 构建完成后必须清理临时解码的 keystore 文件');
+  assert.match(gitignore, /android-voice\/keystore\.properties/, '.gitignore 必须屏蔽 keystore.properties');
+  assert.match(gitignore, /android-voice\/\*\.keystore/, '.gitignore 必须屏蔽 *.keystore');
+
+  assert.match(installSh, /^#!\/bin\/sh/m);
+  assert.match(installSh, /scripts\/doctor\.js/, 'Termux 引导脚本安装后应自动执行 doctor 体检');
+  assert.match(installSh, /boot-termux\.sh/, 'Termux 引导脚本应自动配置开机自启');
+});

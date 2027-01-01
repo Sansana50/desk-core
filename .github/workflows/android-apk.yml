@@ -90,12 +90,43 @@ jobs:
           done
           rm -rf "$TMP_DIR"
 
+      - name: Prepare persistent Release Keystore (if configured in Secrets)
+        id: release_signing
+        working-directory: android-voice
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.DESK_VOICE_KEYSTORE_BASE64 }}
+          STORE_PW: ${{ secrets.DESK_VOICE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DESK_VOICE_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.DESK_VOICE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PW" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PW" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > release.keystore
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore decoded for persistent cross-release upgrades."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::DESK_VOICE_KEYSTORE_* secrets are not configured; APK will use an ephemeral debug keystore and cannot upgrade in-place across CI builds."
+          fi
+
       - name: Assemble Release APK
         working-directory: android-voice
+        env:
+          DESK_VOICE_KEYSTORE_PATH: ${{ steps.release_signing.outputs.enabled == 'true' && 'release.keystore' || '' }}
+          DESK_VOICE_STORE_PASSWORD: ${{ secrets.DESK_VOICE_STORE_PASSWORD }}
+          DESK_VOICE_KEY_ALIAS: ${{ secrets.DESK_VOICE_KEY_ALIAS }}
+          DESK_VOICE_KEY_PASSWORD: ${{ secrets.DESK_VOICE_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
           ./gradlew :app:assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk ../DeskVoice-arm64-release.apk
+          rm -f release.keystore
+
+      - name: Print APK signing certificate SHA-256 fingerprint
+        working-directory: android-voice
+        shell: bash
+        run: |
+          keytool -printcert -jarfile ../DeskVoice-arm64-release.apk | grep -E "Owner:|SHA256:" || true
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4

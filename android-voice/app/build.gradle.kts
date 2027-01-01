@@ -1,7 +1,35 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// 优先从环境变量（CI Secrets）或本地 gitignored keystore.properties 读取固定发布签名，
+// 确保跨次 Release / 跨机编译 APK 签名一致、可直接覆盖升级而不丢失 CAM++ 声纹档案。
+val keystoreProps = Properties().apply {
+    val propsFile = rootProject.file("keystore.properties")
+    if (propsFile.exists()) {
+        propsFile.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(envKey: String, propKey: String): String {
+    val fromEnv = System.getenv(envKey)?.trim().orEmpty()
+    if (fromEnv.isNotEmpty()) return fromEnv
+    return keystoreProps.getProperty(propKey)?.trim().orEmpty()
+}
+
+val releaseStorePath = signingProp("DESK_VOICE_KEYSTORE_PATH", "storeFile")
+val releaseStorePassword = signingProp("DESK_VOICE_STORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingProp("DESK_VOICE_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingProp("DESK_VOICE_KEY_PASSWORD", "keyPassword")
+val releaseStoreFileObj = if (releaseStorePath.isNotEmpty()) rootProject.file(releaseStorePath) else null
+val hasReleaseSigning = releaseStoreFileObj != null &&
+    releaseStoreFileObj.exists() &&
+    releaseStorePassword.isNotEmpty() &&
+    releaseKeyAlias.isNotEmpty() &&
+    releaseKeyPassword.isNotEmpty()
 
 android {
     namespace = "com.deskcore.voice"
@@ -19,12 +47,28 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFileObj
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
             isDebuggable = false
-            // 沿用本机 debug 签名，方便直接覆盖升级且免除 Android 16 对可调试包的 16KB 弹窗警告
-            signingConfig = signingConfigs.getByName("debug")
+            // 优先使用固定 release 签名保证跨版本无损覆盖升级；未配置时优雅回退 debug 签名方便个人本机编译
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                logger.warn("[DeskVoice] Release signing not configured; falling back to debug keystore. Configure keystore.properties or DESK_VOICE_KEYSTORE_* secrets for stable upgrades.")
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
