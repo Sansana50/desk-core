@@ -645,3 +645,278 @@ test('sync-shared-ui DOM 契约提取正则边界：杜绝 cancel()/label() 误�
   assert.equal(refs.has('alsoNotDom'), false, 'label() 不得被 el() 规则误判');
   assert.equal(refs.has('methodCallNotGlobal'), false, 'obj.el() 不得被全局 el() 规则误判');
 });
+
+test('readJsonBody 提前断连 (aborted/close) 与读取超时兜底，不留悬挂 Promise', async () => {
+  const { EventEmitter } = require('node:events');
+  const { readJsonBody } = require('../src/security');
+
+  // 1. 慢速挂起请求必须按 timeoutMs 返回 __timeout 并清理监听器
+  const slowReq = new EventEmitter();
+  const t0 = Date.now();
+  const timedOut = await readJsonBody(slowReq, 4096, 60);
+  assert.equal(timedOut.__timeout, true);
+  assert.ok(Date.now() - t0 < 500);
+  assert.equal(slowReq.listenerCount('data'), 0, '超时后必须清理 data 监听器');
+
+  // 2. 半途断连 (close 且 complete=false) 必须立刻结算 __aborted
+  const abortReq = new EventEmitter();
+  abortReq.complete = false;
+  const pAbort = readJsonBody(abortReq, 4096, 5000);
+  abortReq.emit('data', Buffer.from('{"partial":'));
+  abortReq.emit('close');
+  const abortedRes = await pAbort;
+  assert.equal(abortedRes.__aborted, true);
+  assert.equal(abortReq.listenerCount('close'), 0, '断连后必须清理 close 监听器');
+});
+
+test('端到端安全闭环：口令轮换立即踢断存量 SSE、旧口令 401 驱逐、新口令恢复与 /api/auth/enable 零字节快拒', async () => {
+  const prevTok = process.env.DESK_CORE_TOKEN;
+  const prevLoopReq = process.env.DESK_REQUIRE_LOOPBACK_TOKEN;
+  delete process.env.DESK_CORE_TOKEN;
+  delete process.env.DESK_REQUIRE_LOOPBACK_TOKEN;
+
+  const { createDeskCoreServer } = require('../server');
+  const srv = createDeskCoreServer();
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const port = srv.address().port;
+  const base = `http://127.0.0.1:${port}`;
+
+  const openSse = (role, tok) => new Promise((resolve, reject) => {
+    let closed = false;
+    let onCloseResolve = null;
+    const closedPromise = new Promise(r => { onCloseResolve = r; });
+    const req = http.get({
+      hostname: '127.0.0.1',
+      port,
+      path: `/api/voice/stream?role=${role}&token=${encodeURIComponent(tok)}`,
+      headers: { Host: `127.0.0.1:${port}` }
+    }, (res) => {
+      if (res.statusCode !== 200) {
+        req.destroy();
+        return resolve({ statusCode: res.statusCode, req, res, closedPromise, isClosed: () => true });
+      }
+      res.on('end', () => { closed = true; onCloseResolve('end'); });
+      res.on('close', () => { closed = true; onCloseResolve('close'); });
+      // 必须进入流动模式消费初始 SSE 帧，否则 Node Readable 缓冲未清空时不会发射 end 事件
+      res.resume();
+      resolve({ statusCode: res.statusCode, req, res, closedPromise, isClosed: () => closed });
+    });
+    req.on('error', (err) => {
+      if (!closed) { closed = true; onCloseResolve('error'); }
+      reject(err);
+    });
+  });
+
+  let sseUi = null;
+  let sseVoice = null;
+  let sseNew = null;
+  try {
+    // 1. 本机安全回环启用/获取初始文件口令
+    const en1 = await (await fetch(`${base}/api/auth/enable`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    })).json();
+    assert.equal(en1.ok, true);
+    const tok1 = en1.token;
+    assert.ok(tok1 && tok1.length >= 16);
+
+    // 2. 模拟开启严格回环模式验证未认证慢请求零字节快拒（不发完 body 也必须立即返回 403）
+    process.env.DESK_REQUIRE_LOOPBACK_TOKEN = '1';
+    const fastRejectStatus = await new Promise((resolve, reject) => {
+      const tStart = Date.now();
+      const slowReq = http.request({
+        hostname: '127.0.0.1',
+        port,
+        path: '/api/auth/enable',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': '256'
+        }
+      }, (res) => {
+        const elapsed = Date.now() - tStart;
+        res.resume();
+        slowReq.destroy();
+        resolve({ status: res.statusCode, elapsed });
+      });
+      slowReq.on('error', () => {});
+      // 故意不调用 slowReq.end()，模拟慢速挂起请求
+      slowReq.flushHeaders();
+      setTimeout(() => { slowReq.destroy(); reject(new Error('enable 路由未在读体前快速拒绝')); }, 2000);
+    });
+    assert.equal(fastRejectStatus.status, 403, '未认证请求应在零字节读取前直接返回 403');
+    assert.ok(fastRejectStatus.elapsed < 800, `零字节快拒耗时过长: ${fastRejectStatus.elapsed}ms`);
+
+    // 3. 用 tok1 建立 2 条存量 SSE 连接（ui + voice）
+    sseUi = await openSse('ui', tok1);
+    sseVoice = await openSse('voice', tok1);
+    assert.equal(sseUi.statusCode, 200);
+    assert.equal(sseVoice.statusCode, 200);
+
+    // 4. 本机携带旧口令执行 rotate: true 轮换全局口令：两条存量 SSE 必须被服务端立刻踢断
+    const rotRes = await fetch(`${base}/api/auth/enable`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-DeskHub-Token': tok1
+      },
+      body: JSON.stringify({ rotate: true })
+    });
+    assert.equal(rotRes.status, 200);
+    const rotJson = await rotRes.json();
+    assert.equal(rotJson.rotated, true);
+    assert.notEqual(rotJson.token, tok1);
+    assert.equal(rotJson.kickedSseClients, 2, '口令轮换后必须主动踢断全部存量 SSE 连接');
+
+    const closeResults = await Promise.race([
+      Promise.all([sseUi.closedPromise, sseVoice.closedPromise]),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('存量 SSE 未在轮换后断开')), 1500))
+    ]);
+    assert.equal(closeResults.length, 2);
+
+    // 5. 旧口令立即失效（401），新口令立即重连成功（200）
+    const oldStatus = await fetch(`${base}/api/status`, { headers: { 'X-DeskHub-Token': tok1 } });
+    assert.equal(oldStatus.status, 401);
+    const oldSse = await openSse('ui', tok1);
+    assert.equal(oldSse.statusCode, 401);
+
+    const newStatus = await fetch(`${base}/api/status`, { headers: { 'X-DeskHub-Token': rotJson.token } });
+    assert.equal(newStatus.status, 200);
+    sseNew = await openSse('voice', rotJson.token);
+    assert.equal(sseNew.statusCode, 200);
+  } finally {
+    if (sseUi && sseUi.req) sseUi.req.destroy();
+    if (sseVoice && sseVoice.req) sseVoice.req.destroy();
+    if (sseNew && sseNew.req) sseNew.req.destroy();
+    if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
+    else process.env.DESK_CORE_TOKEN = prevTok;
+    if (prevLoopReq === undefined) delete process.env.DESK_REQUIRE_LOOPBACK_TOKEN;
+    else process.env.DESK_REQUIRE_LOOPBACK_TOKEN = prevLoopReq;
+    await new Promise(resolve => srv.close(resolve));
+  }
+});
+
+test('Voice Ask 调用方中途断连 (res.close) 立即释放队列 + 多条排队级联降级 + role=voice 槽位上限', async () => {
+  const prevTok = process.env.DESK_CORE_TOKEN;
+  process.env.DESK_CORE_TOKEN = 'ask-abort-test-tok';
+  const { createDeskCoreServer } = require('../server');
+  const srv = createDeskCoreServer();
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const port = srv.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  const hdr = { 'Content-Type': 'application/json', 'X-DeskHub-Token': 'ask-abort-test-tok' };
+
+  const askEvents = [];
+  const sseReq = http.get(`${base}/api/voice/stream?role=voice&token=ask-abort-test-tok`, (res) => {
+    let buf = '';
+    let evName = '';
+    res.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) evName = '';
+        else if (line.startsWith('event:')) evName = line.slice(6).trim();
+        else if (line.startsWith('data:') && evName === 'ask') {
+          try { askEvents.push(JSON.parse(line.slice(5).trim())); } catch (_) {}
+        }
+      }
+    });
+  });
+
+  const extraVoiceReqs = [];
+  try {
+    for (let i = 0; i < 20; i++) {
+      const h = await (await fetch(`${base}/api/health`)).json();
+      if (h.voiceClients >= 1) break;
+      await new Promise(r => setTimeout(r, 25));
+    }
+
+    // 1. 发起 ask #1 后主动销毁调用方 HTTP 连接：必须立即释放锁并立刻激活排队中的 ask #2
+    const ask1Req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: '/api/voice/ask',
+      method: 'POST',
+      headers: hdr
+    });
+    ask1Req.on('error', () => {});
+    ask1Req.end(JSON.stringify({ prompt: '即将中途取消的问题', timeoutSec: 30, source: 'MCP' }));
+
+    for (let i = 0; i < 25 && askEvents.length < 1; i++) await new Promise(r => setTimeout(r, 25));
+    assert.equal(askEvents.length, 1);
+
+    const p2 = fetch(`${base}/api/voice/ask`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ prompt: '排在后面的问题2', timeoutSec: 15, source: 'MCP' })
+    }).then(r => r.json());
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(askEvents.length, 1);
+
+    const tAbort = Date.now();
+    ask1Req.destroy();
+
+    for (let i = 0; i < 40 && askEvents.length < 2; i++) await new Promise(r => setTimeout(r, 25));
+    assert.equal(askEvents.length, 2, '调用方断连后必须通过 res.close 立即释放队列并激活下一条提问');
+    assert.ok(Date.now() - tAbort < 1500, '断连释放排队耗时应远小于 timeoutSec');
+    assert.equal(askEvents[1].prompt, '排在后面的问题2');
+
+    // 2. 在 ask #2 进行期间再排入 #3 和 #4，然后断开 voice SSE 并结束 #2：#3 和 #4 必须级联降级不卡死
+    const p3 = fetch(`${base}/api/voice/ask`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ prompt: '级联降级3', timeoutSec: 15, source: 'MCP', fallbackNotify: true })
+    }).then(r => r.json());
+    const p4 = fetch(`${base}/api/voice/ask`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ prompt: '级联降级4', timeoutSec: 15, source: 'MCP', fallbackNotify: true })
+    }).then(r => r.json());
+    await new Promise(r => setTimeout(r, 60));
+
+    sseReq.destroy();
+    for (let i = 0; i < 20; i++) {
+      const h = await (await fetch(`${base}/api/health`)).json();
+      if (h.voiceClients === 0) break;
+      await new Promise(r => setTimeout(r, 25));
+    }
+
+    await fetch(`${base}/api/voice/ask/reply`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ askId: askEvents[1].askId, answered: true, text: '收到2' })
+    });
+    const [r2, r3, r4] = await Promise.all([p2, p3, p4]);
+    assert.equal(r2.answered, true);
+    assert.equal(r3.answered, false);
+    assert.equal(r3.reason, 'no_voice_client');
+    assert.equal(r3.fallbackNotified, true);
+    assert.equal(r4.answered, false);
+    assert.equal(r4.reason, 'no_voice_client');
+    assert.equal(r4.fallbackNotified, true);
+
+    // 3. 验证 role=voice 槽位上限 (MAX_VOICE_SSE_CLIENTS = 6)，第 7 个必须返回 503 + Retry-After
+    for (let i = 0; i < 6; i++) {
+      const status = await new Promise((resolve, reject) => {
+        const req = http.get(`${base}/api/voice/stream?role=voice&token=ask-abort-test-tok`, (res) => {
+          extraVoiceReqs.push(req);
+          resolve(res.statusCode);
+        });
+        req.on('error', reject);
+      });
+      assert.equal(status, 200);
+    }
+    const seventh = await fetch(`${base}/api/voice/stream?role=voice&token=ask-abort-test-tok`);
+    assert.equal(seventh.status, 503);
+    assert.equal(seventh.headers.get('retry-after'), '5');
+  } finally {
+    sseReq.destroy();
+    extraVoiceReqs.forEach(r => { try { r.destroy(); } catch (_) {} });
+    if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
+    else process.env.DESK_CORE_TOKEN = prevTok;
+    await new Promise(resolve => srv.close(resolve));
+  }
+});

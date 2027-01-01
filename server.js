@@ -117,6 +117,7 @@ const CORE_PUBLIC_API_ROUTES = new Set([
 ]);
 const MAX_SSE_CLIENTS = 32;
 const MAX_NON_VOICE_SSE_CLIENTS = 28; // 至少为 role=voice (Desk Voice APK) 保留 4 个专属槽位，防止被普通客户端饿死
+const MAX_VOICE_SSE_CLIENTS = 6; // 同时限制 voice 角色上限，防止已配对设备误带 role=voice 占满全池
 const MAX_VOICE_ASK_QUEUE = 5;
 const ttsRateLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 45 });
 const ttsConcurrencyLimiter = createConcurrencyLimiter(2);
@@ -421,6 +422,22 @@ function getNonVoiceSseClientCount() {
     if (!meta || meta.role !== 'voice') count += 1;
   }
   return count;
+}
+
+function closeAllVoiceSseClients() {
+  let closedCount = 0;
+  for (const [clientRes, meta] of Array.from(voiceSseClients.entries())) {
+    closedCount += 1;
+    try {
+      if (meta && typeof meta.cleanup === 'function') {
+        meta.cleanup();
+      } else {
+        voiceSseClients.delete(clientRes);
+        if (!clientRes.writableEnded) clientRes.end();
+      }
+    } catch (_) {}
+  }
+  return closedCount;
 }
 
 function activateVoiceAskEntry(entry) {
@@ -1019,37 +1036,44 @@ function createDeskCoreServer() {
     }
 
     if (urlPath === '/api/auth/enable' && req.method === 'POST') {
-      const body = await readJsonBody(req, 4096);
-      const wantsRotate = !!(body && body.rotate);
       const safeLocal = isSafeLoopbackBypass(req, remoteIp);
-      // 轮换全局口令 (rotate: true) 严格限定仅本机安全回环可操作（已有口令时还需通过常规认证，防止远程配对设备把主人和全网设备踢下线）
-      let allowed = false;
-      if (wantsRotate) {
-        allowed = safeLocal && (!(expectedTok && !authSt.failClosed) || isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt));
-      } else {
-        allowed = (expectedTok && !authSt.failClosed)
-          ? isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt)
-          : safeLocal;
-      }
-      if (!allowed) {
+      const hasActiveToken = !!(expectedTok && !authSt.failClosed);
+      const authed = hasActiveToken ? isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt) : false;
+      // 零字节前置快拒：无论是否带 rotate，未满足最低权限门槛的请求直接 403，绝不先消费请求体
+      if (!(hasActiveToken ? authed : safeLocal)) {
         return sendJson(res, 403, {
           ok: false,
           authError: true,
-          msg: wantsRotate
-            ? '出于安全考虑，仅允许本机安全请求轮换全局访问口令'
-            : '仅允许本机安全请求或已认证设备启用访问口令'
+          msg: '仅允许本机安全请求或已认证设备启用访问口令'
+        });
+      }
+      const body = await readJsonBody(req, 4096, 5000);
+      if (body.__tooLarge) return sendJson(res, 413, { ok: false, msg: '请求体过大' });
+      if (body.__timeout) return sendJson(res, 408, { ok: false, msg: '请求体读取超时' });
+      const wantsRotate = !!(body && body.rotate);
+      // 轮换全局口令 (rotate: true) 严格限定仅本机安全回环可操作（已有口令时同时需通过常规认证，防止远程配对设备踢掉全网设备）
+      if (wantsRotate && !safeLocal) {
+        return sendJson(res, 403, {
+          ok: false,
+          authError: true,
+          msg: '出于安全考虑，仅允许本机安全请求轮换全局访问口令'
         });
       }
       const enabled = authTokenManager.enableGeneratedToken({ rotate: wantsRotate });
       if (!enabled.ok) {
         return sendJson(res, 400, { ok: false, msg: enabled.msg });
       }
+      // 轮换口令或首次由无口令切换为有口令保护时，立即断开所有存量 SSE 长连接（合法端自动重连，旧口令端 401 彻底驱逐）
+      const kickedSseClients = (wantsRotate || (!hasActiveToken && !enabled.alreadyEnabled))
+        ? closeAllVoiceSseClients()
+        : 0;
       return sendJson(res, 200, {
         ok: true,
         token: enabled.token,
         authRequired: true,
         alreadyEnabled: !!enabled.alreadyEnabled,
         rotated: wantsRotate,
+        kickedSseClients,
         msg: wantsRotate
           ? '已轮换全局访问口令（局域网设备需重新扫码配对）'
           : '已生成并启用随机访问口令（本机免填，局域网设备请扫码配对）'
@@ -1437,6 +1461,7 @@ function createDeskCoreServer() {
       const roleRaw = String(parsedUrl.searchParams.get('role') || 'other').trim().toLowerCase();
       const role = (roleRaw === 'ui' || roleRaw === 'voice') ? roleRaw : 'other';
       const overQuota = voiceSseClients.size >= MAX_SSE_CLIENTS
+        || (role === 'voice' && getConnectedVoiceClientCount() >= MAX_VOICE_SSE_CLIENTS)
         || (role !== 'voice' && getNonVoiceSseClientCount() >= MAX_NON_VOICE_SSE_CLIENTS);
       if (overQuota) {
         res.setHeader('Retry-After', '5');
@@ -1611,7 +1636,9 @@ function createDeskCoreServer() {
       if (!wait) {
         return sendJson(res, 200, { ok: true, askId, dispatched: !queued, queued, voiceClients, timeoutSec });
       }
+      // Node >= 15 中 req 在读完 body 后即触发 close，监听 res.once('close') 才能捕获调用方在响应等待期间主动断开连接
       const onClientClose = () => {
+        if (res.writableEnded) return;
         settlePendingVoiceAsk(askId, {
           ok: true,
           askId,
@@ -1621,10 +1648,11 @@ function createDeskCoreServer() {
           speaker: null
         });
       };
-      req.once('close', onClientClose);
+      res.once('close', onClientClose);
       const result = await replyPromise;
-      req.removeListener('close', onClientClose);
-      return sendJson(res, 200, { ...result, voiceClients });
+      res.removeListener('close', onClientClose);
+      if (res.writableEnded || res.destroyed) return;
+      return sendJson(res, 200, { ...result, voiceClients: getConnectedVoiceClientCount() });
     }
 
     if (urlPath === '/api/voice/ask/reply' && req.method === 'POST') {

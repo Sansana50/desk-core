@@ -58,7 +58,7 @@ const TOOLS = [
   },
   {
     name: 'ask_user_by_voice',
-    description: 'Speak a question aloud on the Desk Core tablet and listen for the user\'s spoken reply via on-device Paraformer ASR + CAM++ speaker verification. Ideal for hands-free confirmations or approval prompts when away from the keyboard.',
+    description: 'Speak a question aloud on the Desk Core tablet and listen for the user\'s spoken reply via on-device Paraformer ASR + CAM++ speaker verification. Ideal for hands-free confirmations or approval prompts when away from the keyboard. IMPORTANT: Always inspect `answered === true` (not just `ok === true`) before treating the result as a confirmed user reply; timeouts or offline fallback notifications return `ok: true, answered: false` with a `reason`.',
     inputSchema: {
       type: 'object',
       properties: {
