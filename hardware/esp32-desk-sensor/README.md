@@ -1,28 +1,46 @@
-# ESP32-S3 桌面毫米波雷达与环境传感器节点 (`hardware/esp32-desk-sensor`)
+# ESP32-S3 桌面毫米波雷达、环境传感与 EC11 物理审批旋钮节点 (`hardware/esp32-desk-sensor`)
 
-为 **Desk Core v1.4.0+** 配套的开源低成本桌面边缘硬件节点（总物料成本约 ¥18～¥35），实现：
-- **🏃 落座秒级自动亮屏**：`HLK-LD2410B/C` 24GHz 毫米波人体存在雷达检测到人坐到书桌前（哪怕静坐敲代码呼吸微动也不会误判离开），`<100ms` 上报 `Desk Core` 自动唤醒平板退出屏保；
-- **🌙 离座自动护屏省电**：离开书桌超过设定秒数（可在中枢管理弹窗配置），平板自动切入 OLED 漂移屏保；
-- **🌡️ 24h 室内温湿度与环境光照**：主力电脑关机休眠时，平板独立自治座舱右侧仪表实时显示真实的书房温度、湿度与人体在位状态，语音问小七「室内多少度」直接播报。
+为 **Desk Core** 配套的低成本开源桌面物理终端外设（总物料成本约 ¥25～¥40），零第三方 Arduino 库依赖：
+- **🏃 落座秒级自动亮屏**：`HLK-LD2410B/C` 24GHz 毫米波雷达检测到人坐到书桌前（静坐敲代码也不会误判离开），`<100ms` 上报 `Desk Core` 自动唤醒平板退出屏保；
+- **🌙 离座自动护屏省电**：离开书桌超过设定秒数，平板自动切入 OLED 漂移屏保；
+- **🎛️ EC11 物理审批与语音旋钮**：
+  - **顺/逆时针旋转 (`cw` / `ccw`)**：PC 在线时直接微调主机系统音量（硬件中断 + 120ms 脉冲合并防抖）；
+  - **短按 (`click`)**：当 AI Agent（Antigravity / Claude Code）通过 MCP `ask_user_by_voice` 等待确认时，**一按直接物理批准确认**；平时短按唤醒平板退出屏保；
+  - **长按 ≥650ms (`long_press`)**：拒绝当前 MCP 提问或一键打断小七播报；
+- **🌡️ 24h 室内温湿度与光照度**：`SHT30` + `GY-302 BH1750` 自动探测，PC 关机时平板右侧仪表照常显示真实书房气候，语音问小七「室内多少度」即可播报。
 
 ---
 
-## 硬件清单与接线表
+## 44 脚 ESP32-S3 + 双面包板 1 对 1 接线表
 
-| 模块 | 引脚 | ESP32-S3 引脚 | 说明 |
+> **供电与布线安全要点**：
+> 1. **双面包板跨中缝插法**：44 脚 ESP32-S3 开发板较宽，把两块 830 孔面包板**拆掉中间一侧电源轨后并排卡扣拼在一起**，让 ESP32-S3 左右两排排针各占一块面包板，两侧均留足多列插孔；
+> 2. **单一 Type-C 5V 供电**：直接插一根普通手机 5V Type-C 充电头/电脑 USB 给 ESP32-S3 供电即可，**严禁同时外接独立 5V DC 电源双供电**；
+> 3. **防温漂**：`SHT30` 建议用 **21–30 cm 杜邦线**拉离 ESP32-S3 主板与 LD2410C，防止主板发热把温度烤偏 +2～3°C。
+
+| 传感器 / 模块 | 模块引脚 | ESP32-S3 引脚 | 供电与注意事项 |
 | :--- | :--- | :--- | :--- |
-| **HLK-LD2410B / LD2410C** | `VCC` / `GND` / `OUT` | `5V` / `GND` / **`GPIO 4`** | **必选**（静态人体存在检测，`OUT` 3.3V 高电平=有人） |
-| **SHT30 / SHT31 温湿度** | `VCC` / `GND` / `SDA` / `SCL` | `3V3` / `GND` / **`GPIO 8`** / **`GPIO 9`** | 可选（I2C 地址 `0x44`，上电自动探测，未接自动跳过） |
-| **BH1750 光照度** | `VCC` / `GND` / `SDA` / `SCL` | `3V3` / `GND` / **`GPIO 8`** / **`GPIO 9`** | 可选（I2C 地址 `0x23`，与 SHT30 共用 I2C 总线） |
+| **HLK-LD2410C**（毫米波存在雷达） | `VCC` | **`5V`（`VBUS` / `VIN`）** | **必须接 5V**（3.3V 无法稳定工作） |
+| | `GND` | **`GND`** | 公共地线 |
+| | `OUT` | **`GPIO 4`** | 3.3V 逻辑电平（高电平=桌前有人，无需分压） |
+| **EC11 旋转编码器模块**（5 脚带按键） | `+` / `VCC` | **`3V3`** | 3.3V 上拉供电 |
+| | `GND` | **`GND`** | 公共地线 |
+| | `CLK`（A 相） | **`GPIO 5`** | 硬件下降沿中断，绝不漏脉冲 |
+| | `DT`（B 相） | **`GPIO 6`** | 判别顺/逆时针（方向反了在代码对调 `+1/-1`） |
+| | `SW`（按键） | **`GPIO 7`** | 低电平有效（短按确认/唤醒，长按 ≥650ms 打断/拒绝） |
+| **SHT30 温湿度模块**（I2C `0x44`） | `VCC` / `GND` | **`3V3`** / **`GND`** | 用长杜邦线远离主板防发热 |
+| | `SDA` / `SCL` | **`GPIO 8`** / **`GPIO 9`** | 与 BH1750 共用同一组 I2C 总线 |
+| **GY-302 BH1750 光照模块**（I2C `0x23`） | `VCC` / `GND` | **`3V3`** / **`GND`** | `ADD` / `ADDR` 引脚悬空或接 `GND`（默认 `0x23`） |
+| | `SDA` / `SCL` | **`GPIO 8`** / **`GPIO 9`** | 与 SHT30 并联到面包板同一列 `GPIO 8` / `GPIO 9` |
 
 ---
 
 ## 刷入方式（二选一）
 
-### 方案 A：Arduino IDE 零第三方库直刷（推荐新手）
-1. 打开 [`esp32_desk_sensor.ino`](./esp32_desk_sensor.ino)，修改顶部的 `WIFI_SSID`、`WIFI_PASS` 与 `DESK_CORE_URL`（如 `http://192.168.1.88:8890/api/sensor/report`）。
-2. 若你的 Desk Core 开启了环境变量 `DESK_CORE_TOKEN`，填入 `DESK_CORE_TOKEN` 常量。
-3. 在 Arduino IDE 选择开发板 `ESP32S3 Dev Module`（无需安装任何外部第三方库），一键编译上传即可。
+### 方案 A：Arduino IDE 零第三方库直刷（推荐）
+1. 打开 [`esp32_desk_sensor.ino`](./esp32_desk_sensor.ino)，修改顶部的 `WIFI_SSID`、`WIFI_PASS`、`DESK_CORE_URL`（如 `http://192.168.2.112:8890/api/sensor/report`）与 `DESK_CORE_TOKEN`（填写平板 `~/desk-core/data/auth-token` 中的 24 位口令）。
+2. 在 Arduino IDE 选择开发板 **`ESP32S3 Dev Module`**（无需安装任何外部第三方库），一键编译上传。
+3. 在平板前端点击 **「⚙️ 设置 → 🧩 拓展」** 开启 **「ESP32 桌面传感器」**，串口监视器看到 `POST 200` 即刻生效。
 
 ### 方案 B：ESPHome / Home Assistant 玩家一键部署
 直接使用 [`esphome-desk-sensor.yaml`](./esphome-desk-sensor.yaml)，修改顶部 `substitutions` 中的 `desk_core_url` 后执行 `esphome run esphome-desk-sensor.yaml`。
@@ -32,8 +50,15 @@
 ## HTTP 协议规范（兼容任意自定义 MCU / Python / 树莓派上报）
 
 ```bash
+# 1. 上报毫米波在场与温湿度光照
 curl -X POST http://<平板IP>:8890/api/sensor/report \
   -H "Content-Type: application/json" \
-  -H "X-DeskHub-Token: <可选口令>" \
+  -H "X-DeskCore-Token: <24位访问口令>" \
   -d '{"device":"esp32-desk","label":"书桌雷达","tempC":24.6,"humidity":48,"presence":true,"lightLux":320}'
+
+# 2. 上报 EC11 旋钮事件（cw / ccw / click / long_press）
+curl -X POST http://<平板IP>:8890/api/sensor/report \
+  -H "Content-Type: application/json" \
+  -H "X-DeskCore-Token: <24位访问口令>" \
+  -d '{"device":"esp32-desk","knobEvent":"click","knobSteps":1}'
 ```

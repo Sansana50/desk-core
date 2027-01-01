@@ -1025,3 +1025,78 @@ test('Phase 0 发布链与引导脚本守卫：固定签名配置、keystore 忽
   assert.match(installSh, /scripts\/doctor\.js/, 'Termux 引导脚本安装后应自动执行 doctor 体检');
   assert.match(installSh, /boot-termux\.sh/, 'Termux 引导脚本应自动配置开机自启');
 });
+
+test('ESP32-S3 EC11 物理审批旋钮 ↔ MCP /api/voice/ask 联动：短按批准、长按拒绝 + 固件非阻塞守卫', async () => {
+  // 1. 静态守卫：ESP32-S3 固件必须使用非阻塞重连、硬件中断与 X-DeskCore-Token
+  const ino = fs.readFileSync(path.resolve(__dirname, '..', 'hardware', 'esp32-desk-sensor', 'esp32_desk_sensor.ino'), 'utf8');
+  assert.match(ino, /IRAM_ATTR/, 'EC11 旋转编码器必须采用 IRAM_ATTR 硬件中断');
+  assert.match(ino, /X-DeskCore-Token/, 'ESP32 固件请求头应统一使用 X-DeskCore-Token');
+  assert.equal(/while\s*\(\s*WiFi\.status\(\)\s*!=\s*WL_CONNECTED/.test(ino), false, 'ESP32 固件严禁在主循环中使用阻塞式 Wi-Fi 重连循环');
+
+  // 2. 真实 HTTP 端到端验证：MCP 发起提问 -> ESP32 上报 click 秒批 -> 第二条提问上报 long_press 秒拒
+  const prevTok = process.env.DESK_CORE_TOKEN;
+  process.env.DESK_CORE_TOKEN = 'esp32-knob-test-tok';
+  const { createDeskCoreServer } = require('../server');
+  const srv = createDeskCoreServer();
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  const hdr = { 'Content-Type': 'application/json', 'X-DeskCore-Token': 'esp32-knob-test-tok' };
+
+  // 先开启 esp32 拓展开关，并挂载一个模拟 Desk Voice SSE
+  await fetch(`${base}/api/extensions`, { method: 'POST', headers: hdr, body: JSON.stringify({ esp32: true, voice: true }) });
+  const sseReq = http.get(`${base}/api/voice/stream?role=voice&token=esp32-knob-test-tok`, (res) => { res.resume(); });
+
+  try {
+    for (let i = 0; i < 20; i++) {
+      const h = await (await fetch(`${base}/api/health`)).json();
+      if (h.voiceClients >= 1) break;
+      await new Promise(r => setTimeout(r, 25));
+    }
+
+    // 场景 A：短按 EC11 旋钮直接物理批准活跃 MCP 提问
+    const askConfirmP = fetch(`${base}/api/voice/ask`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ prompt: '确认部署生产版本？', timeoutSec: 15, source: 'Antigravity' })
+    }).then(r => r.json());
+    await new Promise(r => setTimeout(r, 60));
+
+    const knobClickRes = await (await fetch(`${base}/api/sensor/report`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ device: 'esp32-desk', presence: true, knobEvent: 'click', knobSteps: 1 })
+    })).json();
+    assert.equal(knobClickRes.ok, true);
+    assert.equal(knobClickRes.knobAction.action, 'ask_confirmed');
+
+    const askConfirmDone = await askConfirmP;
+    assert.equal(askConfirmDone.answered, true);
+    assert.equal(askConfirmDone.reason, 'knob_confirm');
+
+    // 场景 B：长按 EC11 旋钮直接拒绝活跃 MCP 提问并广播打断
+    const askRejectP = fetch(`${base}/api/voice/ask`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ prompt: '确认清空临时缓存？', timeoutSec: 15, source: 'Antigravity' })
+    }).then(r => r.json());
+    await new Promise(r => setTimeout(r, 60));
+
+    const knobLongRes = await (await fetch(`${base}/api/sensor/report`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ device: 'esp32-desk', presence: true, knobEvent: 'long_press', knobSteps: 1 })
+    })).json();
+    assert.equal(knobLongRes.ok, true);
+    assert.equal(knobLongRes.knobAction.action, 'ask_rejected');
+
+    const askRejectDone = await askRejectP;
+    assert.equal(askRejectDone.answered, false);
+    assert.equal(askRejectDone.reason, 'knob_reject');
+  } finally {
+    sseReq.destroy();
+    if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
+    else process.env.DESK_CORE_TOKEN = prevTok;
+    await new Promise(r => srv.close(r));
+  }
+});

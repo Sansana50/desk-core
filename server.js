@@ -270,6 +270,62 @@ function handlePresenceTransition(prevPresence, nextPresence, device) {
   }
 }
 
+function handleSensorKnobEvent(knobEventRaw, device, knobStepsRaw) {
+  const ev = String(knobEventRaw || '').trim().toLowerCase();
+  if (!ev) return null;
+  const steps = Math.max(1, Math.min(3, parseInt(knobStepsRaw, 10) || 1));
+
+  if (ev === 'click') {
+    // 物理审批旋钮：当存在活跃的 MCP / 语音提问等待确认时，短按直接物理批准
+    if (activeVoiceAskId && pendingVoiceAsks.has(activeVoiceAskId)) {
+      const targetAskId = activeVoiceAskId;
+      const settled = settlePendingVoiceAsk(targetAskId, {
+        ok: true,
+        askId: targetAskId,
+        answered: true,
+        text: '已通过物理旋钮确认批准',
+        reason: 'knob_confirm',
+        speaker: { isOwner: true, name: device, score: 1 }
+      });
+      dispatchUiCommand('wake', 'esp32-knob-confirm');
+      return { event: 'click', action: 'ask_confirmed', askId: targetAskId, settled };
+    }
+    dispatchUiCommand('wake', 'esp32-knob');
+    return { event: 'click', action: 'wake' };
+  }
+
+  if (ev === 'long_press') {
+    if (activeVoiceAskId && pendingVoiceAsks.has(activeVoiceAskId)) {
+      const targetAskId = activeVoiceAskId;
+      const settled = settlePendingVoiceAsk(targetAskId, {
+        ok: true,
+        askId: targetAskId,
+        answered: false,
+        text: '',
+        reason: 'knob_reject',
+        speaker: { isOwner: true, name: device, score: 1 }
+      });
+      broadcastVoiceCancel('esp32-knob');
+      return { event: 'long_press', action: 'ask_rejected', askId: targetAskId, settled };
+    }
+    const seq = broadcastVoiceCancel('esp32-knob');
+    return { event: 'long_press', action: 'voice_canceled', seq };
+  }
+
+  if (ev === 'cw' || ev === 'ccw') {
+    const pcAct = ev === 'cw' ? 'vol-up' : 'vol-down';
+    if (pcState.online) {
+      for (let i = 0; i < steps; i++) {
+        pcDock.proxyPcJson('/api/action', 'POST', { action: pcAct }, 2500).catch(() => {});
+      }
+      return { event: ev, action: pcAct, steps, forwardedToPc: true };
+    }
+    return { event: ev, action: pcAct, steps, forwardedToPc: false };
+  }
+
+  return null;
+}
+
 function reportSensor(payload) {
   const device = String(payload.device || payload.id || 'esp32-desk').trim().slice(0, 32) || 'esp32-desk';
   const prev = sensorMap[device] || null;
@@ -287,7 +343,8 @@ function reportSensor(payload) {
   sensorMap[device] = entry;
   saveSensors();
   handlePresenceTransition(prevPresence, entry.presence, device);
-  return entry;
+  const knobAction = handleSensorKnobEvent(payload.knobEvent, device, payload.knobSteps);
+  return { entry, knobAction };
 }
 
 function getSensorsSummary() {
@@ -1454,8 +1511,8 @@ function createDeskCoreServer() {
       }
       const body = await readBody(req, res);
       if (!body) return;
-      const entry = reportSensor(body);
-      return sendJson(res, 200, { ok: true, sensor: entry });
+      const { entry, knobAction } = reportSensor(body);
+      return sendJson(res, 200, { ok: true, sensor: entry, knobAction });
     }
     if (urlPath === '/api/sensors' && req.method === 'GET') {
       return sendJson(res, 200, { ok: true, ...getSensorsSummary() });
