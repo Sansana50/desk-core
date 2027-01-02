@@ -217,6 +217,8 @@ const reminders = createReminderStore({
 });
 
 const netQr = createNetworkQrHelper({ port: PORT, qr, buildPairingUrl });
+const isAuthRequired = () => { const st = getAuthState(); return !isOpenAuthState(st, st.token); };
+
 const statusBuilder = createStatusBuilder({
   CORE_VERSION,
   PORT,
@@ -226,10 +228,7 @@ const statusBuilder = createStatusBuilder({
   getAppConfig: () => appConfig,
   saveConfig,
   getAuthToken,
-  isAuthRequired: () => {
-    const st = getAuthState();
-    return !isOpenAuthState(st, st.token);
-  },
+  isAuthRequired,
   isExtEnabled,
   normalizeSensorAutomation,
   normalizeExtensions,
@@ -268,6 +267,7 @@ const ROUTE_HANDLERS = createCoreRouteHandlers({
   CONFIG_FILE,
   getAppConfig: () => appConfig,
   saveConfig,
+  isAuthRequired,
   isExtEnabled,
   isLoopbackIP,
   isSafeLoopbackBypass,
@@ -473,7 +473,7 @@ function createDeskCoreServer({ tls = null } = {}) {
 
       runtime.serveStaticPublicFile(res, urlPath);
     } catch (err) {
-      console.error('[DeskCore] Unhandled request error:', err && err.message);
+      console.error('[DeskCore] Unhandled request error:', err && (err.stack || err.message || err));
       if (!res.headersSent) sendJson(res, 500, { ok: false, msg: '中枢内部请求处理错误' });
       else { try { res.end(); } catch (_) {} }
     }

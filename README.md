@@ -17,9 +17,9 @@
   <strong>简体中文</strong> | <a href="./README_EN.md">English</a> | <a href="./ARCHITECTURE.md">架构速查 (Architecture)</a> | <a href="./CHANGELOG.md">更新日志 (Changelog)</a> | <a href="./SECURITY.md">安全策略</a> | <a href="https://sansana50.github.io/desk-hub/?demo=1"><strong>🚀 30秒在线 Demo</strong></a>
 </p>
 
-> **30 秒极速试驾（零安装）**：直接打开 [在线交互 Demo](https://sansana50.github.io/desk-hub/?demo=1) 体验 StandBy 表盘与黑胶沉浸舞台；或一行命令本地拉起真实后端：
+> **30 秒极速试驾（零安装）**：直接打开 [在线交互 Demo](https://sansana50.github.io/desk-hub/?demo=1) 体验 StandBy 表盘与黑胶沉浸舞台；或克隆后一行拉起真实容器（首次自动生成 24 位随机口令，绝不使用固定弱口令）：
 > ```bash
-> docker run -d --name desk-core -p 8890:8890 -e DESK_CORE_TOKEN=change-me -v desk_core_data:/app/data $(git clone --depth 1 https://github.com/Sansana50/desk-core.git && docker build -q ./desk-core)
+> git clone --depth 1 https://github.com/Sansana50/desk-core.git && cd desk-core && docker compose up -d && docker exec desk-core cat /app/data/auth-token
 > ```
 >
 > **与 [Desk Hub](https://github.com/Sansana50/desk-hub) 的关系**：`Desk Core` 是运行在旧平板或小主机上的 24 小时主中枢；`Desk Hub` 是其可选的 PC 端轻量代理。电脑关机时 `Desk Core` 独立工作（时钟、天气、通知、提醒、语音助手、Wake-on-LAN 开机）；电脑开机后自动热挂载 PC 硬件监控、音乐封面、剪贴板与本地 GPU 算力。
@@ -174,9 +174,11 @@ cd desk-core
 # 方式 A：直接运行（无需 npm install）
 npm start
 
-# 方式 B：Docker Compose 一键启动（强烈建议显式设置 DESK_CORE_TOKEN；支持 DESK_CORE_PUBLIC_HOST 展示宿主机扫码地址）
-DESK_CORE_TOKEN=change-me-strong-token DESK_CORE_PUBLIC_HOST=192.168.1.50 docker compose up -d
-# 若未传 DESK_CORE_TOKEN，首次会自动生成随机口令至命名卷，可用 docker exec desk-core cat /app/data/auth-token 查看
+# 方式 B：Docker Compose 一键启动（首次自动生成 24 位随机口令；也可通过 openssl rand -hex 16 显式传入强口令）
+DESK_CORE_PUBLIC_HOST=192.168.1.50 docker compose up -d
+# 查看容器自动生成的强随机访问口令（切勿在生产环境使用静态弱示例口令）
+docker exec desk-core cat /app/data/auth-token
+# 如需自行指定强随机口令：DESK_CORE_TOKEN="$(openssl rand -hex 16)" DESK_CORE_PUBLIC_HOST=192.168.1.50 docker compose up -d
 ```
 
 > **Docker 安全提示**：Docker 桥接模式下宿主机请求会经 NAT 映射为容器网桥网关 IP，因此**切勿在 Docker 部署中设置 `DESK_CORE_TOKEN=off`**；如需隔离 ESP32 等低权限外设，可额外配置 `DESK_SENSOR_TOKEN`（仅放行 `POST /api/sensor/report`）。

@@ -159,9 +159,11 @@ git clone https://github.com/Sansana50/desk-core.git
 cd desk-core
 # Either run directly with Node.js >= 20:
 npm start
-# Or start with Docker Compose (set DESK_CORE_TOKEN explicitly in bridge mode; never use off in Docker):
-DESK_CORE_TOKEN=change-me-strong-token DESK_CORE_PUBLIC_HOST=192.168.1.50 docker compose up -d
-# If DESK_CORE_TOKEN is omitted, inspect the auto-generated token via: docker exec desk-core cat /app/data/auth-token
+# Or start with Docker Compose (auto-generates a 24-char random token on first run; never use static demo tokens or "off" in bridge mode):
+DESK_CORE_PUBLIC_HOST=192.168.1.50 docker compose up -d
+docker exec desk-core cat /app/data/auth-token
+# Or supply your own generated strong token:
+# DESK_CORE_TOKEN="$(openssl rand -hex 16)" DESK_CORE_PUBLIC_HOST=192.168.1.50 docker compose up -d
 ```
 
 Open `http://127.0.0.1:8890/` and follow the built-in 3-step Quickstart Wizard to unlock browser TTS, copy your MCP JSON, and test a live approval card in under 3 minutes. All settings persist locally in gitignored `data/core-config.json`.

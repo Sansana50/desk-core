@@ -588,6 +588,11 @@ test('v2.2.0 深度收口：默认禁私网一致、415 防表单 CSRF、禁 GET
       assert.equal(Object.keys(proxiedHealth).length, 5, '存量未配口令下未认证 /api/health 必须严格收敛 5 字段');
       const proxiedNet = await (await fetch(`http://127.0.0.1:${legPort}/api/network`, { headers: { 'X-Forwarded-For': '192.168.1.88' } })).json();
       assert.equal(proxiedNet.authRequired, true, '/api/network 的 authRequired 必须与 /api/health 一致');
+      const localCfg = await (await fetch(`http://127.0.0.1:${legPort}/api/config`)).json();
+      assert.equal(localCfg.authRequired, true, '存量未配口令下 /api/config 的 authRequired 必须统一为 true');
+      // 确认 README 绝不提供可复制的静态弱口令示例
+      assert.equal(/DESK_CORE_TOKEN=change-me/i.test(fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8')), false);
+      assert.equal(/DESK_CORE_TOKEN=change-me/i.test(fs.readFileSync(path.join(ROOT, 'README_EN.md'), 'utf8')), false);
       // 本机一键启用随机口令闭环
       const enRes = await (await fetch(`http://127.0.0.1:${legPort}/api/auth/enable`, {
         method: 'POST',

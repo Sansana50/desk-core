@@ -22,6 +22,7 @@ function createConfigRoutes(deps) {
     CONFIG_FILE,
     getAppConfig,
     saveConfig,
+    isAuthRequired,
     isExtEnabled,
     isSafeLoopbackBypass,
     guardCustomActionsWrite,
@@ -97,7 +98,8 @@ function createConfigRoutes(deps) {
 
     // 读取/保存 UI 配置
     if (urlPath === '/api/config' && req.method === 'GET') {
-      sendJson(res, 200, { ok: true, ui: appConfig.ui, authRequired: !!expectedTok });
+      const authReq = typeof isAuthRequired === 'function' ? !!isAuthRequired() : !!expectedTok;
+      sendJson(res, 200, { ok: true, ui: appConfig.ui, authRequired: authReq });
       return true;
     }
     if (urlPath === '/api/config' && req.method === 'POST') {

@@ -10,7 +10,7 @@ const { createVoiceRoutes } = require('./voice-routes');
 const { createDataRoutes } = require('./data-routes');
 
 const REQUIRED_CTX_KEYS = [
-  'PORT', 'CONFIG_FILE', 'getAppConfig', 'saveConfig', 'isExtEnabled',
+  'PORT', 'CONFIG_FILE', 'getAppConfig', 'saveConfig', 'isAuthRequired', 'isExtEnabled',
   'isLoopbackIP', 'isSafeLoopbackBypass', 'isLoopbackTokenRequired', 'isRequestAuthorized',
   'validateExternalHttpUrl', 'guardCustomActionsWrite', 'normalizeUiConfig', 'normalizeExtensions',
   'normalizePcNode', 'normalizeAiRouter', 'normalizeTtsConfig', 'sanitizeTtsConfigForPublic',
@@ -37,6 +37,7 @@ function createCoreRouteHandlers(ctx) {
     CONFIG_FILE,
     getAppConfig,
     saveConfig,
+    isAuthRequired,
     isExtEnabled,
     isLoopbackIP,
     isSafeLoopbackBypass,
@@ -110,6 +111,7 @@ function createCoreRouteHandlers(ctx) {
     CONFIG_FILE,
     getAppConfig,
     saveConfig,
+    isAuthRequired,
     isExtEnabled,
     isSafeLoopbackBypass,
     guardCustomActionsWrite,
@@ -143,6 +145,7 @@ function createCoreRouteHandlers(ctx) {
     CONFIG_FILE,
     getAppConfig,
     saveConfig,
+    isAuthRequired,
     isExtEnabled,
     isLoopbackIP,
     isSafeLoopbackBypass,
