@@ -238,13 +238,15 @@ void sendReportBlocking(const SensorReportMsg &msg) {
     }
     int code = http.POST((uint8_t*)json, strlen(json));
     if (code >= 200 && code < 300) {
-      // 有界读取响应体（最多 512 字节），避免大响应或异常流引起 ESP32 堆碎片与 OOM
+      // 有界读取响应体（最多 512 字节），读满 Content-Length 立即退出避免 keep-alive 400ms 空等
       char resp[513];
       size_t rLen = 0;
+      int expectedLen = http.getSize();
       WiFiClient* stream = http.getStreamPtr();
       if (stream != nullptr) {
         unsigned long readStart = millis();
         while ((stream->connected() || stream->available() > 0) && rLen < sizeof(resp) - 1 && (millis() - readStart) < 400) {
+          if (expectedLen >= 0 && rLen >= (size_t)expectedLen) break;
           int avail = stream->available();
           if (avail > 0) {
             size_t toRead = (size_t)avail;

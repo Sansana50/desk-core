@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.0.0-0ea5e9?style=flat-square" alt="Version v2.0.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.0.1-0ea5e9?style=flat-square" alt="Version v2.0.1" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
-  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v2.0.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v2.0.1%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D20-10b981?style=flat-square" alt="Node.js >= 20" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
@@ -63,7 +63,7 @@
 | **本地快车道控制 / 闹钟提醒 / WOL 开机** | 平板端侧 | **完全离线**（WOL 需局域网） | 闹钟、番茄钟、常用控制、定时提醒持久化 |
 | **已同步的共享记忆与健康缓存查询** | 平板端侧 | **可离线读取** | 由 PC 代理定时缓存至平板本地 |
 | **主力大模型对话** | 云端或局域网 PC | **云端需联网** | 支持 OpenCode Go / OpenAI / Anthropic；主机跑 Ollama 时可走局域网本地算力 |
-| **自然神经语音合成 (TTS)** | Edge TTS（默认） / VITS（兜底） | **默认需联网，断网自动回退离线** | 默认使用 Microsoft Edge TTS 非官方接口（存在限流或协议变更风险），随时可在设置中切为纯离线 VITS |
+| **自然神经语音合成 (TTS)** | Edge TTS / OpenAI 兼容 TTS / 离线 VITS | **按所选后端决定（支持断网回退）** | 支持免费 Edge TTS、标准 `/v1/audio/speech`（本地 Kokoro/CosyVoice 或云端热备）及平板离线 VITS |
 
 ---
 
@@ -110,8 +110,8 @@
 
 | 工具名 | 能力说明 |
 | :--- | :--- |
-| `speak` | 通过平板扬声器播报自然神经语音（Edge 24kHz / 离线 VITS 兜底），语音伴侣离线时自动降级为通知卡片 |
-| `ask_user_by_voice` | 平板主动念出问题并开麦等待用户口头回答（端侧 Paraformer 离线转写 + CAM++ 声纹标注），适合离键确认与审批 |
+| `speak` | 通过平板扬声器或 L1 在线浏览器播报自然神经语音（Edge / OpenAI TTS / 离线 VITS / Web Speech 兜底），全离线时自动降级为通知卡片 |
+| `ask_user_by_voice` | 发起语音提问或 `confirm` / `high` 风险审批（支持 L1 浏览器触摸审批、L2 平板口头回复+声纹校验、L3 ESP32 物理旋钮审批与审计日志） |
 | `get_desk_presence` | 读取桌前毫米波在场状态、室内温湿度光照、PC 在线/硬件/在播媒体、在线语音客户端数与可选手环健康摘要 |
 | `notify_card` | 在平板屏幕上弹出高亮通知卡片（支持自动识别验证码） |
 | `wake_pc` | 由 24h 常驻平板发送 Wake-on-LAN 魔术包远程唤醒台式机 |
@@ -160,9 +160,12 @@ cd desk-core
 # 方式 A：直接运行（无需 npm install）
 npm start
 
-# 方式 B：Docker Compose 一键启动（内置命名卷防权限报错，支持 DESK_CORE_PUBLIC_HOST 展示宿主机扫码地址）
-DESK_CORE_PUBLIC_HOST=192.168.1.50 docker compose up -d
+# 方式 B：Docker Compose 一键启动（强烈建议显式设置 DESK_CORE_TOKEN；支持 DESK_CORE_PUBLIC_HOST 展示宿主机扫码地址）
+DESK_CORE_TOKEN=change-me-strong-token DESK_CORE_PUBLIC_HOST=192.168.1.50 docker compose up -d
+# 若未传 DESK_CORE_TOKEN，首次会自动生成随机口令至命名卷，可用 docker exec desk-core cat /app/data/auth-token 查看
 ```
+
+> **Docker 安全提示**：Docker 桥接模式下宿主机请求会经 NAT 映射为容器网桥网关 IP，因此**切勿在 Docker 部署中设置 `DESK_CORE_TOKEN=off`**；如需隔离 ESP32 等低权限外设，可额外配置 `DESK_SENSOR_TOKEN`（仅放行 `POST /api/sensor/report`）。
 
 打开 `http://127.0.0.1:8890/`，跟随首屏「🚀 3 分钟上手向导」即可一键解锁浏览器语音播报、复制 MCP JSON 并试驾具身审批卡片。所有配置保存在本地 `data/core-config.json`（已 `.gitignore`），支持在设置页随时接入 OpenAI 兼容 TTS、云端/本地大模型与可选 PC 算力坞（`Desk Hub`）。
 
@@ -199,7 +202,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 ## 安全与隐私边界
 
 - **局域网白名单**：服务端仅放行回环地址、RFC1918 私有局域网与 Tailscale（`100.64.0.0/10`），请勿暴露到公网。
-- **访问口令与默认拒绝策略**：全新安装时自动生成 24 位随机口令并持久化至 `data/auth-token`（`0600`），存量老配置升级不静默断连，可在设置页点击「🔑 一键启用」或通过环境变量 `DESK_CORE_TOKEN` 指定（显式设为 `off` 可关闭）。除 `/api/health`、`/api/network` 与 `/api/auth/enable` 外，**全部 `/api/*` 读写接口（含通知/验证码、便签、手环健康、提醒、配置、语音合成与 SSE）均受默认拒绝守卫保护**；若口令文件异常不可读或被误删，服务沿用内存缓存或自动进入 Fail-Closed 熔断，绝不静默降级裸奔。本机回环默认免填并带有四重防跨站盲打守卫（回环 `Host` 防 DNS Rebinding、`Sec-Fetch-Site`、`Origin` 与 `Referer` 校验）；局域网扫码页与终端二维码自动以 `#token=...` 内嵌配对口令，扫码后写入本地并立刻清洗地址栏，未认证设备无法读取口令。
+- **访问口令、最小权限隔离与默认拒绝策略**：全新安装时自动生成 24 位随机口令并持久化至 `data/auth-token`（`0600`），存量老配置升级不静默断连，可在设置页点击「🔑 一键启用」或通过环境变量 `DESK_CORE_TOKEN` 指定（显式设为 `off` 可关闭，Docker 桥接模式严禁关闭）。除 `/api/health`、`/api/network` 与 `/api/auth/enable` 外，**全部 `/api/*` 读写接口均受默认拒绝守卫保护**；若口令文件异常不可读或被误删，服务沿用内存缓存或自动进入 Fail-Closed 熔断。若希望将 ESP32 外设与浏览器/语音审批隔离在不同信任域，可设置 `DESK_SENSOR_TOKEN`（仅放行 `POST /api/sensor/report`，无法读取 `/api/status` 或提交审批）；若共用单一 `DESK_CORE_TOKEN`，则所有持该口令的设备处于同一共享口令信任域。本机回环默认免填并带有四重防跨站盲打守卫（`Host`、`Sec-Fetch-Site`、`Origin`、`Referer` 及反代理头校验）；局域网扫码页与终端二维码自动以 `#token=...` 内嵌配对口令并清洗地址栏。
 - **声纹存储与安全边界**：
   - 所有声纹特征档案（`voiceprints.json`）仅保存在平板本机应用私有目录，绝不上传云端；运行配置、API Key、缓存天气与 `public/local-theme.css` 均已加入 `.gitignore`。
   - **重要说明**：CAM++ 声纹识别用于区分家庭成员、过滤外放音频与防止旁人误触发，**不具备防录音回放或防语音合成攻击的密码学安全能力**。请将其视为便利层，而非替代网络口令或设备信任的硬安全凭证。
@@ -209,8 +212,8 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 ## 后续方向
 
 1. **开放兼容而非重造轮子**：推动 `Desk Voice` 语音伴侣支持作为独立外部语音节点（Webhook / MQTT），便于与 `PhoneBox`、Home Assistant 等现有桌面面板配合使用。
-2. **可插拔高质量本地 TTS**：增加自托管或 OpenAI TTS 兼容后端（如 PC 在线时调用本地 Kokoro / CosyVoice），降低对微软非官方 Edge TTS 接口的依赖。
-3. **降低安卓端部署门槛**：探索将前端 WebView 与轻量边缘自治收拢进单 APK，逐步摆脱对 Termux 的重度依赖。
+2. **降低安卓端部署门槛**：探索将前端 WebView 与轻量边缘自治收拢进单 APK，逐步摆脱对 Termux 的重度依赖。
+3. **精细化路由模块化与多设备独立会话**：将 `server.js` 按业务域进一步拆分为独立路由子模块，并在共享口令基础上探索按设备签发的独立审批会话令牌。
 
 ---
 

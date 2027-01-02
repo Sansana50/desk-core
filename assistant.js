@@ -396,6 +396,7 @@ async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, ext
     const r = await fetch(endpoint, {
       method: 'POST',
       signal: c.signal,
+      redirect: 'error',
       headers,
       body: JSON.stringify(reqBody)
     });
@@ -448,6 +449,7 @@ async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag
     const r = await fetch(endpoint, {
       method: 'POST',
       signal: c.signal,
+      redirect: 'error',
       headers,
       body: JSON.stringify({
         model,
@@ -500,6 +502,7 @@ async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, 
     const r = await fetch(endpoint, {
       method: 'POST',
       signal: c.signal,
+      redirect: 'error',
       headers,
       body: JSON.stringify({
         model,
@@ -738,7 +741,7 @@ async function handleVoiceCommand(rawText, ctx) {
     }
   }
 
-  if (!aiRes && aiCfg.provider !== 'cloud-only') {
+  if (!aiRes && aiCfg.provider !== 'cloud-only' && aiCfg.provider !== 'cloud') {
     try {
       aiRes = await callOpenCodeCli(promptObj, aiCfg);
     } catch (e) {
@@ -755,7 +758,9 @@ async function handleVoiceCommand(rawText, ctx) {
   }
 
   if (!aiRes) {
-    const errReply = 'AI 大脑暂时连接失败，请检查网络或中枢配置。';
+    const errReply = (aiCfg.provider === 'cloud' && !hasCloudKey && !hasGoKey)
+      ? '尚未配置云端大模型 API Key，请前往「⚙️ 设置 → 🧩 拓展 → AI 语音助手」填写（本地定时提醒与常用快车道仍可直接离线使用）。'
+      : 'AI 大脑暂时连接失败，请检查网络或中枢配置。';
     ctx.setVoiceState({
       state: 'speaking',
       wakeWord: ctx.wakeWord || '小七小七',

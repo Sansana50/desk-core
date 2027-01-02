@@ -95,5 +95,8 @@ jobs:
           cat /tmp/health.json
           grep -q '"ok":true' /tmp/health.json
           grep -q '"authError":false' /tmp/health.json
+          # 宿主机侧冒烟：未带口令应 401，带口令 /api/status 应 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18890/api/status)" = "401"
+          curl -fsS -H 'X-DeskCore-Token: ci-smoke-token-2026' http://127.0.0.1:18890/api/status | grep -q '"isCore":true'
           curl -fsS http://127.0.0.1:18890/qr | grep -q '192.168.1.50:8890'
           docker exec desk-core-ci npm run doctor

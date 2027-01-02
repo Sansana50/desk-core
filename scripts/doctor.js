@@ -95,7 +95,7 @@ async function runDoctorDiagnostics({
     tokenHeaderName: 'X-DeskCore-Token',
     resolvedToken: authDiag.resolvedToken,
     envVarHint: 'DESK_CORE_TOKEN',
-    startHint: '在 desk-core 目录运行 "npm start"（小米平板 Termux 运行 "sh start-termux.sh"）',
+    startHint: '在 desk-core 目录运行 "npm start"（旧安卓平板 Termux 运行 "sh start-termux.sh"）',
     httpProbe,
     formatLiveDetail: (live, h) =>
       `在线 v${live.version} (${live.latencyMs}ms) · 模式: ${h.mode || 'unknown'} · PC联动: ${h.pcOnline ? '在线' : '离线'} · 语音伴侣: ${Number(h.voiceClients || 0)} 个${live.failClosed ? ' · Fail-Closed 熔断' : ''}`

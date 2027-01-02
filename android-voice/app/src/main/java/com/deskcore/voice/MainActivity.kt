@@ -422,7 +422,10 @@ class MainActivity : AppCompatActivity() {
                 val chosenRate = VoiceWakeService.TTS_RATE_OPTIONS.getOrNull(spTtsRate.selectedItemPosition)?.first
                     ?: VoiceWakeService.DEFAULT_TTS_RATE
                 val editor = sp.edit().putString(VoiceWakeService.KEY_TTS_RATE, chosenRate)
-                if (chosenVoice == "offline") {
+                val prevProvider = sp.getString(VoiceWakeService.KEY_TTS_PROVIDER, VoiceWakeService.DEFAULT_TTS_PROVIDER)
+                if (parent === spTtsRate && prevProvider == "openai") {
+                    // 仅调整语速时保持网页端已配置的 openai TTS，不反向覆盖为 edge
+                } else if (chosenVoice == "offline") {
                     editor.putString(VoiceWakeService.KEY_TTS_PROVIDER, "offline")
                 } else {
                     editor.putString(VoiceWakeService.KEY_TTS_PROVIDER, "edge")

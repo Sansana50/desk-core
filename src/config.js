@@ -145,7 +145,7 @@ function normalizeAiRouter(raw) {
   const validProviders = new Set(['opencode-go', 'opencode', 'cloud', 'cloud-only']);
   const validPolicies = new Set(['tiered', 'strict', 'identify']);
   return {
-    provider: validProviders.has(src.provider) ? src.provider : 'opencode',
+    provider: validProviders.has(src.provider) ? src.provider : 'cloud',
     preferPcCompute: src.preferPcCompute !== false,
     opencodeGoApiKey: String(src.opencodeGoApiKey || '').trim().slice(0, 256),
     opencodeGoModel: String(src.opencodeGoModel || 'deepseek-v4.1-flash').trim().slice(0, 100),
@@ -240,6 +240,7 @@ function saveConfig(filePath, cfg) {
 }
 
 function loadConfig(filePath) {
+  let corruptDetected = false;
   try {
     if (fs.existsSync(filePath)) {
       const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -254,7 +255,16 @@ function loadConfig(filePath) {
         ui: normalizeUiConfig(parsed.ui)
       };
     }
-  } catch (_) {}
+  } catch (err) {
+    corruptDetected = true;
+    try {
+      const bakPath = `${filePath}.corrupt.${Date.now()}.bak`;
+      fs.copyFileSync(filePath, bakPath);
+      console.error(`[DeskConfig] 配置文件解析失败，已先备份至 ${bakPath} 防数据丢失：${err && err.message}`);
+    } catch (_) {
+      console.error(`[DeskConfig] 配置文件解析失败：${err && err.message}`);
+    }
+  }
   const init = {
     weather: { ...DEFAULT_CORE_CONFIG.weather },
     pcNode: { ...DEFAULT_CORE_CONFIG.pcNode },
@@ -265,7 +275,10 @@ function loadConfig(filePath) {
     extensions: normalizeExtensions(DEFAULT_CORE_CONFIG.extensions),
     ui: normalizeUiConfig(DEFAULT_UI_CONFIG)
   };
-  saveConfig(filePath, init);
+  // 仅当配置文件不存在时初始化落盘；若原文件损坏则保留原件与 .corrupt.bak 绝不静默覆盖用户 API Key 与配置
+  if (!corruptDetected) {
+    saveConfig(filePath, init);
+  }
   return init;
 }
 

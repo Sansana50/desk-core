@@ -4,6 +4,22 @@
 
 ---
 
+## [2.0.1] - 2027-01-03
+
+### 终审精细封口：配置防窃取一致性、DNS 解析层 SSRF、外设最小权限与冷启动零堵点
+- **安全与可靠性闭环**：
+  - `POST /api/core/config` 与 `POST /api/tts/config` 统一补齐与 `/api/ai/test` 一致的防密钥外泄与 URL 校验不变量（修改 `pcNode.baseUrl` / `cloudApiBase` / `opencodeGoBaseUrl` / `tts.openaiBaseUrl` 未显式提供新密钥或清除旧密钥时拒绝 `400` + 审计）；
+  - 新增可选低权限外设口令 `DESK_SENSOR_TOKEN`（仅放行 `POST /api/sensor/report`，彻底隔离 ESP32 与状态读取/审批权限）；收紧无口令模式下非回环端获取 `browserNonce`/`voiceNonce` 与高风险审批边界；
+  - `src/voice-bus.js` 严格禁止外部客户端在活跃提问期间或以 `state: 'asking'` 覆写 `ask` 元数据（一律返回 `409 Conflict`）；
+  - `src/security.js`（双仓共享）与 `src/tts-router.js` 统一域名尾点归一化、IPv4-mapped IPv6 解码、`fe80::/10` 链路本地拦截与出站 DNS 解析校验（阻断 `*.nip.io` / `metadata.google.internal.` 绕过），并在 `assistant.js`、Webhook 与 `src/widgets.js` 统一启用 `redirect: 'error'`；
+  - `src/config.js` 的 `loadConfig()` 在配置文件损坏时先备份 `.corrupt.<ts>.bak` 且绝不覆盖原文件，避免误丢已存 API Key；统一 `normalizeAiRouter` 默认值与空云端配置提示。
+- **开箱体验与跨端细节修复**：
+  - 修复新装 `pcNode.enabled: false` 在网页端保存 PC 地址后未自动激活的问题；修复启动终端二维码调用不存在的 `qr.toTerminal` 导致静默空白的问题，并为 Docker 桥接模式补齐口令指引与宿主机 401/200 冒烟验证；
+  - 提升 `.ask-approval-card`（`z-index: 985`）与 `.audio-unlock-banner`（`990`）层级防弹窗遮挡，将 `.qs-banner` 移至顶栏下方防压住底部座舱；清理 `public/app.js` `confirmLock()` 残留演示代码并补齐 URL 宏校验；
+  - 修复 `VoiceWakeService.getTtsProvider()` 与 `MainActivity` 调语速时覆写网页端 `openai` TTS 的问题；优化 ESP32 固件按 `Content-Length` 提前结束读流消除 400ms keep-alive 空等。
+
+---
+
 ## [2.0.0] - 2027-01-03
 
 ### 安全边界彻底封口、跨端契约锁死与 3 分钟开源冷启动体验
@@ -12,7 +28,7 @@
   - 根治启用全局口令后 `knownEnrolledCount` 静默归零漏洞，并在 `enqueueVoiceAsk` 时快照 `voiceprintPolicy` 与 `knownEnrolledCount`；`/api/voice/ask/reply` 补齐 `voice` 拓展开关守卫，`/api/voice/config` 禁止非本机节点改写 `knownEnrolledCount`；
   - `/api/voice/state` 与 `demo-voice` 在存在活跃审批时返回 `409 Conflict` 保护状态机不被客户端冲回 `idle`，Android `VoiceWakeService` 移除答复后盲发 `idle` 并将 `splitSentencesForTts` / `cosineSimilarity` 统一收拢至 `DeskVoiceProtocol`；
   - `/api/ai/test` 拦截自定义 BaseURL 窃取已存明文 API Key（返回 `400` + 审计落盘）及云元数据/本机回环 SSRF；`tts-router.js` 封锁 3xx 跳转、强制 `audio/*` 与 8MB 流式上限、拦截 IPv4-mapped IPv6 元数据及 `selfPort` 自递归，`/api/tts/synthesize` 下发 `X-Content-Type-Options: nosniff`；
-  - 根除 `public/app.js`（同步双仓 `desk-hub`）、`public/core-addon.js` 与双仓 `/qr` 页面的全部内联 `onclick` 与未转义 DOM XSS 风险。
+  - 根除 `public/app.js`（同步双仓 `desk-hub`）、`public/core-addon.js` 与双仓 `/qr` 页面的全部动态插值内联 `onclick` DOM XSS 风险。
 - **开源 3 分钟冷启动体验与端到端 CI 验证**：
   - 新增非阻塞 3 步新手上手向导（一键解锁浏览器语音 → 复制当前域名 MCP JSON → 试驾真实审批卡）、浏览器 Autoplay 拦截轻量解锁条 + Web Speech API 离线回退朗读，以及设置页 OpenAI 兼容 TTS 完整配置表单（Android 端同步保留 `openai` 选项）；
   - 全新安装默认关闭未配置 PC 节点 (`pcNode.enabled: false`) 与 `cloud` AI 默认路由，`doctor.js` 对齐 Node `>= 20` 并将未启用 PC 联动判定为 `PASS (可选)`；

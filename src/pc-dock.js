@@ -210,20 +210,24 @@ function createPcDockController({
         labelZh = '主机算力已挂载';
         labelEn = 'PC Docked';
       }
-    } else if (goConfigured && ai.provider !== 'cloud-only') {
+    } else if (goConfigured && ai.provider !== 'cloud-only' && ai.provider !== 'cloud') {
       activeRoute = 'opencode-go';
       const shortGo = (ai.opencodeGoModel || 'deepseek-v4.1-flash').split('/').pop();
       labelZh = `Go · ${shortGo}`;
       labelEn = `Go · ${shortGo}`;
-    } else if (ai.provider !== 'cloud-only') {
-      activeRoute = 'opencode';
-      const shortOc = (ai.opencodeModel || 'opencode').split('/').pop();
-      labelZh = `OpenCode · ${shortOc}`;
-      labelEn = `OpenCode · ${shortOc}`;
     } else if (cloudConfigured) {
       activeRoute = 'cloud';
       labelZh = ai.cloudModel ? `云端 · ${ai.cloudModel}` : '云端 AI 待命';
       labelEn = ai.cloudModel ? `Cloud · ${ai.cloudModel}` : 'Cloud AI Ready';
+    } else if (ai.provider === 'opencode') {
+      activeRoute = 'opencode';
+      const shortOc = (ai.opencodeModel || 'opencode').split('/').pop();
+      labelZh = `OpenCode · ${shortOc}`;
+      labelEn = `OpenCode · ${shortOc}`;
+    } else if (ai.provider === 'cloud' || ai.provider === 'cloud-only') {
+      activeRoute = 'edge-only';
+      labelZh = '云端 AI 待配置';
+      labelEn = 'Cloud AI Setup';
     } else {
       activeRoute = 'edge-only';
       labelZh = '独立自治中';

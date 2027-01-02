@@ -754,7 +754,7 @@ body.immersive-mode .voice-hud {
   border: 1.5px solid rgba(251, 191, 36, 0.58);
   border-radius: 1rem;
   padding: 0.95rem 1.05rem 1.1rem;
-  z-index: 120;
+  z-index: 985;
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.18s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
@@ -921,14 +921,15 @@ body.immersive-mode .voice-hud {
 /* ==================== 3 分钟新用户上手向导 & 浏览器音频解锁胶囊（零 blur） ==================== */
 .qs-banner {
   position: fixed;
-  left: 1rem;
-  bottom: 1rem;
+  left: 50%;
+  top: 3.9rem;
+  transform: translateX(-50%);
   z-index: 95;
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
   max-width: calc(100vw - 2rem);
-  padding: 0.5rem 0.72rem;
+  padding: 0.45rem 0.72rem;
   border-radius: 999px;
   font-size: 0.76rem;
   color: #e2e8f0;
@@ -940,7 +941,7 @@ body.immersive-mode .voice-hud {
   left: 50%;
   top: 4.1rem;
   transform: translateX(-50%);
-  z-index: 125;
+  z-index: 990;
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;

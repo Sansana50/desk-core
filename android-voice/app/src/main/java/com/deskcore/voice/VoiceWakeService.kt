@@ -549,7 +549,10 @@ class VoiceWakeService : Service() {
 
     private fun getTtsProvider(): String {
         val v = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_TTS_PROVIDER, DEFAULT_TTS_PROVIDER)
-        return if (v == "offline") "offline" else "edge"
+        return when (v) {
+            "offline", "openai" -> v
+            else -> "edge"
+        }
     }
 
     private fun getTtsVoice(): String {
@@ -563,7 +566,10 @@ class VoiceWakeService : Service() {
     }
 
     private fun getTtsLabelShort(): String {
-        if (getTtsProvider() == "offline") return "离线 VITS"
+        when (getTtsProvider()) {
+            "offline" -> return "离线 VITS"
+            "openai" -> return "OpenAI TTS"
+        }
         val v = getTtsVoice()
         return TTS_VOICE_OPTIONS.firstOrNull { it.first == v }?.second?.substringBefore("（")?.trim() ?: v
     }

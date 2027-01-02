@@ -9,24 +9,15 @@
 
 'use strict';
 
+const dns = require('dns');
+const net = require('net');
+const { normalizeUrlHostname, isBlockedMetadataOrLinkLocalHost } = require('./security');
+
 const ALLOWED_AUDIO_CT_RE = /^audio\/(mpeg|mp3|wav|x-wav|ogg|opus|aac|flac|webm)$/i;
 const DEFAULT_MAX_AUDIO_BYTES = 8 * 1024 * 1024; // 8 MB 上限
 
-function normalizeHostname(rawHost) {
-  let h = String(rawHost || '').trim().toLowerCase();
-  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
-  const dotted = h.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-  if (dotted) return dotted[1];
-  const hex = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (hex) {
-    const hi = parseInt(hex[1], 16);
-    const lo = parseInt(hex[2], 16);
-    return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
-  }
-  return h;
-}
-
-function isLoopbackHost(host) {
+function isLoopbackHost(rawHost) {
+  const host = normalizeUrlHostname(rawHost);
   return host === 'localhost'
     || host === '127.0.0.1'
     || host === '::1'
@@ -45,23 +36,47 @@ function isSafeTtsEndpointUrl(rawUrl, { selfPort = 0 } = {}) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return { ok: false, reason: 'unsupported_protocol', msg: '仅支持 http/https 协议' };
   }
-  const host = normalizeHostname(parsed.hostname);
-  const aliyunMeta = [100, 100, 100, 200].join('.');
-  const isBlockedMeta = host === '0.0.0.0'
-    || host === '::'
-    || host === 'metadata.google.internal'
-    || host === 'metadata'
-    || host === aliyunMeta
-    || host.startsWith('169.254.')
-    || host.startsWith('fe80:');
-  if (isBlockedMeta) {
+  const host = normalizeUrlHostname(parsed.hostname);
+  if (isBlockedMetadataOrLinkLocalHost(host)) {
     return { ok: false, reason: 'blocked_metadata_host', msg: '安全限制：禁止访问云元数据或链路本地保留地址' };
   }
   const effPort = parsed.port ? parseInt(parsed.port, 10) : (parsed.protocol === 'https:' ? 443 : 80);
   if (selfPort > 0 && effPort === Number(selfPort) && isLoopbackHost(host)) {
     return { ok: false, reason: 'blocked_self_recursion', msg: '安全限制：禁止回调中枢自身端口造成递归' };
   }
-  return { ok: true, url: parsed.toString().replace(/\/+$/, '') };
+  return { ok: true, url: parsed.toString().replace(/\/+$/, ''), host, port: effPort };
+}
+
+/**
+ * 出站 DNS 解析二次校验：阻断类似 169.254.169.254.nip.io / 恶意 DNS 指向元数据、链路本地或本机自端口
+ */
+async function verifyResolvedEndpointDns(rawUrl, { selfPort = 0, lookupFn = null } = {}) {
+  const staticCheck = isSafeTtsEndpointUrl(rawUrl, { selfPort });
+  if (!staticCheck.ok) return staticCheck;
+  const host = staticCheck.host;
+  if (!host || net.isIP(host) !== 0) {
+    return staticCheck;
+  }
+  const doLookup = typeof lookupFn === 'function'
+    ? lookupFn
+    : (h) => dns.promises.lookup(h, { all: true });
+  try {
+    const records = await doLookup(host);
+    const list = Array.isArray(records) ? records : (records ? [records] : []);
+    for (const rec of list) {
+      const addr = normalizeUrlHostname(typeof rec === 'string' ? rec : (rec && rec.address));
+      if (!addr) continue;
+      if (isBlockedMetadataOrLinkLocalHost(addr)) {
+        return { ok: false, reason: 'blocked_dns_metadata', msg: `安全限制：域名 ${host} 解析到受限元数据/链路本地地址 (${addr})` };
+      }
+      if (selfPort > 0 && staticCheck.port === Number(selfPort) && isLoopbackHost(addr)) {
+        return { ok: false, reason: 'blocked_dns_self_recursion', msg: `安全限制：域名 ${host} 解析到本机回环并指向自身端口` };
+      }
+    }
+    return staticCheck;
+  } catch (_) {
+    return staticCheck;
+  }
 }
 
 function buildOpenAiSpeechUrl(baseUrl) {
@@ -115,9 +130,12 @@ async function synthesizeOpenAiCompatibleTts(text, {
   timeoutMs = 10000,
   selfPort = 0,
   maxBytes = DEFAULT_MAX_AUDIO_BYTES,
-  fetchImpl = fetch
+  fetchImpl = fetch,
+  lookupFn = null
 } = {}) {
-  const check = isSafeTtsEndpointUrl(baseUrl, { selfPort });
+  const check = (fetchImpl !== fetch && !lookupFn)
+    ? isSafeTtsEndpointUrl(baseUrl, { selfPort })
+    : await verifyResolvedEndpointDns(baseUrl, { selfPort, lookupFn });
   if (!check.ok) {
     throw new Error(`Invalid OpenAI TTS endpoint (${check.reason})`);
   }
@@ -239,6 +257,7 @@ module.exports = {
   ALLOWED_AUDIO_CT_RE,
   DEFAULT_MAX_AUDIO_BYTES,
   isSafeTtsEndpointUrl,
+  verifyResolvedEndpointDns,
   buildOpenAiSpeechUrl,
   parseEdgeRateToSpeed,
   synthesizeOpenAiCompatibleTts,

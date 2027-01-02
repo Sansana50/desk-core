@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.0.0-0ea5e9?style=flat-square" alt="Version v2.0.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.0.1-0ea5e9?style=flat-square" alt="Version v2.0.1" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
-  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v2.0.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v2.0.1%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D20-10b981?style=flat-square" alt="Node.js >= 20" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
@@ -63,7 +63,7 @@
 | **Fast-Track Local Commands / Alarms / WOL** | On-device (tablet) | **100% Offline** (LAN for WOL) | Persistent reminders, Pomodoro, local actions |
 | **Synced Life Memory & Health Cache Reads** | On-device (tablet) | **Readable Offline** | Periodically cached locally from PC agent |
 | **Primary LLM Reasoning** | Cloud or LAN PC | **Cloud requires internet** | Supports OpenCode Go / OpenAI / Anthropic; optional LAN Ollama when PC is awake |
-| **Neural TTS** | Edge TTS (default) / VITS (fallback) | **Default online; offline fallback** | Default uses the unofficial Microsoft Edge TTS endpoint (subject to rate limits/changes); switchable to fully offline VITS anytime |
+| **Neural TTS** | Edge TTS / OpenAI-Compatible TTS / Offline VITS | **Configurable (with fallback)** | Supports free Edge TTS, standard `/v1/audio/speech` (local Kokoro/CosyVoice or cloud fallback), and on-device offline VITS |
 
 ---
 
@@ -102,8 +102,8 @@ Includes a zero-dependency stdio **Model Context Protocol (MCP)** server that ex
 
 | Tool | Purpose |
 | :--- | :--- |
-| `speak` | Speak aloud on the tablet speaker via 24 kHz Edge Neural TTS (offline VITS fallback); falls back to a notification card if `Desk Voice` is offline |
-| `ask_user_by_voice` | Ask a question aloud and capture the user's spoken reply via on-device Paraformer ASR + CAM++ speaker metadata |
+| `speak` | Speak aloud on the tablet speaker or L1 browser cockpit via Edge / OpenAI-compatible TTS / offline VITS (with Web Speech & notification fallback) |
+| `ask_user_by_voice` | Ask an open question or request `confirm` / `high`-risk approval via L1 browser touch cockpit, L2 on-device voice + speaker verification, or L3 ESP32 rotary knob |
 | `get_desk_presence` | Read mmWave desk presence, room climate/lux, PC dock status/media, connected voice client count, tablet RAM, and optional Xiaomi Band summary |
 | `notify_card` | Display a highlight notification card on the tablet screen (with automatic OTP detection) |
 | `wake_pc` | Broadcast a Wake-on-LAN magic packet from the 24/7 tablet to wake the desk PC |
@@ -148,8 +148,9 @@ git clone https://github.com/Sansana50/desk-core.git
 cd desk-core
 # Either run directly with Node.js >= 20:
 npm start
-# Or start with Docker Compose (named volume avoids EACCES; set DESK_CORE_PUBLIC_HOST for LAN QR pairing):
-DESK_CORE_PUBLIC_HOST=192.168.1.50 docker compose up -d
+# Or start with Docker Compose (set DESK_CORE_TOKEN explicitly in bridge mode; never use off in Docker):
+DESK_CORE_TOKEN=change-me-strong-token DESK_CORE_PUBLIC_HOST=192.168.1.50 docker compose up -d
+# If DESK_CORE_TOKEN is omitted, inspect the auto-generated token via: docker exec desk-core cat /app/data/auth-token
 ```
 
 Open `http://127.0.0.1:8890/` and follow the built-in 3-step Quickstart Wizard to unlock browser TTS, copy your MCP JSON, and test a live approval card in under 3 minutes. All settings persist locally in gitignored `data/core-config.json`.
@@ -185,7 +186,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 ## Security & Privacy Boundaries
 
 - **Network allowlist**: Only permits loopback, RFC1918 private LANs, and Tailscale (`100.64.0.0/10`). Do not expose directly to the public internet.
-- **Token auth & QR pairing**: Fresh installs automatically generate and persist a random 24-char token to `data/auth-token` (`0600`). Existing configs migrate safely without silent lockouts and expose a one-click enable button in Settings (or set `DESK_CORE_TOKEN` explicitly; `off` disables). Loopback requests are exempt with four-layer CSRF/DNS-rebinding guards (`Host`, `Sec-Fetch-Site`, `Origin`, `Referer`). Authenticated `/qr` pages and terminal QR codes embed `#token=...` automatically and strip it from the URL after pairing; unauthenticated LAN clients never receive tokens.
+- **Default-deny token auth, Fail-Closed & scoped sensor isolation**: Fresh installs automatically generate and persist a random 24-char token to `data/auth-token` (`0600`). Except `/api/health`, `/api/network`, and `/api/auth/enable`, **every `/api/*` endpoint enforces default-deny auth**; if `data/auth-token` becomes unreadable or corrupted, the server keeps its in-memory cached token or enters Fail-Closed `503` mode rather than silently falling back to unauthenticated access. In Docker bridge mode, always keep token auth enabled (never set `DESK_CORE_TOKEN=off`). To isolate ESP32 peripherals from browser/voice approvals, configure a dedicated `DESK_SENSOR_TOKEN` (scoped strictly to `POST /api/sensor/report`); devices sharing a single `DESK_CORE_TOKEN` share that trust domain. Loopback requests are exempt with CSRF/DNS-rebinding and proxy-header guards (`Host`, `Sec-Fetch-Site`, `Origin`, `Referer`, `X-Forwarded-For`). Authenticated `/qr` pages embed `#token=...` automatically and strip it after pairing.
 - **Voiceprint storage & threat model**:
   - Voiceprint feature profiles (`voiceprints.json`) remain strictly on-device in private app storage and are never uploaded; runtime configs, API keys, cached weather, and `public/local-theme.css` are gitignored.
   - **Important**: CAM++ speaker recognition is designed to filter background audio and distinguish household speakers for convenience. It is **not cryptographically resistant to replay or voice-cloning attacks** and should not replace network token authentication.
@@ -195,8 +196,8 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 ## Roadmap
 
 1. **Interoperability over duplication**: Allow `Desk Voice` to act as a standalone voice endpoint (Webhook / MQTT) usable alongside dashboards such as `PhoneBox` or Home Assistant.
-2. **Pluggable self-hosted TTS**: Add OpenAI-TTS-compatible / LAN local backends (e.g., Kokoro / CosyVoice on an awake PC) to remove single-point reliance on unofficial Edge TTS.
-3. **Lower Android install friction**: Consolidate the web shell and lightweight edge runtime into a single APK to reduce reliance on Termux.
+2. **Lower Android install friction**: Consolidate the web shell and lightweight edge runtime into a single APK to reduce reliance on Termux.
+3. **Modular route layout & per-device approval sessions**: Split `server.js` into domain route modules and explore per-device session tokens beyond shared LAN tokens.
 
 ---
 

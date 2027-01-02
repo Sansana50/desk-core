@@ -67,10 +67,10 @@ const { createMiHealthStore } = require('./src/mi-health');
 const { readEdgeMemory } = require('./src/edge-telemetry');
 const { createAuditLogStore } = require('./src/audit-log');
 const { createVoiceBus } = require('./src/voice-bus');
-const { synthesizeWithFallback, isSafeTtsEndpointUrl } = require('./src/tts-router');
+const { synthesizeWithFallback, isSafeTtsEndpointUrl, verifyResolvedEndpointDns } = require('./src/tts-router');
 const { sanitizeSpeakerByOrigin } = require('./src/ai/actions');
 
-const CORE_VERSION = '2.0.0';
+const CORE_VERSION = '2.0.1';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const PUBLIC_PREFIX = PUBLIC_DIR + path.sep;
@@ -924,8 +924,8 @@ async function executeCoreWebhook(urlStr, method = 'POST', rawBody = '') {
   const t = setTimeout(() => c.abort(), 5000);
   try {
     const effMethod = String(method || 'POST').toUpperCase() === 'GET' ? 'GET' : 'POST';
-    const headers = { 'User-Agent': 'DeskCore/1.4' };
-    const opts = { method: effMethod, signal: c.signal, headers };
+    const headers = { 'User-Agent': 'DeskCore/2.0' };
+    const opts = { method: effMethod, signal: c.signal, redirect: 'error', headers };
     if (effMethod === 'POST') {
       if (rawBody) {
         opts.body = rawBody;
@@ -1073,7 +1073,11 @@ function createDeskCoreServer() {
     }
 
     // 声明式默认拒绝守卫：除显式白名单 CORE_PUBLIC_API_ROUTES 外，全部 /api/*（含所有敏感 GET 读接口）默认校验口令
+    // 可选 DESK_SENSOR_TOKEN 仅限低权限外设上报 POST /api/sensor/report，无法读取 /api/status 或审批接口
     const routeKey = `${req.method} ${urlPath}`;
+    const sensorTok = String(process.env.DESK_SENSOR_TOKEN || '').trim();
+    const isScopedSensorReq = routeKey === 'POST /api/sensor/report' && !!sensorTok
+      && isRequestAuthorized(req, parsedUrl, sensorTok, { remoteIp, allowLoopbackBypass: false, failClosed: false });
     if (urlPath.startsWith('/api/') && !CORE_PUBLIC_API_ROUTES.has(routeKey)) {
       if (authSt.failClosed) {
         return sendJson(res, 503, {
@@ -1083,7 +1087,7 @@ function createDeskCoreServer() {
           msg: '访问口令文件异常不可读，服务已进入 Fail-Closed 保护模式，请检查 data/auth-token'
         });
       }
-      if (!isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt)) {
+      if (!isScopedSensorReq && !isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt)) {
         return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效，请配置 DESK_CORE_TOKEN' });
       }
     }
@@ -1091,7 +1095,9 @@ function createDeskCoreServer() {
     if (urlPath === '/api/status' && req.method === 'GET') {
       const ua = String((req.headers && req.headers['user-agent']) || '');
       if (/Mozilla|Chrome|Safari|WebKit/i.test(ua)) voiceBus.markUiSeen();
-      return sendJson(res, 200, buildUnifiedStatus({ includeBrowserNonce: true }));
+      const hasForwardHdr = !!(req.headers && (req.headers['x-forwarded-for'] || req.headers.forwarded));
+      const canGetBrowserNonce = !!expectedTok || (!hasForwardHdr && isSafeLoopbackBypass(req, remoteIp));
+      return sendJson(res, 200, buildUnifiedStatus({ includeBrowserNonce: canGetBrowserNonce }));
     }
 
     if (urlPath === '/api/widgets' && req.method === 'GET') {
@@ -1159,30 +1165,82 @@ function createDeskCoreServer() {
     if (urlPath === '/api/core/config' && req.method === 'POST') {
       const body = await readBody(req, res, { maxBytes: 128 * 1024 });
       if (!body) return;
+      const normUrl = (u) => String(u || '').trim().replace(/\/+$/, '');
       if (body.pcNode) {
         const mergedPc = { ...appConfig.pcNode, ...body.pcNode };
+        const hasExplicitPcTok = !!(body.pcNode.token && body.pcNode.token !== '******');
+        const nextBaseNorm = normUrl(mergedPc.baseUrl);
+        const prevBaseNorm = normUrl(appConfig.pcNode.baseUrl);
+        // 统一不变量：修改 PC 地址且未显式提交/清空口令时禁止把已存 PC 口令带往新地址
+        if (nextBaseNorm && prevBaseNorm && nextBaseNorm !== prevBaseNorm && !hasExplicitPcTok && !body.pcNode.clearToken && appConfig.pcNode.token) {
+          auditLog.append({ type: 'config_key_exfil_blocked', field: 'pcNode.baseUrl', reason: 'custom_base_requires_explicit_key' });
+          return sendJson(res, 400, { ok: false, reason: 'custom_base_requires_explicit_key', msg: '修改主力机地址时，请重新填写或先清除已保存的主力机访问口令' });
+        }
+        if (nextBaseNorm) {
+          const chkPc = isSafeTtsEndpointUrl(nextBaseNorm, { selfPort: PORT });
+          if (!chkPc.ok) return sendJson(res, 400, { ok: false, reason: 'invalid_base_url', msg: '主力机地址校验失败：' + chkPc.msg });
+        }
         if (body.pcNode.clearToken) {
           mergedPc.token = '';
-        } else if (!body.pcNode.token || body.pcNode.token === '******') {
+        } else if (!hasExplicitPcTok) {
           mergedPc.token = appConfig.pcNode.token;
+        }
+        // 新装默认 pcNode.enabled=false，用户通过 Web UI 填好地址后自动激活启用（清空地址则自动关闭）
+        if (body.pcNode.baseUrl !== undefined && body.pcNode.enabled === undefined) {
+          mergedPc.enabled = !!nextBaseNorm;
         }
         appConfig.pcNode = normalizePcNode(mergedPc);
       }
       if (body.aiRouter) {
         const mergedAi = { ...appConfig.aiRouter, ...body.aiRouter };
+        const hasExplicitGoKey = !!(body.aiRouter.opencodeGoApiKey && body.aiRouter.opencodeGoApiKey !== '******');
+        const hasExplicitCloudKey = !!(body.aiRouter.cloudApiKey && body.aiRouter.cloudApiKey !== '******');
+        const goBaseChanged = body.aiRouter.opencodeGoBaseUrl !== undefined && normUrl(mergedAi.opencodeGoBaseUrl) !== normUrl(appConfig.aiRouter.opencodeGoBaseUrl);
+        const cloudBaseChanged = body.aiRouter.cloudApiBase !== undefined && normUrl(mergedAi.cloudApiBase) !== normUrl(appConfig.aiRouter.cloudApiBase);
+        if (mergedAi.opencodeGoBaseUrl) {
+          const chk = isSafeTtsEndpointUrl(mergedAi.opencodeGoBaseUrl, { selfPort: PORT });
+          if (!chk.ok) return sendJson(res, 400, { ok: false, reason: 'invalid_base_url', msg: 'OpenCode Go Base URL 校验失败：' + chk.msg });
+        }
+        if (mergedAi.cloudApiBase) {
+          const chk = isSafeTtsEndpointUrl(mergedAi.cloudApiBase, { selfPort: PORT });
+          if (!chk.ok) return sendJson(res, 400, { ok: false, reason: 'invalid_base_url', msg: 'Cloud API Base URL 校验失败：' + chk.msg });
+        }
+        if (mergedAi.opencodeServerUrl) {
+          const chk = isSafeTtsEndpointUrl(mergedAi.opencodeServerUrl, { selfPort: PORT });
+          if (!chk.ok) return sendJson(res, 400, { ok: false, reason: 'invalid_base_url', msg: 'OpenCode Server URL 校验失败：' + chk.msg });
+        }
+        if (goBaseChanged && !hasExplicitGoKey && !body.aiRouter.clearOpencodeGoKey && appConfig.aiRouter.opencodeGoApiKey) {
+          auditLog.append({ type: 'config_key_exfil_blocked', field: 'aiRouter.opencodeGoBaseUrl', reason: 'custom_base_requires_explicit_key' });
+          return sendJson(res, 400, { ok: false, reason: 'custom_base_requires_explicit_key', msg: '修改 OpenCode Go 地址时，请显式填写新密钥或先清除旧密钥' });
+        }
+        if (cloudBaseChanged && !hasExplicitCloudKey && !body.aiRouter.clearCloudKey && appConfig.aiRouter.cloudApiKey) {
+          auditLog.append({ type: 'config_key_exfil_blocked', field: 'aiRouter.cloudApiBase', reason: 'custom_base_requires_explicit_key' });
+          return sendJson(res, 400, { ok: false, reason: 'custom_base_requires_explicit_key', msg: '修改 Cloud API 地址时，请显式填写新密钥或先清除旧密钥' });
+        }
         if (body.aiRouter.clearOpencodeGoKey) {
           mergedAi.opencodeGoApiKey = '';
-        } else if (!body.aiRouter.opencodeGoApiKey || body.aiRouter.opencodeGoApiKey === '******') {
+        } else if (!hasExplicitGoKey) {
           mergedAi.opencodeGoApiKey = appConfig.aiRouter.opencodeGoApiKey;
         }
         if (body.aiRouter.clearCloudKey) {
           mergedAi.cloudApiKey = '';
-        } else if (!body.aiRouter.cloudApiKey || body.aiRouter.cloudApiKey === '******') {
+        } else if (!hasExplicitCloudKey) {
           mergedAi.cloudApiKey = appConfig.aiRouter.cloudApiKey;
         }
         appConfig.aiRouter = normalizeAiRouter(mergedAi);
       }
       if (body.tts) {
+        const nextTtsBase = body.tts.openaiBaseUrl !== undefined ? normUrl(body.tts.openaiBaseUrl) : normUrl(appConfig.tts.openaiBaseUrl);
+        const prevTtsBase = normUrl(appConfig.tts.openaiBaseUrl);
+        const hasExplicitTtsKey = !!(body.tts.openaiApiKey && body.tts.openaiApiKey !== '******');
+        if (nextTtsBase) {
+          const chkTts = isSafeTtsEndpointUrl(nextTtsBase, { selfPort: PORT });
+          if (!chkTts.ok) return sendJson(res, 400, { ok: false, reason: 'invalid_base_url', msg: 'OpenAI TTS Base URL 校验失败：' + chkTts.msg });
+        }
+        if (body.tts.openaiBaseUrl !== undefined && nextTtsBase !== prevTtsBase && !hasExplicitTtsKey && !body.tts.clearOpenaiApiKey && appConfig.tts.openaiApiKey) {
+          auditLog.append({ type: 'config_key_exfil_blocked', field: 'tts.openaiBaseUrl', reason: 'custom_base_requires_explicit_key' });
+          return sendJson(res, 400, { ok: false, reason: 'custom_base_requires_explicit_key', msg: '修改 OpenAI TTS 地址时，请显式填写新密钥或先清除旧密钥' });
+        }
         appConfig.tts = normalizeTtsConfig(body.tts, appConfig.tts);
       }
       if (body.voice) {
@@ -1361,7 +1419,20 @@ function createDeskCoreServer() {
     if (urlPath === '/api/tts/config' && req.method === 'POST') {
       const body = await readBody(req, res);
       if (!body) return;
-      appConfig.tts = normalizeTtsConfig(body.tts || body, appConfig.tts);
+      const incomingTts = body.tts || body;
+      const normUrl = (u) => String(u || '').trim().replace(/\/+$/, '');
+      const nextTtsBase = incomingTts.openaiBaseUrl !== undefined ? normUrl(incomingTts.openaiBaseUrl) : normUrl(appConfig.tts.openaiBaseUrl);
+      const prevTtsBase = normUrl(appConfig.tts.openaiBaseUrl);
+      const hasExplicitTtsKey = !!(incomingTts.openaiApiKey && incomingTts.openaiApiKey !== '******');
+      if (nextTtsBase) {
+        const chkTts = isSafeTtsEndpointUrl(nextTtsBase, { selfPort: PORT });
+        if (!chkTts.ok) return sendJson(res, 400, { ok: false, reason: 'invalid_base_url', msg: 'OpenAI TTS Base URL 校验失败：' + chkTts.msg });
+      }
+      if (incomingTts.openaiBaseUrl !== undefined && nextTtsBase !== prevTtsBase && !hasExplicitTtsKey && !incomingTts.clearOpenaiApiKey && appConfig.tts.openaiApiKey) {
+        auditLog.append({ type: 'config_key_exfil_blocked', field: 'tts.openaiBaseUrl', reason: 'custom_base_requires_explicit_key' });
+        return sendJson(res, 400, { ok: false, reason: 'custom_base_requires_explicit_key', msg: '修改 OpenAI TTS 地址时，请显式填写新密钥或先清除旧密钥' });
+      }
+      appConfig.tts = normalizeTtsConfig(incomingTts, appConfig.tts);
       saveConfig(CONFIG_FILE, appConfig);
       return sendJson(res, 200, { ok: true, tts: sanitizeTtsConfigForPublic(appConfig.tts), msg: '语音音色配置已保存并同步' });
     }
@@ -1471,7 +1542,10 @@ function createDeskCoreServer() {
     // AI 语音助手毫秒级 SSE 实时状态流（分角色配额保护、支持 sinceCmd 重放与完整异常清理）
     if (urlPath === '/api/voice/stream' && req.method === 'GET') {
       const roleRaw = String(parsedUrl.searchParams.get('role') || 'other').trim().toLowerCase();
-      const role = (roleRaw === 'ui' || roleRaw === 'voice') ? roleRaw : 'other';
+      const hasForwardHdr = !!(req.headers && (req.headers['x-forwarded-for'] || req.headers.forwarded));
+      const isLocalSse = !hasForwardHdr && isSafeLoopbackBypass(req, remoteIp);
+      // 无全局口令模式下，非本机局域网客户端禁止自报 ui/voice 角色窃取一次性能力令牌
+      const role = ((roleRaw === 'ui' || roleRaw === 'voice') && (!!expectedTok || isLocalSse)) ? roleRaw : 'other';
       if (!voiceBus.canAcceptSse(role)) {
         res.setHeader('Retry-After', '5');
         return sendJson(res, 503, { ok: false, msg: '实时语音事件流连接数已达上限，请稍后重试' });
@@ -1696,9 +1770,11 @@ function createDeskCoreServer() {
       const answered = body.answered === true && (text.length > 0 || (inputMethod === 'browser' && hasApprovedFlag));
       const reason = String(body.reason || (inputMethod === 'browser' ? (body.approved === false ? 'browser_reject' : 'browser_reply') : (answered ? 'ok' : 'empty'))).trim().slice(0, 32);
 
-      // P0-1b 根治：浏览器审批通道必须校验一次性绑定当前 askId 的 browserNonce，禁止 ESP32 等局域网节点伪造 browser 跳过声纹
+      // 浏览器审批通道校验：必须通过绑定当前 askId 的 browserNonce；且无全局口令模式下高风险操作仅限本机回环浏览器
       if (activeEntry && inputMethod === 'browser') {
-        if (!voiceBus.verifyBrowserAskNonce(askId, body.browserNonce)) {
+        const hasForwardHdrB = !!(req.headers && (req.headers['x-forwarded-for'] || req.headers.forwarded));
+        const isLocalBrowser = !hasForwardHdrB && isSafeLoopbackBypass(req, remoteIp);
+        if (!voiceBus.verifyBrowserAskNonce(askId, body.browserNonce) || (!expectedTok && activeEntry.riskLevel === 'high' && !isLocalBrowser)) {
           auditLog.append({
             type: 'voice_ask_nonce_blocked',
             askId,
@@ -1712,7 +1788,7 @@ function createDeskCoreServer() {
             askId,
             settled: false,
             reason: 'invalid_browser_nonce',
-            msg: '浏览器审批凭证无效或已过期，请刷新桌面界面后重试'
+            msg: '浏览器审批凭证无效或无口令模式下禁止非本机高风险审批'
           });
         }
       }
@@ -1724,7 +1800,7 @@ function createDeskCoreServer() {
         const hasForwardHdr = !!(req.headers && (req.headers['x-forwarded-for'] || req.headers.forwarded));
         const isLocalVoice = !hasForwardHdr && isSafeLoopbackBypass(req, remoteIp);
         const hasValidVoiceNonce = voiceBus.verifyVoiceAskNonce(askId, body.voiceNonce);
-        // P0-1c 根治：无论是否开启全局口令，本机回环的 Desk Voice APK 均可同步真实声纹库容量
+        // 无论是否开启全局口令，本机回环的 Desk Voice APK 均可同步真实声纹库容量
         if (isLocalVoice && body.speaker && Number.isInteger(Number(body.speaker.enrolledCount))) {
           const nextCnt = Math.max(0, Math.min(50, parseInt(body.speaker.enrolledCount, 10) || 0));
           if (nextCnt !== appConfig.voice.knownEnrolledCount) {
@@ -1735,9 +1811,9 @@ function createDeskCoreServer() {
         const snap = (activeEntry && activeEntry.securitySnapshot) || {};
         const vpPolicy = snap.voiceprintPolicy || normalizeAiRouter(appConfig.aiRouter).voiceprintPolicy;
         const snapEnrolled = Math.max(Number(snap.knownEnrolledCount) || 0, normalizeVoicePrefs(appConfig.voice).knownEnrolledCount);
-        // 语音通道来源可信校验：本机回环（且若携带 voiceNonce 则须校验通过）或局域网有效 role=voice 能力令牌
+        // 语音通道来源可信校验：本机回环（且若携带 voiceNonce 则须匹配）或「已开启全局口令 + 有效 voiceNonce」
         const voiceNonceMismatch = body.voiceNonce !== undefined && String(body.voiceNonce || '').trim() !== '' && !hasValidVoiceNonce;
-        const isTrustedVoiceOrigin = !voiceNonceMismatch && (isLocalVoice || hasValidVoiceNonce);
+        const isTrustedVoiceOrigin = !voiceNonceMismatch && (isLocalVoice || (!!expectedTok && hasValidVoiceNonce));
         speaker = sanitizeSpeakerByOrigin(body.speaker, {
           isTrustedOrigin: isTrustedVoiceOrigin,
           knownEnrolledCount: snapEnrolled
@@ -1829,19 +1905,26 @@ function createDeskCoreServer() {
       const goBaseChanged = normUrl(mergedAi.opencodeGoBaseUrl) !== normUrl(appConfig.aiRouter.opencodeGoBaseUrl);
       const cloudBaseChanged = normUrl(mergedAi.cloudApiBase) !== normUrl(appConfig.aiRouter.cloudApiBase);
 
-      // 校验目标 BaseURL 合法性，防止 SSRF 探测云元数据或回环递归
+      // 校验目标 BaseURL 合法性 + DNS 解析目标 IP，防止 SSRF 探测云元数据、nip.io 别名或回环递归
       if (mergedAi.opencodeGoBaseUrl) {
-        const chkGo = isSafeTtsEndpointUrl(mergedAi.opencodeGoBaseUrl, { selfPort: PORT });
+        const chkGo = await verifyResolvedEndpointDns(mergedAi.opencodeGoBaseUrl, { selfPort: PORT });
         if (!chkGo.ok) {
           auditLog.append({ type: 'ai_test_ssrf_blocked', provider: 'opencode-go', reason: chkGo.msg });
           return sendJson(res, 400, { ok: false, reason: 'invalid_base_url', msg: 'OpenCode Go Base URL 校验未通过：' + chkGo.msg });
         }
       }
       if (mergedAi.cloudApiBase) {
-        const chkCloud = isSafeTtsEndpointUrl(mergedAi.cloudApiBase, { selfPort: PORT });
+        const chkCloud = await verifyResolvedEndpointDns(mergedAi.cloudApiBase, { selfPort: PORT });
         if (!chkCloud.ok) {
           auditLog.append({ type: 'ai_test_ssrf_blocked', provider: 'cloud', reason: chkCloud.msg });
           return sendJson(res, 400, { ok: false, reason: 'invalid_base_url', msg: 'Cloud API Base URL 校验未通过：' + chkCloud.msg });
+        }
+      }
+      if (mergedAi.opencodeServerUrl) {
+        const chkOcSrv = await verifyResolvedEndpointDns(mergedAi.opencodeServerUrl, { selfPort: PORT });
+        if (!chkOcSrv.ok) {
+          auditLog.append({ type: 'ai_test_ssrf_blocked', provider: 'opencode', reason: chkOcSrv.msg });
+          return sendJson(res, 400, { ok: false, reason: 'invalid_base_url', msg: 'OpenCode Server URL 校验未通过：' + chkOcSrv.msg });
         }
       }
       // 严禁在更换自定义 BaseURL 时自动回填已存储的明文 API Key（防凭证外泄）
@@ -2375,12 +2458,19 @@ if (require.main === module) {
     if (tok) {
       const srcNote = authSt.source === 'env' ? 'env' : (initialAuthState.generated ? 'auto-generated -> data/auth-token' : 'data/auth-token');
       console.log(`  Auth Token : Enabled (${srcNote}; localhost exempt, LAN QR auto-pairs)`);
+      if (fs.existsSync('/.dockerenv') && authSt.source !== 'env') {
+        console.log(`  Docker Tip : Bridge mode NATs host requests; pass -e DESK_CORE_TOKEN=<secret> or run "docker exec desk-core cat /app/data/auth-token"`);
+      }
     }
-    console.log(`  PC Node    : ${appConfig.pcNode.baseUrl} (WOL MAC: ${appConfig.pcNode.mac})`);
+    if (appConfig.pcNode.enabled && appConfig.pcNode.baseUrl) {
+      console.log(`  PC Node    : ${appConfig.pcNode.baseUrl} (WOL MAC: ${appConfig.pcNode.mac || '--'})`);
+    } else {
+      console.log(`  PC Node    : Disabled (L1 autonomous; configure in Web UI if needed)`);
+    }
     if (urls.length) {
       try {
         console.log(`  Scan QR (${primary}):\n`);
-        console.log(qr.toTerminal(qrTarget, { indent: '    ', quiet: 1 }));
+        console.log(qr.toTerminalString(qrTarget, 1));
       } catch (_) {}
     }
     console.log('');

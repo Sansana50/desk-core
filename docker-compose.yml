@@ -9,8 +9,11 @@ services:
     environment:
       - DESK_CORE_PORT=8890
       - DESK_CORE_DATA_DIR=/app/data
-      # 可选：自定义固定访问口令（留空则首次自动生成 24 位随机口令写入容器卷 /app/data/auth-token）
+      # 强烈建议：Docker 桥接模式下宿主机访问会经 NAT，请显式设置固定口令（切勿设为 off）
+      # 若留空，首次启动会自动生成 24 位随机口令写入命名卷，可用 docker exec desk-core cat /app/data/auth-token 查看
       - DESK_CORE_TOKEN=${DESK_CORE_TOKEN:-}
+      # 可选：为 ESP32 等外设单独配置低权限传感器口令（仅允许 POST /api/sensor/report，无法读取状态或审批）
+      - DESK_SENSOR_TOKEN=${DESK_SENSOR_TOKEN:-}
       # 可选：填写宿主机局域网 IP（如 192.168.1.50），使 /qr 扫码页直接展示宿主机地址而非 Docker 内网网桥 IP
       - DESK_CORE_PUBLIC_HOST=${DESK_CORE_PUBLIC_HOST:-}
     volumes:

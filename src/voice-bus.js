@@ -135,16 +135,16 @@ function createVoiceBus({
   function updateVoiceState(patch, { fromClient = false } = {}) {
     const validStates = new Set(['idle', 'listening', 'thinking', 'speaking', 'asking']);
     const nextState = validStates.has(patch.state) ? patch.state : 'idle';
-    // 状态机保护：存在活跃 MCP 审批/提问时，拒绝外部客户端用非 asking 状态抹掉当前审批卡或冲回 idle
-    if (fromClient && activeVoiceAskId && pendingVoiceAsks.has(activeVoiceAskId) && nextState !== 'asking') {
+    // 状态机严格隔离：存在活跃 MCP 审批/提问时拒绝外部客户端任何写入；且永远禁止外部客户端伪造 asking 状态或 ask 元数据
+    if (fromClient && ((activeVoiceAskId && pendingVoiceAsks.has(activeVoiceAskId)) || nextState === 'asking')) {
       return { conflict: true, voice: voiceState };
     }
     const nextSpeaker = patch.speaker !== undefined
       ? patch.speaker
       : (nextState === 'idle' ? null : voiceState.speaker);
-    const nextAsk = patch.ask !== undefined
-      ? patch.ask
-      : (nextState === 'asking' ? voiceState.ask : null);
+    const nextAsk = fromClient
+      ? null
+      : (patch.ask !== undefined ? patch.ask : (nextState === 'asking' ? voiceState.ask : null));
     voiceState = {
       state: nextState,
       wakeWord: String(patch.wakeWord !== undefined ? patch.wakeWord : (nextState === 'idle' ? '' : voiceState.wakeWord || '')).slice(0, 24),

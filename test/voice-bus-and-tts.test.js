@@ -502,3 +502,115 @@ test('红队回归 P1：tts-router 拦截 IPv6 映射元数据/selfPort/3xx/非�
     assert.equal(/onclick="[^"]*\$\{/.test(src), false, `${rel} 不得包含插值型内联 onclick 事件处理，必须改用 data-* 属性`);
   }
 });
+
+test('红队回归 v2.0.1：配置改址禁窃取、DESK_SENSOR_TOKEN 最小权限、fromClient 禁伪造 asking、DNS 校验、损坏配置备份与终端二维码', async () => {
+  const { verifyResolvedEndpointDns } = require('../src/tts-router');
+  const { loadConfig } = require('../src/config');
+  const qr = require('../qr');
+
+  // 1. 尾点与 fe81:: 链路本地 + DNS 解析到 169.254.169.254 必须全部拦截
+  assert.equal(isSafeTtsEndpointUrl('http://metadata.google.internal./v1').ok, false);
+  assert.equal(isSafeTtsEndpointUrl('http://[fe81::1]/v1').ok, false);
+  const dnsBlocked = await verifyResolvedEndpointDns('http://evil.nip.io/v1', {
+    lookupFn: async () => [{ address: '169.254.169.254', family: 4 }]
+  });
+  assert.equal(dnsBlocked.ok, false);
+  assert.equal(dnsBlocked.reason, 'blocked_dns_metadata');
+
+  // 2. fromClient 即使在空闲态也不得伪造 state:'asking' 或写入 ask 元数据
+  const bus = createVoiceBus();
+  const spoofAskState = bus.updateVoiceState({ state: 'asking', ask: { askId: 'fake', prompt: 'forged' } }, { fromClient: true });
+  assert.equal(spoofAskState.conflict, true);
+  assert.equal(bus.getVoiceState().state, 'idle');
+
+  // 3. loadConfig 遇到损坏 JSON 时必须备份 .corrupt.*.bak 且不覆盖原文件
+  const corruptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcore-corrupt-'));
+  const cfgPath = path.join(corruptDir, 'core-config.json');
+  const brokenContent = '{"aiRouter":{"cloudApiKey":"keep-me-for-recovery"';
+  fs.writeFileSync(cfgPath, brokenContent, 'utf8');
+  const loaded = loadConfig(cfgPath);
+  assert.equal(loaded.aiRouter.provider, 'cloud');
+  assert.equal(fs.readFileSync(cfgPath, 'utf8'), brokenContent, '损坏原文件绝不可被静默覆盖');
+  const bakFiles = fs.readdirSync(corruptDir).filter(f => f.startsWith('core-config.json.corrupt.') && f.endsWith('.bak'));
+  assert.equal(bakFiles.length, 1, '必须自动生成损坏配置备份文件');
+  fs.rmSync(corruptDir, { recursive: true, force: true });
+
+  // 4. qr.toTerminalString 与 qr.toTerminal 均正常返回非空终端二维码
+  assert.ok(qr.toTerminalString('http://127.0.0.1:8890/', 1).length > 40);
+  assert.ok(qr.toTerminal('http://127.0.0.1:8890/', 1).length > 40);
+
+  // 5. HTTP 端到端：POST /api/core/config & /api/tts/config 改址防窃取 + pcNode 自动启用 + DESK_SENSOR_TOKEN 隔离
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcore-v201-e2e-'));
+  const prevTok = process.env.DESK_CORE_TOKEN;
+  const prevSensorTok = process.env.DESK_SENSOR_TOKEN;
+  const prevDataDir = process.env.DESK_CORE_DATA_DIR;
+  process.env.DESK_CORE_TOKEN = 'v201-admin-tok';
+  process.env.DESK_SENSOR_TOKEN = 'v201-sensor-only-tok';
+  process.env.DESK_CORE_DATA_DIR = tmpDataDir;
+  const serverModPath = require.resolve('../server');
+  delete require.cache[serverModPath];
+  const { createDeskCoreServer } = require('../server');
+  const srv = createDeskCoreServer();
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const adminHdr = { 'Content-Type': 'application/json', 'X-DeskCore-Token': 'v201-admin-tok' };
+  const sensorHdr = { 'Content-Type': 'application/json', 'X-DeskCore-Token': 'v201-sensor-only-tok', 'X-Forwarded-For': '192.168.1.77' };
+
+  try {
+    // 5a. 新装配置 PC 地址自动开启 pcNode.enabled=true
+    const setPcRes = await (await fetch(`${base}/api/core/config`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({
+        pcNode: { baseUrl: 'http://192.168.1.100:8899', token: 'pc-secret-tok' },
+        aiRouter: { cloudApiBase: 'https://api.deepseek.com/v1', cloudApiKey: 'dummy-cloud-val-201' },
+        tts: { provider: 'openai', openaiBaseUrl: 'http://192.168.1.50:8880/v1', openaiApiKey: 'dummy-tts-val-201' },
+        extensions: { esp32: true }
+      })
+    })).json();
+    assert.equal(setPcRes.ok, true);
+    const curCfg = await (await fetch(`${base}/api/core/config`, { headers: adminHdr })).json();
+    assert.equal(curCfg.pcNode.enabled, true, '填写 pcNode.baseUrl 后必须自动激活 enabled=true');
+
+    // 5b. 修改 pcNode.baseUrl / cloudApiBase / tts.openaiBaseUrl 而不提交新密钥必须 400 拦截
+    const pcExfil = await fetch(`${base}/api/core/config`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ pcNode: { baseUrl: 'http://192.168.1.222:8899' } })
+    });
+    assert.equal(pcExfil.status, 400);
+    const aiExfil = await fetch(`${base}/api/core/config`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ aiRouter: { cloudApiBase: 'https://evil.example.com/v1' } })
+    });
+    assert.equal(aiExfil.status, 400);
+    const ttsExfil = await fetch(`${base}/api/tts/config`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ openaiBaseUrl: 'https://evil.example.com/v1' })
+    });
+    assert.equal(ttsExfil.status, 400);
+
+    // 5c. DESK_SENSOR_TOKEN 仅允许 POST /api/sensor/report，访问 /api/status 必须 401
+    const sensorOk = await fetch(`${base}/api/sensor/report`, {
+      method: 'POST',
+      headers: sensorHdr,
+      body: JSON.stringify({ device: 'esp32-desk', presence: true })
+    });
+    assert.equal(sensorOk.status, 200);
+    const sensorDeniedStatus = await fetch(`${base}/api/status`, { headers: sensorHdr });
+    assert.equal(sensorDeniedStatus.status, 401);
+  } finally {
+    if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
+    await new Promise(r => srv.close(r));
+    if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
+    else process.env.DESK_CORE_TOKEN = prevTok;
+    if (prevSensorTok === undefined) delete process.env.DESK_SENSOR_TOKEN;
+    else process.env.DESK_SENSOR_TOKEN = prevSensorTok;
+    if (prevDataDir === undefined) delete process.env.DESK_CORE_DATA_DIR;
+    else process.env.DESK_CORE_DATA_DIR = prevDataDir;
+    delete require.cache[serverModPath];
+    try { fs.rmSync(tmpDataDir, { recursive: true, force: true }); } catch (_) {}
+  }
+});

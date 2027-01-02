@@ -603,7 +603,9 @@
       previewAudioEl = a;
       a.onended = () => URL.revokeObjectURL(url);
       await a.play();
-      if (typeof showToast === 'function') showToast('🔊 正在试听：' + voice);
+      const ttsProv = el('coreTtsProvider') ? el('coreTtsProvider').value : 'edge';
+      const label = ttsProv === 'openai' ? 'OpenAI TTS (以已保存配置为准)' : voice;
+      if (typeof showToast === 'function') showToast('🔊 正在试听：' + label);
     } catch (e) {
       if (typeof showToast === 'function') showToast('❌ 试听失败：' + (e && e.message ? e.message : '请检查网络'));
     } finally {
@@ -871,10 +873,12 @@
   }
 
   window.savePcNodeConfig = async function () {
+    const baseUrl = el('corePcUrl') ? el('corePcUrl').value.trim() : '';
     const payload = {
       pcNode: {
+        enabled: !!baseUrl,
         name: el('corePcName') ? el('corePcName').value.trim() : '',
-        baseUrl: el('corePcUrl') ? el('corePcUrl').value.trim() : '',
+        baseUrl,
         mac: el('corePcMac') ? el('corePcMac').value.trim() : '',
         broadcast: el('corePcBcast') ? el('corePcBcast').value.trim() : '',
         computeUrl: el('corePcComputeUrl') ? el('corePcComputeUrl').value.trim() : ''
