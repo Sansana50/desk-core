@@ -14,9 +14,11 @@
 </p>
 
 <p align="center">
-  <a href="./README.md">简体中文</a> | <strong>English</strong> | <a href="./ARCHITECTURE.md">Architecture</a> | <a href="./CHANGELOG.md">Changelog</a>
+  <a href="./README.md">简体中文</a> | <strong>English</strong> | <a href="./ARCHITECTURE.md">Architecture</a> | <a href="./CHANGELOG.md">Changelog</a> | <a href="./SECURITY.md">Security</a> | <a href="https://sansana50.github.io/desk-hub/?demo=1"><strong>🚀 30s Live Demo</strong></a>
 </p>
 
+> **Try in 30 Seconds (Zero Install)**: Open the [Interactive Browser Demo](https://sansana50.github.io/desk-hub/?demo=1) right away, or start a live local container with `git clone https://github.com/Sansana50/desk-core.git && cd desk-core && docker compose up -d`.
+>
 > **Relationship to [Desk Hub](https://github.com/Sansana50/desk-hub)**: `Desk Core` is the 24/7 central service running on your spare tablet or mini Linux box, while `Desk Hub` acts as its optional lightweight PC host agent. When your PC is asleep or powered off, `Desk Core` continues running autonomously (clock, weather, notifications, reminders, voice assistant, Wake-on-LAN); when the PC powers on, it automatically hot-mounts PC telemetry, SMTC media controls, clipboard, and optional local GPU inference.
 
 ---
@@ -66,6 +68,15 @@
 | **Neural TTS** | Edge TTS / OpenAI-Compatible TTS / Offline VITS | **Configurable (with fallback)** | Supports free Edge TTS, standard `/v1/audio/speech` (local Kokoro/CosyVoice or cloud fallback), and on-device offline VITS |
 
 ---
+
+## Verified Hardware, OS & Transport Security Matrix
+
+| Tier | Verified Target | Measured Footprint & Notes |
+| :--- | :--- | :--- |
+| **L1 Browser / Docker** | Windows 11 / Ubuntu 24.04 Docker (`node:20-alpine` / `node:22`) | Zero npm deps, ~10s image build, ~38 MB RSS, verified on every CI push |
+| **L2 Spare Android Tablet** | Xiaomi Mi Pad 4 (Snapdragon 660, Android 8.1 `arm64-v8a` + Termux) | Node edge hub ~45 MB RAM; `Desk Voice` APK ~82 MB (offline KWS+VAD+CAM+++ASR+VITS), 24/7 foreground service |
+| **L3 Physical Desk Node** | ESP32-S3 + LD2410C mmWave + SHT30/BH1750 + EC11 knob (BOM ~\$5–\$8) | Uses scoped least-privilege `X-DeskSensor-Token` (strictly limited to `POST /api/sensor/report`) |
+| **Transport Encryption** | **Tailscale (`100.64/10`)** / **Native HTTPS (`DESK_CORE_TLS_CERT` + `DESK_CORE_TLS_KEY`)** / Caddy reverse proxy | Recommended for non-isolated Wi-Fi; set `DESK_REQUIRE_LOOPBACK_TOKEN=1` on shared multi-user hosts |
 
 ## Architecture: Edge Autonomy + Optional PC Dock
 

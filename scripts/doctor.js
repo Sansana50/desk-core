@@ -8,7 +8,8 @@
 // =========================================================================
 
 const path = require('node:path');
-const { normalizePcNode } = require('../src/config');
+const { normalizePcNode, validateExternalHttpUrl } = require('../src/config');
+const { resolveAndPinEndpoint } = require('../src/outbound-fetch');
 const { deriveWakeServiceUrl } = require('../src/pc-wake');
 const { SHARED_FILES, readManifestStrict, sha256Normalized } = require('./sync-shared-ui');
 const {
@@ -87,6 +88,37 @@ async function runDoctorDiagnostics({
   });
 
   const endpoints = collectNetworkEndpoints(port);
+
+  // 传输层加密与出站安全默认策略一致性自检
+  const tlsEnabled = !!(String(env.DESK_CORE_TLS_CERT || '').trim() && String(env.DESK_CORE_TLS_KEY || '').trim());
+  const bindHost = String(env.DESK_CORE_HOST || '0.0.0.0').trim() || '0.0.0.0';
+  const hasTailscale = Array.isArray(endpoints.tailscale) && endpoints.tailscale.length > 0;
+  if (tlsEnabled) {
+    checks.push({ name: '传输层安全 (TLS/隧道)', status: 'PASS', detail: '已启用原生 HTTPS TLS（DESK_CORE_TLS_CERT / DESK_CORE_TLS_KEY）' });
+  } else if (bindHost === '127.0.0.1' || bindHost === '::1') {
+    checks.push({ name: '传输层安全 (TLS/隧道)', status: 'PASS', detail: `仅绑定本机回环 (${bindHost})，无局域网明文暴露` });
+  } else if (hasTailscale) {
+    checks.push({ name: '传输层安全 (TLS/隧道)', status: 'PASS', detail: '检测到 Tailscale 加密网段 (100.64/10)，建议跨设备优先使用 Tailscale 地址或配置 TLS/反代' });
+  } else {
+    checks.push({
+      name: '传输层安全 (TLS/隧道)',
+      status: 'WARN',
+      detail: `当前以明文 HTTP 监听 ${bindHost}:${port} 且未检测到 Tailscale，局域网同网段可能嗅探请求头口令`,
+      fix: '建议配置 DESK_CORE_TLS_CERT/KEY、前置 Caddy/Nginx HTTPS 反代，或通过 Tailscale (100.64/10) 访问'
+    });
+  }
+
+  const staticPrivDefault = validateExternalHttpUrl('http://192.168.1.50:8123/test');
+  const pinPrivDefault = await resolveAndPinEndpoint('http://192.168.1.50:8123/test');
+  const policyAligned = staticPrivDefault.ok === false && pinPrivDefault.ok === false;
+  checks.push({
+    name: '出站安全默认策略一致性',
+    status: policyAligned ? 'PASS' : 'FAIL',
+    detail: policyAligned
+      ? 'validateExternalHttpUrl 与 outbound-fetch 均默认拒绝私有局域网与回环地址（Fail-Closed 对齐）'
+      : '检测到静态 URL 校验器与出站 Pinning 引擎的默认私网策略不一致',
+    fix: policyAligned ? undefined : '确保 src/security.js 与 src/outbound-fetch.js 默认 allowPrivateLan=false'
+  });
 
   const localProbe = await probeLocalServiceAndAuth({
     serviceLabel: 'Desk Core',

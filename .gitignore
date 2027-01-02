@@ -1,8 +1,12 @@
 data/
 node_modules/
 *.log
+*.local.txt
+*.secrets*
+*-secrets.*
 .DS_Store
 public/local-theme.css
+android-voice/.cache/
 android-voice/local.properties
 android-voice/keystore.properties
 android-voice/*.keystore

@@ -49,9 +49,9 @@
 ## 3. 仓库子系统边界与日常修改纪律
 
 - **`desk-core` 内的 4 条线**：
-  1. `server.js`（`<550` 行纯装配外壳与集中默认拒绝鉴权）+ `src/routes/{config,voice,data,action}-routes.js` + `src/{notifications,sensor-manager,network-qr,status-builder}.js` + `src/outbound-fetch.js`（默认禁回环/私网的按需分权 DNS Pinning 出站引擎）+ `src/voice-bus.js` / `src/tts-router.js` / `assistant.js` + `src/ai/{providers,actions,memory}.js`：24/7 零 npm 依赖边缘 Node 后端；
-  2. `public/`：零构建模块化前端（`public/js/{i18n,sse-client,settings-and-controls,demo-mode}.js` + `public/app.js` + `public/core-addon.js`，全链路 Header 鉴权零 `?token=` 查询串，15 个共享文件同步给 `desk-hub`）；
-  3. `android-voice/`：Kotlin 端侧离线语音伴侣 APK（`VoiceWakeService.kt` 等）；
+  1. `server.js`（`<550` 行纯装配外壳、可选原生 TLS 与集中默认拒绝鉴权）+ `src/core-runtime.js` + `src/routes/{index,config,voice,data,action}-routes.js`（入口 `REQUIRED_CTX_KEYS` 强断言）+ `src/{notifications,sensor-manager,network-qr,status-builder}.js` + `src/outbound-fetch.js`（默认禁回环/私网的连接级 DNS Pinning 出站引擎）+ `src/voice-bus.js` / `src/tts-router.js` / `assistant.js` + `src/ai/{providers,actions,memory}.js`：24/7 零 npm 依赖边缘 Node 后端；
+  2. `public/`：零构建模块化前端（`public/js/{i18n,sse-client,settings-and-controls,demo-mode,core-voice-approval}.js` + `public/app.js` + `public/core-addon.js`，全链路 Header 鉴权零 `?token=` 查询串，15 个共享文件同步给 `desk-hub`）；
+  3. `android-voice/`：Kotlin 端侧离线语音伴侣 APK（`VoiceWakeService.kt` 等，全部 7 个 Sherpa-ONNX 输入强制 `sha256sum -c third-party-digests.sha256`）；
   4. `hardware/esp32-desk-sensor/` & `mcp/`：ESP32-S3 物理外设固件（默认低权限 `X-DeskSensor-Token`）与 MCP stdio 桥接。
 - **`desk-hub` 内的定位**：
   - 宿主机采集与控制核心：`server.js`、`wake-guard.js`、`host-agent.ps1`、`src/platform.js`、`src/health-bridge.js`；
@@ -59,3 +59,13 @@
 - **单源同步铁律（最重要）**：
   - 15 个共享文件（见 `shared-ui.manifest.json`：`qr.js`、`public/js/{i18n,sse-client,settings-and-controls,demo-mode}.js`、`public/{app.js,style.css,highlight-card.css}`、`src/{security,outbound-fetch,doctor-kit,config-schema,otp,weather,widgets}.js`）**永远只在 `desk-core` 修改**，改完在 `desk-core` 执行 `npm run sync-ui`，再分别跑 `npm run check && npm test`（全仓自动枚举语法校验 + 敏感文件防跟踪 + 共享清单闭环）。
   - 日常 90% 的功能与界面工作只看 `desk-core`；仅调整 Windows 宿主机采集、托盘或唤醒守卫时才修改 `desk-hub`。
+
+---
+
+## 4. L1 / L2 / L3 渐进部署矩阵与本地优先隐私边界
+
+| 层级 | 硬件 / 环境要求 | 预估成本 (BOM) | 解锁核心能力 | 数据流向与隐私边界 |
+| :--- | :--- | :---: | :--- | :--- |
+| **L1 浏览器极速版** | 任意 PC / Mac / Linux / Docker + 浏览器 | \$0 | StandBy 屏、通知 OTP、MCP 审批浮卡、浏览器认证 TTS | 全部状态与审计日志仅落盘本地 `data/`，零遥测上报 |
+| **L2 24/7 独立平板** | 闲置 64 位 Android 8.0+ 平板 + Termux + `Desk Voice` APK | \$0（复用旧机） | PC 关机独立自治、离线中英唤醒、CAM++ 声纹过滤、两阶段 WOL | 声纹特征、离线 ASR/KWS 100% 端侧运行不出机；仅用户主动触发 AI 对话时按所选 Provider 出站 |
+| **L3 物理桌搭硬件** | ESP32-S3 + LD2410C 毫米波 + SHT30/BH1750 + EC11 旋钮 | ~¥35 / \$5–\$8 | 人来自动亮屏、桌边温湿度、低风险旋钮物理审批（高风险自动禁止裸旋钮） | 仅持低权限 `X-DeskSensor-Token` 内网直连 `POST /api/sensor/report`，无云端中转 |

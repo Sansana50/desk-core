@@ -11,6 +11,7 @@
 'use strict';
 
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const qr = require('./qr');
@@ -19,33 +20,13 @@ const assistant = require('./assistant');
 const edgeTts = require('./edge-tts');
 
 const {
-  DEFAULT_CORE_CONFIG,
-  isLoopbackIP,
-  isAllowedIP,
-  isTokenExplicitlyDisabled,
-  createAuthTokenManager,
-  isSafeLoopbackBypass,
-  isLoopbackTokenRequired,
-  isRequestAuthorized,
-  createRateLimiter,
-  createConcurrencyLimiter,
-  buildPairingUrl,
-  validateExternalHttpUrl,
-  guardCustomActionsWrite,
-  writeJsonAtomicSync,
-  readBodyOrReject,
-  normalizeUiConfig,
-  normalizeExtensions,
-  normalizePcNode,
-  normalizeAiRouter,
-  normalizeTtsConfig,
-  sanitizeTtsConfigForPublic,
-  normalizeVoicePrefs,
-  normalizeSensorAutomation,
-  maskSecret,
-  loadConfig,
-  getLastConfigLoadStatus,
-  saveConfig
+  DEFAULT_CORE_CONFIG, isLoopbackIP, isAllowedIP, isTokenExplicitlyDisabled,
+  createAuthTokenManager, isSafeLoopbackBypass, isLoopbackTokenRequired, isRequestAuthorized,
+  createRateLimiter, createConcurrencyLimiter, buildPairingUrl, validateExternalHttpUrl,
+  guardCustomActionsWrite, writeJsonAtomicSync, readBodyOrReject, normalizeUiConfig,
+  normalizeExtensions, normalizePcNode, normalizeAiRouter, normalizeTtsConfig,
+  sanitizeTtsConfigForPublic, normalizeVoicePrefs, normalizeSensorAutomation, maskSecret,
+  loadConfig, getLastConfigLoadStatus, saveConfig
 } = require('./src/config');
 const { extractOtpCode } = require('./src/otp');
 const { mapWmoWeather, resolveAutoLocation, geocodeCity } = require('./src/weather');
@@ -90,25 +71,6 @@ const SENSOR_TOKEN_FILE = path.join(DATA_DIR, 'sensor-token');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 // ==================== 鉴权、低权限外设口令与 Fail-Closed 门禁 ====================
-let cachedSensorToken = '';
-let cachedSensorTokenAt = 0;
-function getSensorToken() {
-  const fromEnv = String(process.env.DESK_SENSOR_TOKEN || '').trim();
-  if (fromEnv) return isTokenExplicitlyDisabled(fromEnv) ? '' : fromEnv;
-  const now = Date.now();
-  if (now - cachedSensorTokenAt < 3000) return cachedSensorToken;
-  cachedSensorTokenAt = now;
-  try {
-    if (fs.existsSync(SENSOR_TOKEN_FILE)) {
-      const raw = String(fs.readFileSync(SENSOR_TOKEN_FILE, 'utf8') || '').trim();
-      cachedSensorToken = isTokenExplicitlyDisabled(raw) ? '' : raw;
-      return cachedSensorToken;
-    }
-  } catch (_) {}
-  cachedSensorToken = '';
-  return '';
-}
-
 const isFreshInstall = !fs.existsSync(CONFIG_FILE);
 const authTokenManager = createAuthTokenManager({
   dataDir: DATA_DIR,
@@ -154,11 +116,14 @@ const runtime = createCoreRuntime({
   PORT,
   PUBLIC_DIR,
   PUBLIC_PREFIX,
+  SENSOR_TOKEN_FILE,
+  isTokenExplicitlyDisabled,
   pinnedFetch,
   createWidgetFetcher,
   getAppConfig: () => appConfig,
   isExtEnabled
 });
+const getSensorToken = () => runtime.getSensorToken();
 
 const lifeMemory = createLifeMemoryStore({ filePath: LIFE_MEMORY_FILE, museFeedPath: MUSE_FEED_FILE });
 const miHealth = createMiHealthStore({ filePath: MI_HEALTH_FILE });
@@ -208,7 +173,7 @@ const voiceDuck = createVoiceDuckController({
   sendPlayPause: (ms) => pcDock.proxyPcJson('/api/action', 'POST', { action: 'media-playpause' }, ms)
 });
 
-const auditLog = createAuditLogStore({ filePath: AUDIT_LOG_FILE, maxEntries: 200 });
+const auditLog = createAuditLogStore({ filePath: AUDIT_LOG_FILE, maxEntries: 500 });
 const voiceBus = createVoiceBus({
   maxSseClients: 32,
   maxVoiceSseClients: 6,
@@ -349,9 +314,9 @@ const ROUTE_HANDLERS = createCoreRouteHandlers({
   sendJson
 });
 
-// ==================== HTTP 服务器（统一安全边界与静态分发） ====================
-function createDeskCoreServer() {
-  return http.createServer(async (req, res) => {
+// ==================== HTTP/HTTPS 服务器（统一安全边界与静态分发） ====================
+function createDeskCoreServer({ tls = null } = {}) {
+  const handler = async (req, res) => {
     try {
       const remoteIp = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : '';
       if (!isAllowedIP(remoteIp)) {
@@ -372,6 +337,16 @@ function createDeskCoreServer() {
 
       if (urlPath === '/api/health' && req.method === 'GET') {
         const now = Date.now();
+        const isAuthedHealth = !expectedTok || isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt);
+        if (!isAuthedHealth) {
+          return sendJson(res, 200, {
+            ok: true,
+            isCore: true,
+            version: CORE_VERSION,
+            authRequired: true,
+            authError: !!authSt.failClosed
+          });
+        }
         return sendJson(res, 200, {
           ok: true,
           isCore: true,
@@ -491,10 +466,11 @@ function createDeskCoreServer() {
       if (!res.headersSent) sendJson(res, 500, { ok: false, msg: '中枢内部请求处理错误' });
       else { try { res.end(); } catch (_) {} }
     }
-  });
+  };
+  return tls ? https.createServer({ cert: tls.cert, key: tls.key }, handler) : http.createServer(handler);
 }
 
-const server = createDeskCoreServer();
+let activeServer = null;
 let backgroundTimers = [];
 
 function gracefulShutdown(sig) {
@@ -502,16 +478,19 @@ function gracefulShutdown(sig) {
   for (const t of backgroundTimers) clearInterval(t);
   backgroundTimers = [];
   voiceBus.closeAllSseClients();
-  server.close(() => process.exit(0));
+  if (activeServer) activeServer.close(() => process.exit(0));
+  else process.exit(0);
   setTimeout(() => process.exit(0), 2500).unref();
 }
 
 if (require.main === module) {
+  const tlsOpts = runtime.resolveTlsOptions(process.env);
+  activeServer = createDeskCoreServer({ tls: tlsOpts });
   process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
   process.once('SIGINT', () => gracefulShutdown('SIGINT'));
   backgroundTimers = runtime.startBackgroundLoops({ statusBuilder, reminders, pcDock });
-  server.listen(PORT, BIND_HOST, () => {
-    runtime.printStartupBanner({ authTokenManager, initialAuthState, getSensorToken, netQr, buildPairingUrl, qr });
+  activeServer.listen(PORT, BIND_HOST, () => {
+    runtime.printStartupBanner({ authTokenManager, initialAuthState, getSensorToken, netQr, buildPairingUrl, qr, tlsEnabled: !!tlsOpts, loopbackTokenRequired: isLoopbackTokenRequired(['DESK_REQUIRE_LOOPBACK_TOKEN', 'DESK_CORE_REQUIRE_LOOPBACK_TOKEN']) });
   });
 }
 
@@ -519,6 +498,7 @@ module.exports = {
   CORE_VERSION,
   CORE_PUBLIC_API_ROUTES,
   createDeskCoreServer,
+  resolveTlsOptions: runtime.resolveTlsOptions,
   authTokenManager,
   pcDock
 };

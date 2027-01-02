@@ -9,6 +9,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 function createAuditLogStore({ filePath, maxEntries = 200 } = {}) {
   const logFile = String(filePath || '').trim();
@@ -48,7 +49,7 @@ function createAuditLogStore({ filePath, maxEntries = 200 } = {}) {
   function compactDiskIfNeeded() {
     if (!logFile) return;
     const dir = path.dirname(logFile);
-    const tmp = `${logFile}.tmp.${process.pid}.${Date.now()}`;
+    const tmp = `${logFile}.tmp.${process.pid}.${Date.now().toString(36)}.${crypto.randomBytes(6).toString('hex')}`;
     const content = memoryRing.map(x => JSON.stringify(x)).join('\n') + (memoryRing.length ? '\n' : '');
     try {
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });

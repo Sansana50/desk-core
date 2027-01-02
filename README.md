@@ -14,9 +14,14 @@
 </p>
 
 <p align="center">
-  <strong>简体中文</strong> | <a href="./README_EN.md">English</a> | <a href="./ARCHITECTURE.md">架构速查 (Architecture)</a> | <a href="./CHANGELOG.md">更新日志 (Changelog)</a>
+  <strong>简体中文</strong> | <a href="./README_EN.md">English</a> | <a href="./ARCHITECTURE.md">架构速查 (Architecture)</a> | <a href="./CHANGELOG.md">更新日志 (Changelog)</a> | <a href="./SECURITY.md">安全策略</a> | <a href="https://sansana50.github.io/desk-hub/?demo=1"><strong>🚀 30秒在线 Demo</strong></a>
 </p>
 
+> **30 秒极速试驾（零安装）**：直接打开 [在线交互 Demo](https://sansana50.github.io/desk-hub/?demo=1) 体验 StandBy 表盘与黑胶沉浸舞台；或一行命令本地拉起真实后端：
+> ```bash
+> docker run -d --name desk-core -p 8890:8890 -e DESK_CORE_TOKEN=change-me -v desk_core_data:/app/data $(git clone --depth 1 https://github.com/Sansana50/desk-core.git && docker build -q ./desk-core)
+> ```
+>
 > **与 [Desk Hub](https://github.com/Sansana50/desk-hub) 的关系**：`Desk Core` 是运行在旧平板或小主机上的 24 小时主中枢；`Desk Hub` 是其可选的 PC 端轻量代理。电脑关机时 `Desk Core` 独立工作（时钟、天气、通知、提醒、语音助手、Wake-on-LAN 开机）；电脑开机后自动热挂载 PC 硬件监控、音乐封面、剪贴板与本地 GPU 算力。
 
 ---
@@ -64,6 +69,15 @@
 | **已同步的共享记忆与健康缓存查询** | 平板端侧 | **可离线读取** | 由 PC 代理定时缓存至平板本地 |
 | **主力大模型对话** | 云端或局域网 PC | **云端需联网** | 支持 OpenCode Go / OpenAI / Anthropic；主机跑 Ollama 时可走局域网本地算力 |
 | **自然神经语音合成 (TTS)** | Edge TTS / OpenAI 兼容 TTS / 离线 VITS | **按所选后端决定（支持断网回退）** | 支持免费 Edge TTS、标准 `/v1/audio/speech`（本地 Kokoro/CosyVoice 或云端热备）及平板离线 VITS |
+
+## 实测硬件、系统与传输安全矩阵
+
+| 层级 | 实测设备 / 环境 | 实测开销与验证结论 |
+| :--- | :--- | :--- |
+| **L1 浏览器与容器** | Windows 11 / Ubuntu 24.04 Docker (`node:20-alpine` / `node:22`) | 零 npm 依赖，容器构建 ~10s，常驻内存 ~38 MB，CI 自动冒烟验证 |
+| **L2 旧安卓平板** | 小米平板 4 (Snapdragon 660 / Android 8.1 `arm64-v8a` + Termux) | Node 后端 ~45 MB RAM；`Desk Voice` APK ~82 MB（全离线 KWS+VAD+CAM+++ASR+VITS），24/7 常驻保活 |
+| **L3 桌搭外设** | ESP32-S3 + LD2410C 毫米波雷达 + SHT30/BH1750 + EC11 旋钮（BOM ~¥35 / \$5–\$8） | 通过独立低权限 `X-DeskSensor-Token` 上报在席/环境与旋钮物理审批 |
+| **传输加密选项** | **Tailscale (`100.64/10`)** / **原生 HTTPS (`DESK_CORE_TLS_CERT` + `DESK_CORE_TLS_KEY`)** / Caddy 反代 | 跨设备访问推荐 Tailscale 或原生 TLS；多用户宿主机可设 `DESK_REQUIRE_LOOPBACK_TOKEN=1` |
 
 ---
 

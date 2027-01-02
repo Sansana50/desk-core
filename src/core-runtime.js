@@ -24,11 +24,32 @@ function createCoreRuntime({
   PORT,
   PUBLIC_DIR,
   PUBLIC_PREFIX,
+  SENSOR_TOKEN_FILE,
+  isTokenExplicitlyDisabled,
   pinnedFetch,
   createWidgetFetcher,
   getAppConfig,
   isExtEnabled
 }) {
+  let cachedSensorToken = '';
+  let cachedSensorMtimeMs = -1;
+  function getSensorToken() {
+    const fromEnv = String(process.env.DESK_SENSOR_TOKEN || '').trim();
+    if (fromEnv) return isTokenExplicitlyDisabled(fromEnv) ? '' : fromEnv;
+    if (!SENSOR_TOKEN_FILE) return '';
+    try {
+      const st = fs.statSync(SENSOR_TOKEN_FILE);
+      if (st.mtimeMs === cachedSensorMtimeMs) return cachedSensorToken;
+      const raw = String(fs.readFileSync(SENSOR_TOKEN_FILE, 'utf8') || '').trim();
+      cachedSensorToken = isTokenExplicitlyDisabled(raw) ? '' : raw;
+      cachedSensorMtimeMs = st.mtimeMs;
+      return cachedSensorToken;
+    } catch (_) {
+      cachedSensorMtimeMs = -1;
+      cachedSensorToken = '';
+      return '';
+    }
+  }
   // 公网请求（天气/地理编码）：严格禁回环、禁私网
   async function fetchPublicJsonWithTimeout(url, timeoutMs = 8000, extraHeaders = {}) {
     const r = await pinnedFetch(url, {
@@ -164,25 +185,44 @@ function createCoreRuntime({
     return timers;
   }
 
-  function printStartupBanner({ authTokenManager, initialAuthState, getSensorToken, netQr, buildPairingUrl, qr }) {
+  function resolveTlsOptions(envObj = process.env) {
+    const certPath = String(envObj.DESK_CORE_TLS_CERT || '').trim();
+    const keyPath = String(envObj.DESK_CORE_TLS_KEY || '').trim();
+    if (!certPath && !keyPath) return null;
+    if (!certPath || !keyPath) {
+      throw new Error('TLS 配置不完整：必须同时提供 DESK_CORE_TLS_CERT 与 DESK_CORE_TLS_KEY');
+    }
+    return {
+      cert: fs.readFileSync(certPath),
+      key: fs.readFileSync(keyPath),
+      certPath,
+      keyPath
+    };
+  }
+
+  function printStartupBanner({ authTokenManager, initialAuthState, getSensorToken, netQr, buildPairingUrl, qr, tlsEnabled = false, loopbackTokenRequired = false }) {
     const appConfig = getAppConfig();
     const authSt = authTokenManager.resolveState();
     const tok = authSt.token;
+    const scheme = tlsEnabled ? 'https' : 'http';
     const urls = netQr.getNetworkUrls({ embedToken: tok });
-    const primary = urls[0] ? urls[0].url : `http://127.0.0.1:${PORT}/`;
+    const primary = urls[0] ? urls[0].url.replace(/^http:/, `${scheme}:`) : `${scheme}://127.0.0.1:${PORT}/`;
     const qrTarget = tok ? buildPairingUrl(primary, tok) : primary;
+    const hasTailscale = urls.some(u => u.type === 'tailscale');
     console.log('');
     console.log(`  ╔══════════════════════════════════════════════════════════╗`);
     console.log(`  ║  Desk Core v${CORE_VERSION} · Standalone Edge Hub + PC Compute Dock  ║`);
     console.log(`  ╚══════════════════════════════════════════════════════════╝`);
-    console.log(`  Local Edge : http://127.0.0.1:${PORT}/`);
-    console.log(`  QR Connect : http://127.0.0.1:${PORT}/qr`);
+    console.log(`  Local Edge : ${scheme}://127.0.0.1:${PORT}/`);
+    console.log(`  QR Connect : ${scheme}://127.0.0.1:${PORT}/qr`);
     for (const u of urls) {
-      console.log(`  ${(u.type === 'tailscale' ? 'Tailscale' : 'LAN').padEnd(10, ' ')} : ${u.url} (${u.iface})`);
+      console.log(`  ${(u.type === 'tailscale' ? 'Tailscale' : 'LAN').padEnd(10, ' ')} : ${u.url.replace(/^http:/, `${scheme}:`)} (${u.iface})`);
     }
+    console.log(`  Transport  : ${tlsEnabled ? 'HTTPS (TLS enabled)' : (hasTailscale ? 'HTTP (Tailscale WireGuard detected; LAN remains plaintext unless TLS/proxy enabled)' : 'HTTP (plaintext LAN — recommend Tailscale 100.64/10 or DESK_CORE_TLS_CERT/KEY)')}`);
+    console.log(`  Loopback   : ${loopbackTokenRequired ? 'Token Required (strict)' : 'Exempt (localhost no-token; set DESK_REQUIRE_LOOPBACK_TOKEN=1 for multi-user hosts)'}`);
     if (tok) {
       const srcNote = authSt.source === 'env' ? 'env' : (initialAuthState.generated ? 'auto-generated -> data/auth-token' : 'data/auth-token');
-      console.log(`  Auth Token : Enabled (${srcNote}; localhost exempt, LAN QR auto-pairs)`);
+      console.log(`  Auth Token : Enabled (${srcNote}; LAN QR auto-pairs via #token fragment)`);
       if (fs.existsSync('/.dockerenv') && authSt.source !== 'env') {
         console.log(`  Docker Tip : Bridge mode NATs host requests; pass -e DESK_CORE_TOKEN=<secret> or run "docker exec desk-core cat /app/data/auth-token"`);
       }
@@ -229,12 +269,14 @@ function createCoreRuntime({
   }
 
   return {
+    getSensorToken,
     fetchPublicJsonWithTimeout,
     fetchPcJsonWithTimeout,
     refreshWidgets,
     getCachedWidgets: () => cachedWidgets,
     createPcSync,
     startBackgroundLoops,
+    resolveTlsOptions,
     printStartupBanner,
     serveStaticPublicFile
   };

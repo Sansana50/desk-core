@@ -25,31 +25,20 @@ jobs:
           java-version: "17"
           cache: gradle
 
-      - name: Cache Sherpa-ONNX 2.0.4 AAR & models (keyed by pinned SHA-256 manifest)
+      - name: Cache raw Sherpa-ONNX 2.0.4 archives (keyed by pinned SHA-256 manifest)
         id: cache-models
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: |
-            android-voice/app/libs/sherpa-onnx-2.0.4.aar
-            android-voice/app/src/main/assets/models
-          key: desk-voice-models-${{ hashFiles('android-voice/third-party-digests.sha256') }}
+          path: android-voice/.cache/downloads
+          key: desk-voice-raw-archives-${{ hashFiles('android-voice/third-party-digests.sha256') }}
 
-      - name: Download & SHA-256 verify all 7 Sherpa-ONNX inputs
+      - name: Verify ALL 7 Sherpa-ONNX SHA-256 digests & extract models (always)
         working-directory: android-voice
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ steps.cache-models.outputs.cache-hit }}" != "true" ]; then
-            bash ./fetch-models.sh
-          fi
-          # 即使命中缓存也强制复验原生可执行 AAR 与关键 ONNX 模型摘要
-          EXP_AAR=$(grep 'sherpa-onnx-2.0.4.aar$' third-party-digests.sha256 | awk '{print $1}')
-          EXP_VAD=$(grep 'silero_vad.int8.onnx$' third-party-digests.sha256 | awk '{print $1}')
-          EXP_SPK=$(grep 'campplus.onnx$' third-party-digests.sha256 | awk '{print $1}')
-          printf '%s  %s\n%s  %s\n%s  %s\n' \
-            "$EXP_AAR" "app/libs/sherpa-onnx-2.0.4.aar" \
-            "$EXP_VAD" "app/src/main/assets/models/vad/silero_vad.int8.onnx" \
-            "$EXP_SPK" "app/src/main/assets/models/speaker/campplus.onnx" | sha256sum -c -
+          # 无论缓存是否命中，均强制对全部 7 个外部原始输入执行 sha256sum -c 后再解包，彻底消除缓存投毒盲区
+          bash ./fetch-models.sh
 
       - name: Prepare persistent Release Keystore (if configured in Secrets)
         id: release_signing

@@ -23,6 +23,8 @@ const FORBIDDEN_TRACKED_PATTERNS = [
   /\.jks$/i,
   /\.keystore$/i,
   /\.local\.txt$/i,
+  /\.secrets/i,
+  /-secrets\./i,
   /\.pem$/i,
   /\.key$/i
 ];
@@ -101,12 +103,7 @@ function checkNoTrackedSecrets() {
 
 function checkSharedUi() {
   const syncScript = path.join(ROOT, 'scripts', 'sync-shared-ui.js');
-  const verifyScript = path.join(ROOT, 'scripts', 'verify-shared-ui.js');
-  if (fs.existsSync(syncScript)) {
-    execFileSync(process.execPath, [syncScript, '--check'], { cwd: ROOT, stdio: 'inherit' });
-  } else if (fs.existsSync(verifyScript)) {
-    execFileSync(process.execPath, [verifyScript], { cwd: ROOT, stdio: 'inherit' });
-  }
+  execFileSync(process.execPath, [syncScript, '--check'], { cwd: ROOT, stdio: 'inherit' });
 }
 
 try {

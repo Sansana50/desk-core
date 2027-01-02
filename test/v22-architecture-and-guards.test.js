@@ -18,7 +18,8 @@ const {
 } = require('../src/security');
 const { resolveAndPinEndpoint, pinnedFetch } = require('../src/outbound-fetch');
 const { createVoiceBus } = require('../src/voice-bus');
-const { CORE_PUBLIC_API_ROUTES } = require('../server');
+const { createCoreRouteHandlers } = require('../src/routes');
+const { CORE_PUBLIC_API_ROUTES, createDeskCoreServer, resolveTlsOptions } = require('../server');
 
 test('v2.2.0 静态路由鉴权覆盖审计：除显式白名单外 100% /api/* 必过单点默认拒绝出口', () => {
   const serverSrc = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
@@ -53,6 +54,10 @@ test('v2.2.0 静态路由鉴权覆盖审计：除显式白名单外 100% /api/* 
   const assistantLines = fs.readFileSync(path.join(ROOT, 'assistant.js'), 'utf8').split(/\r?\n/).length;
   const appJsBytes = fs.statSync(path.join(ROOT, 'public', 'app.js')).size;
   assert.ok(serverLines < docServerLimit, `server.js 必须严格小于 CONTRIBUTING.md 承诺的 <${docServerLimit} 行，当前 ${serverLines} 行`);
+  const headerBudgetMatch = serverSrc.split(/\r?\n/)[1]?.match(/<(\d+)\s*行/);
+  if (headerBudgetMatch) {
+    assert.ok(serverLines < parseInt(headerBudgetMatch[1], 10), `server.js 实测 ${serverLines} 行超出自身顶部注释声明的 <${headerBudgetMatch[1]} 行`);
+  }
   assert.ok(assistantLines < 350, `assistant.js 应保持轻量编排器 (<350 行)，当前 ${assistantLines} 行`);
   assert.ok(appJsBytes < 75 * 1024, `public/app.js 应保持模块化 (<75KB)，当前 ${(appJsBytes / 1024).toFixed(1)}KB`);
 
@@ -132,6 +137,7 @@ test('v2.2.0 出站空体 204 + timeoutMs=0 不挂起 + 前端零 ?token= 查询
   const pubFiles = [
     'public/app.js',
     'public/core-addon.js',
+    'public/js/core-voice-approval.js',
     'public/js/i18n.js',
     'public/js/sse-client.js',
     'public/js/settings-and-controls.js',
@@ -259,4 +265,88 @@ test('v2.2.0 voice-bus 密码学随机 UUID askId 与 25 轮高并发排队压�
   }
   assert.equal(seenIds.size, 25);
   bus.closeAllSseClients();
+});
+
+test('v2.2.0 深度收口：默认禁私网一致、415 防表单 CSRF、禁 GET /api/notify、/api/health 收敛、TLS 校验、IPv6 Pinning 与路由契约断言', async () => {
+  // 1. 静态 URL 校验器与出站 Pinning 引擎默认均拒绝私有局域网与回环
+  assert.equal(validateExternalHttpUrl('http://192.168.1.50:8123/test').ok, false, 'validateExternalHttpUrl 默认必须拒绝私网');
+  assert.equal(validateExternalHttpUrl('http://192.168.1.50:8123/test', { allowPrivateLan: true }).ok, true);
+  assert.equal((await resolveAndPinEndpoint('http://192.168.1.50:8123/test')).ok, false, 'outbound-fetch 默认必须拒绝私网');
+
+  // 2. IPv6 字面量 [::1] 归一化校验（pin.host 不含方括号）
+  const ipv6Pin = await resolveAndPinEndpoint('http://[::1]:18080/ping', { selfPort: 8890, allowLocalhost: true });
+  assert.equal(ipv6Pin.ok, true);
+  assert.equal(ipv6Pin.host, '::1');
+  assert.equal(ipv6Pin.address, '::1');
+  assert.equal(ipv6Pin.family, 6);
+
+  // 3. isRequestAuthorized 候选头遍历：错误 X-DeskSensor-Token 不应遮蔽合法 X-DeskCore-Token
+  const u = new URL('http://127.0.0.1:8890/api/sensor/report');
+  assert.equal(
+    isRequestAuthorized(
+      { headers: { 'x-desksensor-token': 'wrong-sensor', 'x-deskcore-token': 'valid-admin' } },
+      u,
+      'valid-admin',
+      { allowLoopbackBypass: false, acceptSensorHeader: true }
+    ),
+    true
+  );
+
+  // 4. resolveTlsOptions 配置不全时严格 Fail-Closed
+  assert.equal(resolveTlsOptions({}), null);
+  assert.throws(() => resolveTlsOptions({ DESK_CORE_TLS_CERT: '/tmp/only-cert.pem' }), /TLS 配置不完整/);
+  assert.throws(() => resolveTlsOptions({ DESK_CORE_TLS_KEY: '/tmp/only-key.pem' }), /TLS 配置不完整/);
+
+  // 5. createCoreRouteHandlers 缺少必填依赖键时立即抛错（Fail-Fast）
+  assert.throws(() => createCoreRouteHandlers({ PORT: 8890 }), /missing required context keys/);
+
+  // 6. 实服验证：非 JSON Content-Type 返回 415、非法 JSON 返回 400、GET /api/notify 返回 405、未认证 /api/health 收敛敏感元字段
+  const prevTok = process.env.DESK_CORE_TOKEN;
+  const prevReqLoop = process.env.DESK_REQUIRE_LOOPBACK_TOKEN;
+  process.env.DESK_CORE_TOKEN = 'hardening-v22-token';
+  process.env.DESK_REQUIRE_LOOPBACK_TOKEN = '1';
+  const srv = createDeskCoreServer();
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const unauthHealth = await (await fetch(`${base}/api/health`)).json();
+    assert.equal(unauthHealth.ok, true);
+    assert.equal(unauthHealth.authRequired, true);
+    assert.equal(unauthHealth.authStatus, undefined, '未认证 /api/health 不应暴露内部 authStatus');
+    assert.equal(unauthHealth.sensorTokenEnabled, undefined, '未认证 /api/health 不应暴露 sensorTokenEnabled');
+
+    const authHealth = await (await fetch(`${base}/api/health`, {
+      headers: { 'X-DeskCore-Token': 'hardening-v22-token' }
+    })).json();
+    assert.equal(authHealth.ok, true);
+    assert.equal(authHealth.authStatus, 'env');
+    assert.equal(typeof authHealth.sensorTokenEnabled, 'boolean');
+
+    const getNotify = await fetch(`${base}/api/notify?title=evil`, {
+      headers: { 'X-DeskCore-Token': 'hardening-v22-token' }
+    });
+    assert.equal(getNotify.status, 405, 'GET /api/notify 必须返回 405 禁止写副作用');
+    assert.equal(getNotify.headers.get('allow'), 'POST');
+
+    const formPost = await fetch(`${base}/api/notify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-DeskCore-Token': 'hardening-v22-token' },
+      body: 'title=csrf&body=form'
+    });
+    assert.equal(formPost.status, 415, '表单 Content-Type 必须返回 415 Unsupported Media Type');
+
+    const badJson = await fetch(`${base}/api/notify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DeskCore-Token': 'hardening-v22-token' },
+      body: 'not-valid-json'
+    });
+    assert.equal(badJson.status, 400, '非法 JSON 请求体必须返回 400');
+  } finally {
+    if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
+    await new Promise(r => srv.close(r));
+    if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
+    else process.env.DESK_CORE_TOKEN = prevTok;
+    if (prevReqLoop === undefined) delete process.env.DESK_REQUIRE_LOOPBACK_TOKEN;
+    else process.env.DESK_REQUIRE_LOOPBACK_TOKEN = prevReqLoop;
+  }
 });

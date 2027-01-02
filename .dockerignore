@@ -10,6 +10,8 @@ data
 *.jks
 *.keystore
 *.local.txt
+*.secrets*
+*-secrets.*
 *.pem
 *.key
 keystore.properties
