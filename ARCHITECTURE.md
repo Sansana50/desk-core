@@ -1,0 +1,60 @@
+# Desk Core & Desk Hub 统一架构速查（一页看懂）
+
+> **一句话定位**：`desk-core` 是运行在 24/7 旧平板上的**唯一主中枢 & 共享源码真相源**；`desk-hub` 是运行在主力 PC 上的**可选轻量宿主机代理 + 唤醒守卫**。永远是 `desk-core` 主动拉取/调用 `desk-hub`，`desk-hub` 绝不反向调用 `desk-core`。
+
+---
+
+## 1. 服务、端口与单向调用拓扑
+
+```text
+  [AI Agent / Antigravity / Claude Code]
+        │  MCP (stdio, 读 desk-core/mcp/server.js)
+        ▼
+  ┌─────────────────── 小米平板 4 / 旧安卓 (24/7) ───────────────────┐
+  │  Desk Core (server.js)        :8890   HTTP + SSE (/api/voice/stream)
+  │    ▲                          ▲
+  │    │ SSE(?role=voice)         │ POST /api/sensor/report
+  │  Desk Voice APK               ESP32-S3 节点 (LD2410C + SHT30/BH1750 + EC11)
+  └───────────────────────────────┬──────────────────────────────────┘
+                                  │ 仅 Core 主动调用 PC（局域网 / Tailscale）
+                                  ▼
+  ┌─────────────────── Windows / Mac / Linux 主力 PC ─────────────────┐
+  │  Desk Hub   (server.js)       :8899   硬件遥测 / host-agent.ps1(SMTC) / WPN通知 / DeskMemory
+  │  Wake Guard (wake-guard.js)   :8898   主机在线但 :8899 停机时隔空拉起 Desk Hub
+  │  Mi Health  (独立仓库，可选)   :8000   仅本机回环；由 Desk Hub 桥接至 DeskMemory 与平板缓存
+  └───────────────────────────────────────────────────────────────────┘
+```
+
+| 服务 | 仓库 | 默认端口 | 端口环境变量 | 作用 |
+| :--- | :--- | :---: | :--- | :--- |
+| **Desk Core** | `desk-core` | `8890` | `DESK_CORE_PORT` | 24h 主中枢、语音大脑、MCP 物理终端、智能唤醒发起方 |
+| **Desk Hub** | `desk-hub` | `8899` | `DESK_HUB_PORT` | PC 硬件/媒体/通知/记忆代理（独立 Web UI 已冻结，仅同步镜像） |
+| **Wake Guard** | `desk-hub` | `8898` | `DESK_HUB_WAKE_PORT` | 独立守护进程，供 `Desk Core` 两阶段唤醒优先拉起服务再 WOL |
+| **Mi Health Pro** | 独立项目 | `8000` | `MI_HEALTH_PRO_URL` | 可选小米手环桥接源（仅 `127.0.0.1`） |
+
+---
+
+## 2. 口令（Token）归属表
+
+两台设备各自独立持久化 24 位随机口令，默认启用声明式默认拒绝 + Fail-Closed：
+
+| 凭证位置 | 保护对象 | 消费方 | 请求头 |
+| :--- | :--- | :--- | :--- |
+| `desk-core/data/auth-token` | 平板 `:8890` | 平板前端、`Desk Voice APK`、ESP32 节点、本机 MCP（`DESK_CORE_TOKEN_FILE` 热读） | `X-DeskCore-Token` |
+| `desk-hub/data/auth-token` | PC `:8899` 与 `:8898`（共用） | 平板 `Desk Core`（填入 `core-config.json` 的 `pcNode.token`） | `X-DeskHub-Token` |
+
+---
+
+## 3. 仓库子系统边界与日常修改纪律
+
+- **`desk-core` 内的 4 条线**：
+  1. `server.js` + `src/` + `assistant.js` + `edge-tts.js`：24/7 边缘 Node 后端；
+  2. `public/`：零构建前端（含 10 个同步给 `desk-hub` 的共享文件）；
+  3. `android-voice/`：Kotlin 端侧离线语音伴侣 APK（`VoiceWakeService.kt` 等）；
+  4. `hardware/esp32-desk-sensor/` & `mcp/`：ESP32-S3 物理外设固件与 MCP stdio 桥接。
+- **`desk-hub` 内的定位**：
+  - 宿主机采集与控制核心：`server.js`、`wake-guard.js`、`host-agent.ps1`、`src/platform.js`、`src/health-bridge.js`；
+  - Windows 运维入口：根目录仅保留 6 个 `.bat`（`tray.bat`/`start.bat`/`stop-desk-hub.bat`/`allow-firewall.bat`/`install-startup.bat`/`uninstall-startup.bat`），内部 `.ps1`/`.vbs` 统一收拢于 `scripts/win/`。
+- **单源同步铁律（最重要）**：
+  - 10 个共享文件（见 `shared-ui.manifest.json`：`qr.js`、`public/{app.js,style.css,highlight-card.css}`、`src/{security,doctor-kit,config-schema,otp,weather,widgets}.js`）**永远只在 `desk-core` 修改**，改完在 `desk-core` 执行 `npm run sync-ui`，再分别跑 `npm run check && npm test`。
+  - 日常 90% 的功能与界面工作只看 `desk-core`；仅调整 Windows 宿主机采集、托盘或唤醒守卫时才修改 `desk-hub`。

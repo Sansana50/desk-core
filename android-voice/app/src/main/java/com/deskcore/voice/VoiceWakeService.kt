@@ -260,6 +260,8 @@ class VoiceWakeService : Service() {
     private val pendingReminders = ConcurrentLinkedQueue<ReminderEvent>()
     private val pendingSpeaks = ConcurrentLinkedQueue<SpeakEvent>()
     private val pendingAsks = ConcurrentLinkedQueue<AskEvent>()
+    private val activeExtAskId = AtomicReference<String?>(null)
+    private val settledExtAskIds = CopyOnWriteArraySet<String>()
     private var workerThread: Thread? = null
     private var cancelSseThread: Thread? = null
     private val activeHttpConns = CopyOnWriteArraySet<HttpURLConnection>()
@@ -705,6 +707,24 @@ class VoiceWakeService : Service() {
                                                     val wakeScr = obj.optBoolean("wakeScreen", true)
                                                     pendingAsks.offer(AskEvent(askId, prompt, timeoutSec, src, ww, wakeScr))
                                                     addLog("❓ 收到外部语音提问 [$src]：${prompt.take(40)}")
+                                                }
+                                            } catch (_: Exception) {}
+                                        } else if (currentEvent == "ask-settled") {
+                                            try {
+                                                val obj = JSONObject(jsonStr)
+                                                val settledId = obj.optString("askId", "").trim()
+                                                val reason = obj.optString("reason", "settled").trim()
+                                                if (settledId.isNotEmpty()) {
+                                                    if (settledExtAskIds.size > 64) settledExtAskIds.clear()
+                                                    settledExtAskIds.add(settledId)
+                                                    val it = pendingAsks.iterator()
+                                                    while (it.hasNext()) {
+                                                        if (it.next().askId == settledId) it.remove()
+                                                    }
+                                                    if (activeExtAskId.get() == settledId) {
+                                                        Log.i(TAG, "SSE received ask-settled for active askId=$settledId (reason=$reason)")
+                                                        triggerInterrupt("物理旋钮已结算 ($reason)", notifyCore = false)
+                                                    }
                                                 }
                                             } catch (_: Exception) {}
                                         }
@@ -1203,6 +1223,11 @@ class VoiceWakeService : Service() {
 
                     val extAsk = pendingAsks.poll()
                     if (extAsk != null) {
+                        if (settledExtAskIds.remove(extAsk.askId)) {
+                            addLog("⏭️ 外部提问 [${extAsk.askId}] 已由外部结算，跳过播报")
+                            continue
+                        }
+                        activeExtAskId.set(extAsk.askId)
                         // 收到外部 Agent 语音提问时立刻后台预热 Paraformer（走 filesDir 磁盘直读）
                         eng.prewarmAsrAsync()
                         ringFrames.clear()
@@ -1214,6 +1239,7 @@ class VoiceWakeService : Service() {
                         val askDuck = getAutoDuckEnabled()
                         if (askDuck) duckExecutor.execute { postVoiceDuck("begin") }
                         var replied = false
+                        var settledExternally = false
                         try {
                             if (extAsk.wakeScreen) wakeScreenBriefly()
                             ensureStopped(recorder)
@@ -1224,7 +1250,11 @@ class VoiceWakeService : Service() {
                             updateNotification("❓ ${extAsk.source} 等待你口头回复")
                             postVoiceState("speaking", extAsk.wakeWord, extAsk.source, extAsk.prompt, null)
                             speakSmart(extAsk.prompt, eng)
-                            if (isCanceledAgainstTurn(askBaseSeq)) {
+                            if (settledExtAskIds.contains(extAsk.askId)) {
+                                addLog("🎛️ 外部提问 [${extAsk.askId}] 已在播报期间由物理旋钮结算")
+                                settledExternally = true
+                                replied = true
+                            } else if (isCanceledAgainstTurn(askBaseSeq)) {
                                 postAskReply(extAsk.askId, false, "", "canceled", null)
                                 replied = true
                             } else {
@@ -1268,7 +1298,11 @@ class VoiceWakeService : Service() {
                                     try { nsEffect?.enabled = false; nsEffect?.release() } catch (_: Exception) {}
                                 }
                                 ensureStopped(recorder)
-                                if (isCanceledAgainstTurn(askBaseSeq)) {
+                                if (settledExtAskIds.contains(extAsk.askId)) {
+                                    addLog("🎛️ 外部提问 [${extAsk.askId}] 已在等待期间由物理旋钮结算")
+                                    settledExternally = true
+                                    replied = true
+                                } else if (isCanceledAgainstTurn(askBaseSeq)) {
                                     postAskReply(extAsk.askId, false, "", "canceled", null)
                                     replied = true
                                 } else if (recorded == null || recorded.size < sr / 4) {
@@ -1285,24 +1319,32 @@ class VoiceWakeService : Service() {
                                     updateState("🧠 正在识别口头回复...")
                                     val answer = eng.transcribeOffline(recorded)
                                     addLog("🗣️ 外部提问回复：${if (answer.isNotBlank()) answer else "(空)"}")
-                                    postAskReply(
-                                        askId = extAsk.askId,
-                                        answered = answer.isNotBlank(),
-                                        text = answer,
-                                        reason = if (answer.isNotBlank()) "ok" else "empty",
-                                        speaker = matchResult
-                                    )
+                                    if (!settledExtAskIds.contains(extAsk.askId)) {
+                                        postAskReply(
+                                            askId = extAsk.askId,
+                                            answered = answer.isNotBlank(),
+                                            text = answer,
+                                            reason = if (answer.isNotBlank()) "ok" else "empty",
+                                            speaker = matchResult
+                                        )
+                                    }
                                     replied = true
                                 }
                             }
-                            postVoiceState("idle", extAsk.wakeWord, "", "", null)
+                            if (!settledExternally) {
+                                postVoiceState("idle", extAsk.wakeWord, "", "", null)
+                            }
                         } catch (e: Exception) {
                             addLog("❌ 外部语音提问处理异常：${e.message}")
-                            if (!replied) {
+                            if (!replied && !settledExtAskIds.contains(extAsk.askId)) {
                                 postAskReply(extAsk.askId, false, "", "error", null)
                             }
-                            postVoiceState("idle", extAsk.wakeWord, "", "", null)
+                            if (!settledExternally) {
+                                postVoiceState("idle", extAsk.wakeWord, "", "", null)
+                            }
                         } finally {
+                            activeExtAskId.compareAndSet(extAsk.askId, null)
+                            settledExtAskIds.remove(extAsk.askId)
                             activeTurnCancelSeq = -1
                             if (askDuck) duckExecutor.execute { postVoiceDuck("end") }
                             eng.scheduleAsrIdleUnload()

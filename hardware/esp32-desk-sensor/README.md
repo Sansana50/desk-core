@@ -5,8 +5,8 @@
 - **🌙 离座自动护屏省电**：离开书桌超过设定秒数，平板自动切入 OLED 漂移屏保；
 - **🎛️ EC11 物理审批与语音旋钮**：
   - **顺/逆时针旋转 (`cw` / `ccw`)**：PC 在线时直接微调主机系统音量（硬件中断 + 120ms 脉冲合并防抖）；
-  - **短按 (`click`)**：当 AI Agent（Antigravity / Claude Code）通过 MCP `ask_user_by_voice` 等待确认时，**一按直接物理批准确认**；平时短按唤醒平板退出屏保；
-  - **长按 ≥650ms (`long_press`)**：拒绝当前 MCP 提问或一键打断小七播报；
+  - **短按 (`click`)**：当 AI Agent（Antigravity / Claude Code）通过 MCP `ask_user_by_voice` 发起**确认型提问 (`kind: "confirm"`)**时，一按直接物理批准确认；开放式提问 (`kind: "open"`, 默认) 或空闲态短按仅唤醒平板屏幕，绝不误答；
+  - **长按 ≥650ms (`long_press`)**：活跃提问期间仅拒绝当前提问并通知平板立即停播停录（绝不误杀排队中的下一题）；空闲播报态则一键打断小七播报；
 - **🌡️ 24h 室内温湿度与光照度**：`SHT30` + `GY-302 BH1750` 自动探测，PC 关机时平板右侧仪表照常显示真实书房气候，语音问小七「室内多少度」即可播报。
 
 ---
@@ -42,8 +42,8 @@
 2. 在 Arduino IDE 选择开发板 **`ESP32S3 Dev Module`**（无需安装任何外部第三方库），一键编译上传。
 3. 在平板前端点击 **「⚙️ 设置 → 🧩 拓展」** 开启 **「ESP32 桌面传感器」**，串口监视器看到 `POST 200` 即刻生效。
 
-### 方案 B：ESPHome / Home Assistant 玩家一键部署
-直接使用 [`esphome-desk-sensor.yaml`](./esphome-desk-sensor.yaml)，修改顶部 `substitutions` 中的 `desk_core_url` 后执行 `esphome run esphome-desk-sensor.yaml`。
+### 方案 B：ESPHome / Home Assistant 玩家一键部署（仅传感器，不含 EC11 旋钮）
+直接使用 [`esphome-desk-sensor.yaml`](./esphome-desk-sensor.yaml)（覆盖 LD2410 毫米波雷达 + SHT30 + BH1750；如需 EC11 物理审批旋钮请使用上方方案 A 的 `.ino` 固件）。修改顶部 `substitutions` 中的 `desk_core_url`，并在 ESPHome 的 `secrets.yaml` 填入 `desk_core_token`（平板 `~/desk-core/data/auth-token`）后执行 `esphome run esphome-desk-sensor.yaml`。
 
 ---
 

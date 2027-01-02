@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <strong>简体中文</strong> | <a href="./README_EN.md">English</a> | <a href="./CHANGELOG.md">更新日志 (Changelog)</a>
+  <strong>简体中文</strong> | <a href="./README_EN.md">English</a> | <a href="./ARCHITECTURE.md">架构速查 (Architecture)</a> | <a href="./CHANGELOG.md">更新日志 (Changelog)</a>
 </p>
 
 > **与 [Desk Hub](https://github.com/Sansana50/desk-hub) 的关系**：`Desk Core` 是运行在旧平板或小主机上的 24 小时主中枢；`Desk Hub` 是其可选的 PC 端轻量代理。电脑关机时 `Desk Core` 独立工作（时钟、天气、通知、提醒、语音助手、Wake-on-LAN 开机）；电脑开机后自动热挂载 PC 硬件监控、音乐封面、剪贴板与本地 GPU 算力。

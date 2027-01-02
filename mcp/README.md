@@ -7,17 +7,20 @@ Zero-dependency stdio **Model Context Protocol (MCP)** server that turns your al
 | Tool | Purpose |
 | :--- | :--- |
 | `speak` | Speak aloud on the tablet speaker via 24 kHz Edge Neural TTS (offline VITS fallback). Automatically falls back to a notification card if `Desk Voice` is offline. |
-| `ask_user_by_voice` | Speak a question aloud and capture the user's spoken reply via on-device Paraformer ASR + CAM++ speaker verification — ideal for hands-free approvals or follow-up questions. |
+| `ask_user_by_voice` | Speak a question aloud and capture the user's spoken reply via on-device Paraformer ASR + CAM++ speaker verification. Set `kind: "confirm"` for yes/no approvals so the user may also short-press the ESP32 EC11 knob (`reason: "knob_confirm"`, `approved: true`); default `kind: "open"` only wakes the screen on short press. |
 | `get_desk_presence` | Read live desk context: ESP32 mmWave presence, room temperature/humidity/lux, PC dock status (online/sleeping, CPU/GPU, active media), connected voice clients, edge tablet RAM, and optional Xiaomi Band health metrics. |
 | `notify_card` | Display a highlight notification card on the tablet screen (with automatic OTP detection). |
-| `wake_pc` | Broadcast a UDP Wake-on-LAN magic packet from the 24/7 tablet to wake your desk PC. |
+| `wake_pc` | Two-stage smart PC wake: probes `Desk Hub (:8899)` → triggers `Wake Guard (:8898)` to start the service if host is online → broadcasts UDP Wake-on-LAN only when host is confirmed offline (or `forceWol: true`). |
 | `create_reminder` | Schedule a persistent 24/7 offline tablet reminder that fires even when your PC is off. |
 
 ---
 
 ## Configuration
 
-Set `DESK_CORE_URL` to your tablet's LAN or Tailscale address (default `http://127.0.0.1:8890`). If your tablet has token protection enabled, also pass `DESK_CORE_TOKEN`.
+Set `DESK_CORE_URL` to your tablet's LAN or Tailscale address (default `http://127.0.0.1:8890`). Authentication token lookup order:
+1. `DESK_CORE_TOKEN_FILE` (recommended for long-lived MCP sessions — re-read on every request so tablet token rotation takes effect without restarting the MCP server);
+2. `DESK_CORE_TOKEN` (or fallback `DESK_HUB_TOKEN`);
+3. When `DESK_CORE_URL` points to loopback (`127.0.0.1`/`localhost`) and neither env var is set, automatically reads `desk-core/data/auth-token`.
 
 ### Claude Code (`~/.claude.json` or `.mcp.json`)
 
@@ -29,7 +32,7 @@ Set `DESK_CORE_URL` to your tablet's LAN or Tailscale address (default `http://1
       "args": ["/path/to/desk-core/mcp/server.js"],
       "env": {
         "DESK_CORE_URL": "http://192.168.1.100:8890",
-        "DESK_CORE_TOKEN": "your-token-if-enabled"
+        "DESK_CORE_TOKEN_FILE": "/path/to/desk-core/data/pad-auth-token"
       }
     }
   }

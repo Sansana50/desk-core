@@ -4,6 +4,18 @@
 
 ---
 
+## [Unreleased]
+
+### 安全加固、运维闭环与 MCP 物理审批旋钮
+- **安全与 HTTP 健壮性毕业收口**：全部写路由统一迁移至带外 `readBodyOrReject`（防半截断连副作用与带内污染）；新增口令轮换即时踢断存量 SSE、`/api/auth/enable` 零字节快拒、Fail-Closed 保护与真实 HTTP E2E 测试（65 项全绿）。
+- **运维与发布链**：抽取共享 `src/doctor-kit.js` 与 `npm run doctor` 一键体检 CLI；新增固定 Release Keystore 签名支持（Gradle + `android-apk.yml` CI）；新增 Termux 一键引导脚本 `scripts/install-termux.sh` 与一页式架构速查 [ARCHITECTURE.md](./ARCHITECTURE.md)。
+- **MCP & ESP32-S3 物理终端闭环**：
+  - `mcp/server.js` 支持 `DESK_CORE_TOKEN_FILE` 每请求热重载与回环自动发现本地口令；
+  - `ask_user_by_voice` 拆分 `kind: "confirm" | "open"` 语义（物理旋钮短按仅批准确认型提问，返回诚实来源元数据 `channel: "esp32-knob"`，不伪造声纹满分），长按改为 scoped `ask-settled` 事件且 Android `VoiceWakeService.kt` 同步消费（立即停播停录、绝不误杀排队下一题）；
+  - `esp32_desk_sensor.ino` 升级为 FreeRTOS Core 0 异步队列上报 + 断网暂存 + Wi-Fi 事件驱动重连（兼容 ESP32 Core 4.x）+ HTTP 状态码校验；`esphome-desk-sensor.yaml` 补齐 `X-DeskCore-Token` 鉴权头。
+
+---
+
 ## [1.7.0] - 2026-12-29
 
 ### 🏗️ 模块化架构重构：极简核心底座 + 统一「🧩 拓展中心」（`⚙️ 设置 → 🧩 拓展`）

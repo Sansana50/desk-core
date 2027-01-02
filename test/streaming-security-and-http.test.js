@@ -1042,6 +1042,15 @@ test('ESP32-S3 EC11 物理审批旋钮 ↔ MCP /api/voice/ask 联动：confirm/o
   assert.equal(/while\s*\(\s*WiFi\.status\(\)\s*!=\s*WL_CONNECTED/.test(ino), false, 'ESP32 固件严禁在主循环中使用阻塞式 Wi-Fi 重连循环');
   assert.match(esphomeYaml, /X-DeskCore-Token:\s*!secret\s+desk_core_token/, 'ESPHome 配置必须携带 X-DeskCore-Token 鉴权头');
 
+  // 1b. Android Desk Voice 必须消费 ask-settled 并仅在匹配 activeExtAskId 时打断当前题（不误杀下一题）
+  const voiceKt = fs.readFileSync(
+    path.resolve(__dirname, '..', 'android-voice', 'app', 'src', 'main', 'java', 'com', 'deskcore', 'voice', 'VoiceWakeService.kt'),
+    'utf8'
+  );
+  assert.match(voiceKt, /currentEvent\s*==\s*"ask-settled"/, 'VoiceWakeService.kt 必须监听 SSE ask-settled 事件');
+  assert.match(voiceKt, /activeExtAskId\.get\(\)\s*==\s*settledId/, 'ask-settled 仅允许打断当前匹配的 activeExtAskId');
+  assert.match(voiceKt, /settledExtAskIds\.contains\(extAsk\.askId\)/, '外部结算后必须跳过多余的 postAskReply 回传');
+
   // 2. 真实 HTTP 端到端验证（使用独立临时 data dir 隔离落盘验证）
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcore-knob-e2e-'));
   const prevTok = process.env.DESK_CORE_TOKEN;
