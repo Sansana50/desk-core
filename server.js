@@ -83,7 +83,7 @@ const getAuthToken = () => getAuthState().token;
 
 function isOpenAuthState(authState, expectedTok) {
   if (!authState || authState.failClosed || expectedTok) return false;
-  return !!(authState.disabled || authState.source === 'legacy-open');
+  return !!authState.disabled;
 }
 
 function isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authState) {
@@ -339,13 +339,15 @@ function createDeskCoreServer({ tls = null } = {}) {
 
       if (urlPath === '/api/health' && req.method === 'GET') {
         const now = Date.now();
-        const isAuthedHealth = (!expectedTok && !authSt.failClosed) || isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt);
+        const authRequired = !isOpenAuthState(authSt, expectedTok);
+        // 与主 API 单点守卫共用同一鉴权事实源：任何未认证/存量未配口令远端/Fail-Closed 均严格收敛为最小 5 字段
+        const isAuthedHealth = isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt);
         if (!isAuthedHealth) {
           return sendJson(res, 200, {
             ok: true,
             isCore: true,
             version: CORE_VERSION,
-            authRequired: true,
+            authRequired,
             authError: !!authSt.failClosed
           });
         }
@@ -355,7 +357,7 @@ function createDeskCoreServer({ tls = null } = {}) {
           version: CORE_VERSION,
           mode: pcState.online ? 'pc-docked' : 'autonomous',
           pcOnline: pcState.online,
-          authRequired: !!expectedTok || !!authSt.failClosed,
+          authRequired,
           authStatus: authSt.source,
           authError: !!authSt.failClosed,
           configCorrupt: !!initialConfigLoadStatus.corrupt,
@@ -450,7 +452,7 @@ function createDeskCoreServer({ tls = null } = {}) {
         if (/Mozilla|Chrome|Safari|WebKit/i.test(ua)) voiceBus.markUiSeen();
         const hasForwardHdr = !!(req.headers && (req.headers['x-forwarded-for'] || req.headers.forwarded));
         const canGetBrowserNonce = !!expectedTok || (!hasForwardHdr && isSafeLoopbackBypass(req, remoteIp));
-        return sendJson(res, 200, statusBuilder.buildUnifiedStatus({ includeBrowserNonce: canGetBrowserNonce }));
+        return sendJson(res, 200, statusBuilder.buildUnifiedStatus({ includeBrowserNonce: canGetBrowserNonce, scheme: serverScheme }));
       }
 
       if (urlPath === '/api/widgets' && req.method === 'GET') {

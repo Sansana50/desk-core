@@ -12,6 +12,7 @@ const vm = require('node:vm');
 
 const ROOT = path.resolve(__dirname, '..');
 const {
+  isLoopbackIP,
   isAllowedIP,
   timingSafeTokenMatch,
   isRequestAuthorized,
@@ -427,9 +428,13 @@ test('v2.2.0 深度收口：默认禁私网一致、415 防表单 CSRF、禁 GET
       else process.env.DESK_CORE_PUBLIC_HOST = prevPubHost;
     }
 
-    // 8b. isAllowedIP 十六进制 IPv4-mapped IPv6 对齐
+    // 8b. isAllowedIP & isLoopbackIP 十六进制 IPv4-mapped IPv6 对齐 + Gradle wrapper SHA-256 校验
     assert.equal(isAllowedIP('::ffff:c0a8:010a'), true, '::ffff:c0a8:010a (192.168.1.10) 应放行');
     assert.equal(isAllowedIP('::ffff:0808:0808'), false, '::ffff:0808:0808 (8.8.8.8) 必须拦截');
+    assert.equal(isLoopbackIP('::ffff:7f00:0001'), true, '::ffff:7f00:1 (127.0.0.1) 应识别为回环');
+    assert.equal(isLoopbackIP('::ffff:c0a8:010a'), false);
+    const gradleProps = fs.readFileSync(path.join(ROOT, 'android-voice', 'gradle', 'wrapper', 'gradle-wrapper.properties'), 'utf8');
+    assert.match(gradleProps, /^distributionSha256Sum=[0-9a-f]{64}$/m, 'Gradle wrapper 必须锁定 64 位 distributionSha256Sum');
 
     // 9. Doctor & resolveTlsOptions 真实证书核验：不存在 / 错配私钥 / 已过期 / REQUIRE_TLS 全量 FAIL，合法配对 PASS 且双实例零串扰
     const now = Date.now();
@@ -486,9 +491,27 @@ test('v2.2.0 深度收口：默认禁私网一致、415 防表单 CSRF、禁 GET
           });
           req.on('error', reject);
         });
+        const httpsStatus = await new Promise((resolve, reject) => {
+          const req = https.get({
+            hostname: '127.0.0.1',
+            port: httpsSrv.address().port,
+            path: '/api/status',
+            headers: { 'X-DeskCore-Token': 'hardening-v22-token' },
+            ca: validPair.certPem,
+            checkServerIdentity: () => undefined
+          }, (res) => {
+            const ch = [];
+            res.on('data', d => ch.push(d));
+            res.on('end', () => resolve(JSON.parse(Buffer.concat(ch).toString('utf8'))));
+          });
+          req.on('error', reject);
+        });
         const httpNet = await (await fetch(`${base}/api/network`, { headers: { 'X-DeskCore-Token': 'hardening-v22-token' } })).json();
-        assert.equal(httpsNet.scheme, 'https', 'HTTPS 实例必须返回 scheme=https');
-        assert.equal(httpNet.scheme, 'http', '并发并存的 HTTP 实例必须保持 scheme=http 零串扰');
+        const httpStatus = await (await fetch(`${base}/api/status`, { headers: { 'X-DeskCore-Token': 'hardening-v22-token' } })).json();
+        assert.equal(httpsNet.scheme, 'https', 'HTTPS 实例 /api/network 必须返回 scheme=https');
+        assert.equal(httpsStatus.core.edge.scheme, 'https', 'HTTPS 实例 /api/status 必须返回 core.edge.scheme=https');
+        assert.equal(httpNet.scheme, 'http', '并发并存的 HTTP 实例 /api/network 必须保持 scheme=http 零串扰');
+        assert.equal(httpStatus.core.edge.scheme, 'http', '并发并存的 HTTP 实例 /api/status 必须保持 core.edge.scheme=http 零串扰');
       } finally {
         if (typeof httpsSrv.closeAllConnections === 'function') httpsSrv.closeAllConnections();
         await new Promise(r => httpsSrv.close(r));
@@ -534,5 +557,46 @@ test('v2.2.0 深度收口：默认禁私网一致、415 防表单 CSRF、禁 GET
     }
   } finally {
     fs.rmSync(fcDir, { recursive: true, force: true });
+  }
+
+  // 11. 存量升级路径（已有 core-config.json、无 auth-token）：本机安全回环可 200 管理并一键启用口令，代理/远端严格 401 且 /api/health 收敛 5 字段
+  const legDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcore-legacy-upgrade-'));
+  try {
+    fs.writeFileSync(path.join(legDir, 'core-config.json'), JSON.stringify({ pcNode: { enabled: false } }), 'utf8');
+    const legPort = 38000 + Math.floor(Math.random() * 10000);
+    const legProc = require('node:child_process').spawn(process.execPath, [path.join(ROOT, 'server.js')], {
+      env: { ...process.env, DESK_CORE_PORT: String(legPort), DESK_CORE_HOST: '127.0.0.1', DESK_CORE_DATA_DIR: legDir, DESK_CORE_TOKEN: '', DESK_HUB_TOKEN: '', DESK_REQUIRE_LOOPBACK_TOKEN: '' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    try {
+      let localStatus = 0;
+      for (let i = 0; i < 30; i++) {
+        try {
+          const r = await fetch(`http://127.0.0.1:${legPort}/api/status`);
+          localStatus = r.status;
+          break;
+        } catch (_) {}
+        await new Promise(r => setTimeout(r, 100));
+      }
+      assert.equal(localStatus, 200, '存量升级本机安全回环必须允许访问 /api/status');
+      // 模拟经反向代理/远端来源（X-Forwarded-For 剥夺回环豁免）：必须严格 401 且 /api/health 仅 5 字段、authRequired=true
+      const proxiedStatus = await fetch(`http://127.0.0.1:${legPort}/api/status`, { headers: { 'X-Forwarded-For': '192.168.1.88' } });
+      assert.equal(proxiedStatus.status, 401, '存量未配口令下非回环/代理请求必须严格 401 绝不 Fail-Open');
+      const proxiedHealth = await (await fetch(`http://127.0.0.1:${legPort}/api/health`, { headers: { 'X-Forwarded-For': '192.168.1.88' } })).json();
+      assert.equal(proxiedHealth.authRequired, true);
+      assert.equal(Object.keys(proxiedHealth).length, 5, '存量未配口令下未认证 /api/health 必须严格收敛 5 字段');
+      // 本机一键启用随机口令闭环
+      const enRes = await (await fetch(`http://127.0.0.1:${legPort}/api/auth/enable`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      })).json();
+      assert.equal(enRes.ok, true);
+      assert.ok(enRes.token && enRes.token.length >= 16);
+    } finally {
+      legProc.kill();
+    }
+  } finally {
+    fs.rmSync(legDir, { recursive: true, force: true });
   }
 });

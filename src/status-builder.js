@@ -146,14 +146,15 @@ function createStatusBuilder(deps) {
     return false;
   }
 
-  function buildUnifiedStatus({ includeBrowserNonce = false } = {}) {
+  function buildUnifiedStatus({ includeBrowserNonce = false, scheme = 'http' } = {}) {
     const appConfig = getAppConfig();
     const pc = pcState.online && pcState.status ? pcState.status : null;
     const mergedNotifies = getMergedNotifications();
     const sensors = getSensorsSummary();
     const compute = pcDock.getComputeRouteInfo();
     const waking = !pcState.online && pcState.wakingUntil > Date.now();
-    const urls = getNetworkUrls();
+    const effScheme = scheme === 'https' ? 'https' : 'http';
+    const urls = getNetworkUrls({ scheme: effScheme });
     const primaryLan = urls.find(u => u.type === 'lan') || urls[0];
 
     const baseHost = pc && pc.host ? pc.host : {
@@ -230,7 +231,8 @@ function createStatusBuilder(deps) {
         edge: {
           ...edgeTelemetry,
           lanIp: primaryLan ? primaryLan.ip : '127.0.0.1',
-          port: PORT
+          port: PORT,
+          scheme: effScheme
         },
         compute,
         sensors,

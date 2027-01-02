@@ -7,11 +7,10 @@
 // src/config.js (normalizePcNode: baseUrl / wakeServiceUrl) 真实契约。
 // =========================================================================
 
-const crypto = require('node:crypto');
-const fs = require('node:fs');
 const path = require('node:path');
 const { normalizePcNode, validateExternalHttpUrl } = require('../src/config');
 const { resolveAndPinEndpoint } = require('../src/outbound-fetch');
+const { validateTlsCertFiles } = require('../src/core-runtime');
 const { deriveWakeServiceUrl } = require('../src/pc-wake');
 const { SHARED_FILES, readManifestStrict, sha256Normalized } = require('./sync-shared-ui');
 const {
@@ -91,7 +90,7 @@ async function runDoctorDiagnostics({
 
   const endpoints = collectNetworkEndpoints(port);
 
-  // 传输层加密真实核验（证书/私钥可读 + checkPrivateKey 配对 + 有效期校验）与出站策略一致性自检
+  // 传输层加密真实核验（复用 src/core-runtime.js 单一真相源 validateTlsCertFiles，消除重复实现）与出站策略一致性自检
   const certPath = String(env.DESK_CORE_TLS_CERT || '').trim();
   const keyPath = String(env.DESK_CORE_TLS_KEY || '').trim();
   const requireTls = ['1', 'true', 'yes', 'on'].includes(String(env.DESK_CORE_REQUIRE_TLS || '').trim().toLowerCase());
@@ -99,6 +98,7 @@ async function runDoctorDiagnostics({
   const hasTailscale = Array.isArray(endpoints.tailscale) && endpoints.tailscale.length > 0;
   let tlsValid = false;
   let tlsCaPem = null;
+  let tlsCertFp256 = '';
   if (certPath || keyPath) {
     if (!certPath || !keyPath) {
       checks.push({
@@ -109,28 +109,14 @@ async function runDoctorDiagnostics({
       });
     } else {
       try {
-        const certPem = fs.readFileSync(certPath);
-        const keyPem = fs.readFileSync(keyPath);
-        const x509 = new crypto.X509Certificate(certPem);
-        const keyObj = crypto.createPrivateKey(keyPem);
-        if (!x509.checkPrivateKey(keyObj)) {
-          throw new Error('证书公钥与私钥不匹配 (checkPrivateKey=false)');
-        }
-        const nowMs = Date.now();
-        const validFromMs = Date.parse(x509.validFrom);
-        const validToMs = Date.parse(x509.validTo);
-        if (Number.isFinite(validFromMs) && nowMs < validFromMs) {
-          throw new Error(`证书尚未生效 (validFrom=${x509.validFrom})`);
-        }
-        if (Number.isFinite(validToMs) && nowMs >= validToMs) {
-          throw new Error(`证书已过期 (validTo=${x509.validTo})`);
-        }
+        const loaded = validateTlsCertFiles(certPath, keyPath);
         tlsValid = true;
-        tlsCaPem = certPem;
+        tlsCaPem = loaded.cert;
+        tlsCertFp256 = loaded.fingerprint256 || '';
         checks.push({
           name: '传输层安全 (TLS/隧道)',
           status: 'PASS',
-          detail: `已启用原生 HTTPS TLS（私钥配对校验通过，有效至 ${x509.validTo}）`
+          detail: `已启用原生 HTTPS TLS（私钥配对校验通过，有效至 ${loaded.validTo}）`
         });
       } catch (tlsErr) {
         checks.push({
@@ -187,6 +173,7 @@ async function runDoctorDiagnostics({
     port,
     scheme: tlsValid ? 'https' : 'http',
     ca: tlsCaPem,
+    certFingerprint256: tlsCertFp256,
     dataDir,
     tokenHeaderName: 'X-DeskCore-Token',
     resolvedToken: authDiag.resolvedToken,

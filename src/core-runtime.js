@@ -20,6 +20,56 @@ const STATIC_MIME = {
   '.ico': 'image/x-icon'
 };
 
+// 单一真相源 TLS 证书/私钥配对与有效期核验（供 server.js 启动与 scripts/doctor.js 共用，消除重复实现）
+function validateTlsPair(certPem, keyPem, nowMs = Date.now()) {
+  const x509 = new crypto.X509Certificate(certPem);
+  const keyObj = crypto.createPrivateKey(keyPem);
+  if (!x509.checkPrivateKey(keyObj)) {
+    throw new Error('TLS 证书与私钥不匹配 (certificate/private key mismatch)');
+  }
+  const validFromMs = Date.parse(x509.validFrom);
+  const validToMs = Date.parse(x509.validTo);
+  if (Number.isFinite(validFromMs) && nowMs < validFromMs) {
+    throw new Error(`TLS 证书尚未生效 (validFrom=${x509.validFrom})`);
+  }
+  if (Number.isFinite(validToMs) && nowMs >= validToMs) {
+    throw new Error(`TLS 证书已过期 (validTo=${x509.validTo})`);
+  }
+  return { x509, keyObj };
+}
+
+function validateTlsCertFiles(certPath, keyPath, nowMs = Date.now()) {
+  const cert = fs.readFileSync(certPath);
+  const key = fs.readFileSync(keyPath);
+  const { x509, keyObj } = validateTlsPair(cert, key, nowMs);
+  return { cert, key, x509, keyObj, validFrom: x509.validFrom, validTo: x509.validTo, fingerprint256: x509.fingerprint256 };
+}
+
+function resolveTlsOptions(envObj = process.env) {
+  const certPath = String(envObj.DESK_CORE_TLS_CERT || '').trim();
+  const keyPath = String(envObj.DESK_CORE_TLS_KEY || '').trim();
+  const requireTls = ['1', 'true', 'yes', 'on'].includes(String(envObj.DESK_CORE_REQUIRE_TLS || '').trim().toLowerCase());
+  if (!certPath && !keyPath) {
+    if (requireTls) {
+      throw new Error('已启用 DESK_CORE_REQUIRE_TLS=1，必须同时配置 DESK_CORE_TLS_CERT 与 DESK_CORE_TLS_KEY');
+    }
+    return null;
+  }
+  if (!certPath || !keyPath) {
+    throw new Error('TLS 配置不完整：必须同时提供 DESK_CORE_TLS_CERT 与 DESK_CORE_TLS_KEY');
+  }
+  const loaded = validateTlsCertFiles(certPath, keyPath);
+  return {
+    cert: loaded.cert,
+    key: loaded.key,
+    certPath,
+    keyPath,
+    validFrom: loaded.validFrom,
+    validTo: loaded.validTo,
+    fingerprint256: loaded.fingerprint256
+  };
+}
+
 function createCoreRuntime({
   CORE_VERSION,
   PORT,
@@ -186,42 +236,6 @@ function createCoreRuntime({
     return timers;
   }
 
-  function validateTlsPair(certPem, keyPem, nowMs = Date.now()) {
-    const x509 = new crypto.X509Certificate(certPem);
-    const keyObj = crypto.createPrivateKey(keyPem);
-    if (!x509.checkPrivateKey(keyObj)) {
-      throw new Error('TLS 证书与私钥不匹配 (certificate/private key mismatch)');
-    }
-    const validFromMs = Date.parse(x509.validFrom);
-    const validToMs = Date.parse(x509.validTo);
-    if (Number.isFinite(validFromMs) && nowMs < validFromMs) {
-      throw new Error(`TLS 证书尚未生效 (validFrom=${x509.validFrom})`);
-    }
-    if (Number.isFinite(validToMs) && nowMs >= validToMs) {
-      throw new Error(`TLS 证书已过期 (validTo=${x509.validTo})`);
-    }
-    return { x509, keyObj };
-  }
-
-  function resolveTlsOptions(envObj = process.env) {
-    const certPath = String(envObj.DESK_CORE_TLS_CERT || '').trim();
-    const keyPath = String(envObj.DESK_CORE_TLS_KEY || '').trim();
-    const requireTls = ['1', 'true', 'yes', 'on'].includes(String(envObj.DESK_CORE_REQUIRE_TLS || '').trim().toLowerCase());
-    if (!certPath && !keyPath) {
-      if (requireTls) {
-        throw new Error('已启用 DESK_CORE_REQUIRE_TLS=1，必须同时配置 DESK_CORE_TLS_CERT 与 DESK_CORE_TLS_KEY');
-      }
-      return null;
-    }
-    if (!certPath || !keyPath) {
-      throw new Error('TLS 配置不完整：必须同时提供 DESK_CORE_TLS_CERT 与 DESK_CORE_TLS_KEY');
-    }
-    const cert = fs.readFileSync(certPath);
-    const key = fs.readFileSync(keyPath);
-    const { x509 } = validateTlsPair(cert, key);
-    return { cert, key, certPath, keyPath, validFrom: x509.validFrom, validTo: x509.validTo };
-  }
-
   function printStartupBanner({ authTokenManager, initialAuthState, getSensorToken, netQr, buildPairingUrl, qr, tlsEnabled = false, loopbackTokenRequired = false }) {
     const appConfig = getAppConfig();
     const authSt = authTokenManager.resolveState();
@@ -285,9 +299,25 @@ function createCoreRuntime({
       res.end('Not Found');
       return;
     }
-    const ext = path.extname(full).toLowerCase();
+    // 防符号链接逃逸：realpath 必须严格落在 PUBLIC_DIR 真实路径内
+    let realPublic = PUBLIC_DIR;
+    let realFull = full;
+    try {
+      realPublic = fs.realpathSync(PUBLIC_DIR) + path.sep;
+      realFull = fs.realpathSync(full);
+    } catch (_) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+      return;
+    }
+    if (!realFull.startsWith(realPublic)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+      return;
+    }
+    const ext = path.extname(realFull).toLowerCase();
     res.writeHead(200, { 'Content-Type': STATIC_MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
-    fs.createReadStream(full).pipe(res);
+    fs.createReadStream(realFull).pipe(res);
   }
 
   return {
@@ -305,4 +335,4 @@ function createCoreRuntime({
   };
 }
 
-module.exports = { createCoreRuntime };
+module.exports = { createCoreRuntime, validateTlsPair, validateTlsCertFiles, resolveTlsOptions };
