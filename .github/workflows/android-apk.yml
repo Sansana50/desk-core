@@ -94,7 +94,7 @@ jobs:
           "$APKSIGNER" verify --min-sdk-version 26 --print-certs DeskVoice-arm64-release.apk | tee /tmp/apk-certs.txt
           SIGNER_COUNT=$(grep -c "certificate SHA-256 digest:" /tmp/apk-certs.txt || true)
           test "$SIGNER_COUNT" = "1"
-          ACTUAL_CERT=$(grep -m1 "Signer #1 certificate SHA-256 digest:" /tmp/apk-certs.txt | awk '{print tolower($NF)}')
+          ACTUAL_CERT=$(grep -m1 "certificate SHA-256 digest:" /tmp/apk-certs.txt | awk '{print tolower($NF)}')
           test -n "$ACTUAL_CERT"
           echo "Signer #1 Cert SHA-256: $ACTUAL_CERT"
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]] || [ "${{ steps.release_signing.outputs.enabled }}" = "true" ]; then
