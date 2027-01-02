@@ -39,7 +39,8 @@ function derTag(tag, body) { return Buffer.concat([Buffer.from([tag]), derLen(bo
 function derSeq(...parts) { return derTag(0x30, Buffer.concat(parts)); }
 function derSet(...parts) { return derTag(0x31, Buffer.concat(parts)); }
 function derInt(buf) {
-  let b = Buffer.isBuffer(buf) ? buf : Buffer.from([buf]);
+  let b = Buffer.isBuffer(buf) ? Buffer.from(buf) : Buffer.from([buf]);
+  while (b.length > 1 && b[0] === 0x00) b = b.subarray(1);
   if (b[0] & 0x80) b = Buffer.concat([Buffer.from([0x00]), b]);
   return derTag(0x02, b);
 }
@@ -585,6 +586,8 @@ test('v2.2.0 深度收口：默认禁私网一致、415 防表单 CSRF、禁 GET
       const proxiedHealth = await (await fetch(`http://127.0.0.1:${legPort}/api/health`, { headers: { 'X-Forwarded-For': '192.168.1.88' } })).json();
       assert.equal(proxiedHealth.authRequired, true);
       assert.equal(Object.keys(proxiedHealth).length, 5, '存量未配口令下未认证 /api/health 必须严格收敛 5 字段');
+      const proxiedNet = await (await fetch(`http://127.0.0.1:${legPort}/api/network`, { headers: { 'X-Forwarded-For': '192.168.1.88' } })).json();
+      assert.equal(proxiedNet.authRequired, true, '/api/network 的 authRequired 必须与 /api/health 一致');
       // 本机一键启用随机口令闭环
       const enRes = await (await fetch(`http://127.0.0.1:${legPort}/api/auth/enable`, {
         method: 'POST',

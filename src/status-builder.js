@@ -28,6 +28,7 @@ function createStatusBuilder(deps) {
     getAppConfig,
     saveConfig,
     getAuthToken,
+  isAuthRequired,
     isExtEnabled,
     normalizeSensorAutomation,
     normalizeExtensions,
@@ -181,7 +182,7 @@ function createStatusBuilder(deps) {
 
     return {
       appVersion: CORE_VERSION,
-      authRequired: !!getAuthToken(),
+      authRequired: typeof isAuthRequired === 'function' ? !!isAuthRequired() : !!getAuthToken(),
       uiConfig: appConfig.ui,
       detected: pc && pc.detected ? pc.detected : {
         tailscale: false,

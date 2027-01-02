@@ -226,6 +226,10 @@ const statusBuilder = createStatusBuilder({
   getAppConfig: () => appConfig,
   saveConfig,
   getAuthToken,
+  isAuthRequired: () => {
+    const st = getAuthState();
+    return !isOpenAuthState(st, st.token);
+  },
   isExtEnabled,
   normalizeSensorAutomation,
   normalizeExtensions,
@@ -370,13 +374,14 @@ function createDeskCoreServer({ tls = null } = {}) {
       }
 
       if (urlPath === '/api/network' && req.method === 'GET') {
+        const authRequired = !isOpenAuthState(authSt, expectedTok);
         const canEmbedTok = !authSt.failClosed && !!expectedTok && isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt);
         const urls = netQr.getNetworkUrls({ embedToken: canEmbedTok ? expectedTok : '', scheme: serverScheme });
         return sendJson(res, 200, {
           ok: true,
           port: PORT,
           scheme: serverScheme,
-          authRequired: !!expectedTok || !!authSt.failClosed,
+          authRequired,
           tokenEmbedded: canEmbedTok,
           primaryUrl: urls[0] ? urls[0].url : `${serverScheme}://127.0.0.1:${PORT}/`,
           urls
@@ -384,8 +389,9 @@ function createDeskCoreServer({ tls = null } = {}) {
       }
 
       if (urlPath === '/qr' && req.method === 'GET') {
+        const authRequired = !isOpenAuthState(authSt, expectedTok);
         const canEmbedTok = !authSt.failClosed && !!expectedTok && isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt);
-        const html = Buffer.from(netQr.renderCoreQrConnectPage({ embedToken: canEmbedTok ? expectedTok : '', authRequired: !!expectedTok || !!authSt.failClosed, scheme: serverScheme }), 'utf8');
+        const html = Buffer.from(netQr.renderCoreQrConnectPage({ embedToken: canEmbedTok ? expectedTok : '', authRequired, scheme: serverScheme }), 'utf8');
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': html.length });
         res.end(html);
         return;
