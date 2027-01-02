@@ -53,12 +53,19 @@ object VoiceprintStore {
     ) {
         val isOwner: Boolean get() = verified && role == "owner"
 
+        fun toPayloadMap(): Map<String, Any> = linkedMapOf(
+            "name" to name,
+            "role" to role,
+            "score" to score.toDouble(),
+            "verified" to verified,
+            "isOwner" to isOwner,
+            "enrolledCount" to enrolledCount
+        )
+
         fun toJson(): JSONObject = JSONObject().apply {
-            put("name", name)
-            put("role", role)
-            put("score", score.toDouble())
-            put("verified", verified)
-            put("enrolledCount", enrolledCount)
+            for ((k, v) in toPayloadMap()) {
+                put(k, v)
+            }
         }
     }
 
@@ -508,9 +515,6 @@ object VoiceprintStore {
     }
 
     fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
-        if (a.size != b.size || a.isEmpty()) return 0f
-        var dot = 0.0
-        for (i in a.indices) dot += a[i].toDouble() * b[i].toDouble()
-        return dot.toFloat()
+        return DeskVoiceProtocol.cosineSimilarity(a, b)
     }
 }

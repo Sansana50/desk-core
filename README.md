@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.8.0-0ea5e9?style=flat-square" alt="Version v1.8.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.0.0-0ea5e9?style=flat-square" alt="Version v2.0.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
-  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.8.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v2.0.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D20-10b981?style=flat-square" alt="Node.js >= 20" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
@@ -144,22 +144,27 @@
 | :--- | ---: | ---: | :--- |
 | `Desk Voice` 启动待机 PSS | `393.4 MB` | **`171.6 MB`**（-56.4%） | 仅常驻 KWS + VAD + CAM++ |
 | `Desk Voice` 唤醒后 120s 释放稳态 PSS | `393.4 MB` | **`206.9 MB`**（-47.4%） | 空闲自动 `release()` 归还原生堆 |
-| `Node` 中枢后端 `VmRSS` | `41.5 MB`（连跑 47h） | **`~42–52 MB`** | 零第三方依赖，长期无泄漏 |
+| `Node` 中枢后端 `VmRSS` | `41.5 MB`（连跑 47h） | **`~42–52 MB`** | 纯原生 Node.js 后端，无需 `npm install`，长期无泄漏 |
 | `Paraformer int8`（78 MB）首次冷加载 | `4,916 ms`（APK 流式） | **`4,587 ms`**（`filesDir` 直读） | 首次后台 349ms 预解压；唤醒并行预热掩盖大部分耗时，120s 内连续追问 0ms |
 
 ---
 
 ## 快速开始
 
-### 方式一：任意 Linux / macOS / Windows / 小主机运行（Node.js >= 18）
+### 方式一：L1 3 分钟快速体验 — Docker 或 Node.js >= 20（Linux / macOS / Windows / 小主机）
 
 ```bash
 git clone https://github.com/Sansana50/desk-core.git
 cd desk-core
-node server.js
+
+# 方式 A：直接运行（无需 npm install）
+npm start
+
+# 方式 B：Docker Compose 一键启动（内置命名卷防权限报错，支持 DESK_CORE_PUBLIC_HOST 展示宿主机扫码地址）
+DESK_CORE_PUBLIC_HOST=192.168.1.50 docker compose up -d
 ```
 
-打开 `http://127.0.0.1:8890/`，点击顶部中枢状态胶囊配置 PC 代理地址（`Desk Hub`）、网卡 MAC（WOL）、AI 引擎与 TTS 音色。所有配置保存在本地 `data/core-config.json`（已 `.gitignore`）。
+打开 `http://127.0.0.1:8890/`，跟随首屏「🚀 3 分钟上手向导」即可一键解锁浏览器语音播报、复制 MCP JSON 并试驾具身审批卡片。所有配置保存在本地 `data/core-config.json`（已 `.gitignore`），支持在设置页随时接入 OpenAI 兼容 TTS、云端/本地大模型与可选 PC 算力坞（`Desk Hub`）。
 
 ### 方式二：旧安卓平板 24/7 常驻运行（Termux + Termux:Boot）
 

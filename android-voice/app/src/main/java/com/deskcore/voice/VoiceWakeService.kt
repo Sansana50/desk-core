@@ -239,7 +239,8 @@ class VoiceWakeService : Service() {
         val timeoutSec: Int,
         val source: String,
         val wakeWord: String,
-        val wakeScreen: Boolean
+        val wakeScreen: Boolean,
+        val voiceNonce: String = ""
     )
     private data class TurnOutcome(val spokeReply: Boolean, val followUpEligible: Boolean)
     private data class PurifyResult(
@@ -717,7 +718,8 @@ class VoiceWakeService : Service() {
                                                     val src = obj.optString("source", "MCP")
                                                     val ww = obj.optString("wakeWord", "🎙️ 语音提问")
                                                     val wakeScr = obj.optBoolean("wakeScreen", true)
-                                                    pendingAsks.offer(AskEvent(askId, prompt, timeoutSec, src, ww, wakeScr))
+                                                    val vNonce = obj.optString("voiceNonce", "").trim()
+                                                    pendingAsks.offer(AskEvent(askId, prompt, timeoutSec, src, ww, wakeScr, vNonce))
                                                     addLog("❓ 收到外部语音提问 [$src]：${prompt.take(40)}")
                                                 }
                                             } catch (_: Exception) {}
@@ -867,75 +869,19 @@ class VoiceWakeService : Service() {
      * 按句切分用于 Edge TTS 分句流水线：短句(<=28字)不拆分以最大化 LRU 缓存命中；
      * 长回复按句号/问号/感叹号切句并合并过短残句，保证首句快速出声且语调连贯。
      */
-    private fun splitSentencesForTts(rawText: String): List<String> {
-        val text = rawText.trim()
-        if (text.length <= 28) return listOf(text)
-        val pieces = ArrayList<String>()
-        val sb = StringBuilder()
-        val endChars = setOf('。', '！', '？', '!', '?', '\n', '；', ';')
-        for (ch in text) {
-            sb.append(ch)
-            if (ch in endChars && sb.length >= 10) {
-                val seg = sb.toString().trim()
-                if (seg.isNotEmpty()) pieces.add(seg)
-                sb.setLength(0)
-            }
-        }
-        val tail = sb.toString().trim()
-        if (tail.isNotEmpty()) pieces.add(tail)
-
-        // 若单段仍过长 (>52字)，在逗号处适度再切，进一步降低首字延迟
-        val refined = ArrayList<String>()
-        for (p in pieces) {
-            if (p.length <= 52) {
-                refined.add(p)
-            } else {
-                var start = 0
-                while (start < p.length) {
-                    val maxEnd = min(p.length, start + 38)
-                    if (maxEnd == p.length) {
-                        refined.add(p.substring(start).trim())
-                        break
-                    }
-                    var splitAt = -1
-                    for (i in maxEnd downTo min(p.length - 1, start + 14)) {
-                        if (p[i] == '，' || p[i] == ',' || p[i] == '、') {
-                            splitAt = i + 1
-                            break
-                        }
-                    }
-                    if (splitAt <= start) splitAt = maxEnd
-                    val sub = p.substring(start, splitAt).trim()
-                    if (sub.isNotEmpty()) refined.add(sub)
-                    start = splitAt
-                }
-            }
-        }
-
-        // 合并极短碎片 (<8字) 到相邻句，保持自然韵律
-        val merged = ArrayList<String>()
-        for (seg in refined) {
-            if (merged.isNotEmpty() && seg.length < 8) {
-                merged[merged.lastIndex] = merged.last() + seg
-            } else if (merged.isNotEmpty() && merged.last().length < 8) {
-                merged[merged.lastIndex] = merged.last() + seg
-            } else {
-                merged.add(seg)
-            }
-        }
-        return if (merged.isEmpty()) listOf(text) else merged
-    }
+    private fun splitSentencesForTts(rawText: String): List<String> =
+        DeskVoiceProtocol.splitSentencesForTts(rawText)
 
     /**
      * 智能自然语音播报（支持分句流水线预合成）：
-     *   - 短句单次直连微软 Edge 24kHz（缓存命中 ~60ms 秒播）
+     *   - 短句单次直连服务端 TTS（Edge 24kHz 或 OpenAI 兼容 TTS，缓存命中 ~60ms 秒播）
      *   - 多句长回复：第 1 句与第 2 句并行发起，第 1 句到达立刻开播、后台流水预合成后续句，首字延迟降低 2~3 倍
      *   - 任意时刻支持 <25ms 秒级打断，断网或超时无缝回退本地离线 VITS
      */
     private fun speakSmart(text: String, eng: VoiceEngine?) {
         if (eng == null || text.isBlank() || interruptRequested.get()) return
         val provider = getTtsProvider()
-        if (provider == "edge") {
+        if (provider == "edge" || provider == "openai") {
             val voice = getTtsVoice()
             val rate = getTtsRate()
             val chunks = splitSentencesForTts(text)
@@ -1261,7 +1207,6 @@ class VoiceWakeService : Service() {
                         val askDuck = getAutoDuckEnabled()
                         if (askDuck) duckExecutor.execute { postVoiceDuck("begin") }
                         var replied = false
-                        var settledExternally = false
                         try {
                             if (extAsk.wakeScreen) wakeScreenBriefly()
                             ensureStopped(recorder)
@@ -1270,14 +1215,13 @@ class VoiceWakeService : Service() {
                             activeTurnCancelSeq = askBaseSeq
                             updateState("❓ ${extAsk.source}：${extAsk.prompt.take(36)}")
                             updateNotification("❓ ${extAsk.source} 等待你口头回复")
-                            postVoiceState("speaking", extAsk.wakeWord, extAsk.source, extAsk.prompt, null)
+                            // 服务端已通过 voiceState = 'asking' 统一管理审批状态，客户端不再盲目覆盖为 speaking/listening/idle
                             speakSmart(extAsk.prompt, eng)
                             if (settledExtAskIds.contains(extAsk.askId)) {
                                 addLog("🎛️ 外部提问 [${extAsk.askId}] 已在播报期间由物理旋钮结算")
-                                settledExternally = true
                                 replied = true
                             } else if (isCanceledAgainstTurn(askBaseSeq)) {
-                                postAskReply(extAsk.askId, false, "", "canceled", null)
+                                postAskReply(extAsk.askId, false, "", "canceled", null, extAsk.voiceNonce)
                                 replied = true
                             } else {
                                 try { Thread.sleep(160L) } catch (_: Exception) {}
@@ -1285,7 +1229,6 @@ class VoiceWakeService : Service() {
                                 try { Thread.sleep(110L) } catch (_: Exception) {}
                                 eng.resetVad()
                                 eng.resetKws()
-                                postVoiceState("listening", extAsk.wakeWord, "请直接回答（${extAsk.timeoutSec}秒）…", extAsk.prompt, null)
                                 updateState("🎙️ 等待口头回复（${extAsk.timeoutSec}s）...")
                                 var nsEffect: NoiseSuppressor? = null
                                 try {
@@ -1322,14 +1265,13 @@ class VoiceWakeService : Service() {
                                 ensureStopped(recorder)
                                 if (settledExtAskIds.contains(extAsk.askId)) {
                                     addLog("🎛️ 外部提问 [${extAsk.askId}] 已在等待期间由物理旋钮结算")
-                                    settledExternally = true
                                     replied = true
                                 } else if (isCanceledAgainstTurn(askBaseSeq)) {
-                                    postAskReply(extAsk.askId, false, "", "canceled", null)
+                                    postAskReply(extAsk.askId, false, "", "canceled", null, extAsk.voiceNonce)
                                     replied = true
                                 } else if (recorded == null || recorded.size < sr / 4) {
                                     addLog("⏳ 外部语音提问超时未检测到回复")
-                                    postAskReply(extAsk.askId, false, "", "timeout", null)
+                                    postAskReply(extAsk.askId, false, "", "timeout", null, extAsk.voiceNonce)
                                     replied = true
                                 } else {
                                     eng.playChime(false)
@@ -1347,22 +1289,18 @@ class VoiceWakeService : Service() {
                                             answered = answer.isNotBlank(),
                                             text = answer,
                                             reason = if (answer.isNotBlank()) "ok" else "empty",
-                                            speaker = matchResult
+                                            speaker = matchResult,
+                                            voiceNonce = extAsk.voiceNonce
                                         )
                                     }
                                     replied = true
                                 }
                             }
-                            if (!settledExternally) {
-                                postVoiceState("idle", extAsk.wakeWord, "", "", null)
-                            }
+                            // 结算后的状态流转（进入下一题或回 idle）由服务端 settlePendingVoiceAsk 单点主导，避免冲掉队列下一题
                         } catch (e: Exception) {
                             addLog("❌ 外部语音提问处理异常：${e.message}")
                             if (!replied && !settledExtAskIds.contains(extAsk.askId)) {
-                                postAskReply(extAsk.askId, false, "", "error", null)
-                            }
-                            if (!settledExternally) {
-                                postVoiceState("idle", extAsk.wakeWord, "", "", null)
+                                postAskReply(extAsk.askId, false, "", "error", null, extAsk.voiceNonce)
                             }
                         } finally {
                             activeExtAskId.compareAndSet(extAsk.askId, null)
@@ -2501,10 +2439,11 @@ class VoiceWakeService : Service() {
                     val v = tts.optString("edgeVoice", DEFAULT_TTS_VOICE)
                     val r = tts.optString("edgeRate", DEFAULT_TTS_RATE)
                     val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    val changed = p != getTtsProvider() || v != getTtsVoice() || r != getTtsRate()
+                    val normalizedP = if (p == "offline" || p == "openai") p else "edge"
+                    val changed = normalizedP != getTtsProvider() || v != getTtsVoice() || r != getTtsRate()
                     if (changed) {
                         sp.edit()
-                            .putString(KEY_TTS_PROVIDER, if (p == "offline") "offline" else "edge")
+                            .putString(KEY_TTS_PROVIDER, normalizedP)
                             .putString(KEY_TTS_VOICE, v)
                             .putString(KEY_TTS_RATE, r)
                             .apply()
@@ -2581,7 +2520,8 @@ class VoiceWakeService : Service() {
         answered: Boolean,
         text: String,
         reason: String,
-        speaker: VoiceprintStore.MatchResult?
+        speaker: VoiceprintStore.MatchResult?,
+        voiceNonce: String = ""
     ) {
         try {
             val payload = JSONObject().apply {
@@ -2589,6 +2529,7 @@ class VoiceWakeService : Service() {
                 put("answered", answered)
                 put("text", text)
                 put("reason", reason)
+                if (voiceNonce.isNotEmpty()) put("voiceNonce", voiceNonce)
                 if (speaker != null) put("speaker", speaker.toJson())
             }
             httpPostJson("${getCoreUrl()}/api/voice/ask/reply", payload, 4000, throwOnHttpError = false)
@@ -2708,6 +2649,7 @@ class VoiceWakeService : Service() {
         stopLoop()
         try { ttsExecutor.shutdownNow() } catch (_: Exception) {}
         try { duckExecutor.shutdownNow() } catch (_: Exception) {}
+        try { speakCommandExecutor.shutdownNow() } catch (_: Exception) {}
         super.onDestroy()
     }
 }

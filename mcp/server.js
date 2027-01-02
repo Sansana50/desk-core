@@ -16,7 +16,7 @@ const fs = require('fs');
 const path = require('path');
 
 const SERVER_NAME = 'desk-core-mcp';
-let SERVER_VERSION = '1.8.0';
+let SERVER_VERSION = '2.0.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
   if (pkg && pkg.version) SERVER_VERSION = String(pkg.version);

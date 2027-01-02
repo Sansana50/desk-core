@@ -63,3 +63,37 @@ jobs:
         run: |
           chmod +x ./gradlew
           ./gradlew :app:compileReleaseKotlin :app:testDebugUnitTest --no-daemon
+
+  docker-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t desk-core:ci .
+
+      - name: Smoke test container startup, health & doctor with named volume
+        run: |
+          set -euo pipefail
+          docker volume create desk_core_ci_data
+          trap 'docker rm -f desk-core-ci >/dev/null 2>&1 || true; docker volume rm -f desk_core_ci_data >/dev/null 2>&1 || true' EXIT
+          docker run -d --name desk-core-ci \
+            -p 18890:8890 \
+            -e DESK_CORE_TOKEN=ci-smoke-token-2026 \
+            -e DESK_CORE_PUBLIC_HOST=192.168.1.50 \
+            -v desk_core_ci_data:/app/data \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            desk-core:ci
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18890/api/health >/tmp/health.json 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          cat /tmp/health.json
+          grep -q '"ok":true' /tmp/health.json
+          grep -q '"authError":false' /tmp/health.json
+          curl -fsS http://127.0.0.1:18890/qr | grep -q '192.168.1.50:8890'
+          docker exec desk-core-ci npm run doctor

@@ -489,7 +489,7 @@
         <span class="rem-time"><span class="rem-bell">⏰</span> ${escRem(fmtRemClock(r.triggerAt))}</span>
         <span class="rem-text" title="${escRem(r.text)}">${escRem(r.text)}</span>
         <span class="rem-left">${escRem(fmtRemRemain(r.triggerAt))}</span>
-        <button class="mini-btn" type="button" onclick="deleteReminder('${escRem(r.id)}', this)">✕</button>
+        <button class="mini-btn" type="button" data-rem-id="${escRem(r.id)}" onclick="deleteReminder(this.dataset.remId, this)">✕</button>
       </div>
     `;
     }).join('');
@@ -665,6 +665,29 @@
     if (sel && custom) custom.value = sel.value;
   };
 
+  window.onCoreTtsProviderChange = function () {
+    const p = el('coreTtsProvider') ? el('coreTtsProvider').value : 'edge';
+    const box = el('coreOpenAiTtsPanel');
+    if (box) box.style.display = p === 'openai' ? 'block' : 'none';
+  };
+
+  window.clearOpenAiTtsKey = async function () {
+    try {
+      const res = await getFetcher()('./api/core/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tts: { clearOpenaiApiKey: true } })
+      });
+      const d = await res.json();
+      if (el('coreTtsOpenaiKey')) el('coreTtsOpenaiKey').value = '';
+      if (el('coreTtsOpenaiKeyBadge')) {
+        el('coreTtsOpenaiKeyBadge').textContent = '未配置';
+        el('coreTtsOpenaiKeyBadge').classList.remove('ok');
+      }
+      if (typeof showToast === 'function') showToast(d.ok ? '已清除 OpenAI TTS API Key' : '清除失败');
+    } catch (_) {}
+  };
+
   window.onCoreAiProviderChange = function () {
     const p = el('coreAiProvider') ? el('coreAiProvider').value : 'opencode';
     const goBox = el('coreGoPanel');
@@ -788,6 +811,15 @@
         const tts = d.tts || {};
         if (el('coreTtsProvider')) el('coreTtsProvider').value = tts.provider || 'edge';
         if (el('coreTtsRate')) el('coreTtsRate').value = tts.edgeRate || '+5%';
+        if (el('coreTtsOpenaiBase')) el('coreTtsOpenaiBase').value = tts.openaiBaseUrl || '';
+        if (el('coreTtsOpenaiModel')) el('coreTtsOpenaiModel').value = tts.openaiModel || 'tts-1';
+        if (el('coreTtsOpenaiVoice')) el('coreTtsOpenaiVoice').value = tts.openaiVoice || 'alloy';
+        if (el('coreTtsOpenaiKey')) el('coreTtsOpenaiKey').value = '';
+        if (el('coreTtsOpenaiKeyBadge')) {
+          el('coreTtsOpenaiKeyBadge').textContent = tts.hasOpenaiApiKey ? `已保存 (${tts.openaiApiKeyMasked || '****'})` : '未配置';
+          el('coreTtsOpenaiKeyBadge').classList.toggle('ok', !!tts.hasOpenaiApiKey);
+        }
+        window.onCoreTtsProviderChange();
         const vp = d.voice || {};
         if (el('coreVoiceFollowUp')) {
           el('coreVoiceFollowUp').value = vp.followUpEnabled === false ? '0' : String([4, 5, 7].includes(Number(vp.followUpSec)) ? Number(vp.followUpSec) : 5);
@@ -828,6 +860,7 @@
         if (el('coreGoKey')) el('coreGoKey').value = '';
         if (el('coreCloudKey')) el('coreCloudKey').value = '';
         if (el('corePcToken')) el('corePcToken').value = '';
+        if (el('coreTtsOpenaiKey')) el('coreTtsOpenaiKey').value = '';
         await loadCoreConfigIntoForms();
       }
       if (typeof showToast === 'function') showToast(d.msg || (d.ok ? okFallback : '保存失败'));
@@ -874,7 +907,10 @@
       tts: {
         provider: el('coreTtsProvider') ? el('coreTtsProvider').value : 'edge',
         edgeVoice: el('coreTtsVoice') ? el('coreTtsVoice').value : 'zh-CN-XiaoxiaoNeural',
-        edgeRate: el('coreTtsRate') ? el('coreTtsRate').value : '+5%'
+        edgeRate: el('coreTtsRate') ? el('coreTtsRate').value : '+5%',
+        openaiBaseUrl: el('coreTtsOpenaiBase') ? el('coreTtsOpenaiBase').value.trim() : '',
+        openaiModel: el('coreTtsOpenaiModel') ? el('coreTtsOpenaiModel').value.trim() : 'tts-1',
+        openaiVoice: el('coreTtsOpenaiVoice') ? el('coreTtsOpenaiVoice').value.trim() : 'alloy'
       },
       voice: {
         memoryEnabled: !el('coreVoiceMemory') || el('coreVoiceMemory').value !== '0',
@@ -886,6 +922,8 @@
     if (goKeyVal) payload.aiRouter.opencodeGoApiKey = goKeyVal;
     const keyVal = el('coreCloudKey') ? el('coreCloudKey').value.trim() : '';
     if (keyVal) payload.aiRouter.cloudApiKey = keyVal;
+    const ttsKeyVal = el('coreTtsOpenaiKey') ? el('coreTtsOpenaiKey').value.trim() : '';
+    if (ttsKeyVal) payload.tts.openaiApiKey = ttsKeyVal;
     await postCoreConfigPatch(payload, 'AI 语音拓展配置已保存');
   };
 
@@ -1032,6 +1070,7 @@
   let askCountdownTimer = null;
   let activeBrowserAudio = null;
   let activeBrowserAudioUrl = '';
+  let pendingBlockedTtsText = '';
 
   function stopBrowserAudio() {
     if (activeBrowserAudio) {
@@ -1042,30 +1081,174 @@
       try { URL.revokeObjectURL(activeBrowserAudioUrl); } catch (_) {}
       activeBrowserAudioUrl = '';
     }
+    if (typeof window !== 'undefined' && window.speechSynthesis) {
+      try { window.speechSynthesis.cancel(); } catch (_) {}
+    }
+  }
+
+  function showAudioUnlockBanner(blockedText) {
+    if (blockedText) pendingBlockedTtsText = blockedText;
+    const banner = el('audioUnlockBanner');
+    if (banner) banner.style.display = 'inline-flex';
+  }
+
+  function hideAudioUnlockBanner() {
+    const banner = el('audioUnlockBanner');
+    if (banner) banner.style.display = 'none';
+  }
+
+  function speakWithWebSpeechFallback(text) {
+    try {
+      if (typeof window === 'undefined' || !window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') return false;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(String(text || ''));
+      u.lang = 'zh-CN';
+      u.rate = 1.05;
+      window.speechSynthesis.speak(u);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   async function playBrowserTts(text) {
     const clean = String(text || '').trim();
-    if (!clean || typeof Audio === 'undefined') return;
+    if (!clean) return;
     try {
       stopBrowserAudio();
+      if (typeof Audio === 'undefined') {
+        speakWithWebSpeechFallback(clean);
+        return;
+      }
       const res = await getFetcher()('./api/tts/synthesize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: clean })
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        // 服务端 TTS 不可用（如纯离线 502）时优雅降级到浏览器原生 Web Speech API
+        speakWithWebSpeechFallback(clean);
+        return;
+      }
       const blob = await res.blob();
-      if (!blob || !blob.size) return;
+      if (!blob || !blob.size) {
+        speakWithWebSpeechFallback(clean);
+        return;
+      }
       const objUrl = URL.createObjectURL(blob);
       activeBrowserAudioUrl = objUrl;
       const audio = new Audio(objUrl);
       activeBrowserAudio = audio;
       audio.onended = stopBrowserAudio;
-      audio.onerror = stopBrowserAudio;
-      audio.play().catch(() => {});
-    } catch (_) {}
+      audio.onerror = () => {
+        stopBrowserAudio();
+        speakWithWebSpeechFallback(clean);
+      };
+      try {
+        await audio.play();
+        pendingBlockedTtsText = '';
+        hideAudioUnlockBanner();
+      } catch (playErr) {
+        if (playErr && (playErr.name === 'NotAllowedError' || /notallowed|interact|autoplay/i.test(String(playErr.message || '')))) {
+          showAudioUnlockBanner(clean);
+        }
+      }
+    } catch (_) {
+      speakWithWebSpeechFallback(clean);
+    }
   }
+
+  window.unlockBrowserAudio = async function (playSample) {
+    hideAudioUnlockBanner();
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        const ctx = new AC();
+        if (ctx.state === 'suspended') await ctx.resume();
+        try { ctx.close(); } catch (_) {}
+      }
+    } catch (_) {}
+    const replayText = pendingBlockedTtsText || (playSample ? '浏览器语音播报已解锁，Desk Core 已就绪。' : '');
+    pendingBlockedTtsText = '';
+    if (el('btnQsUnlockAudio')) el('btnQsUnlockAudio').textContent = '✅ 语音已解锁';
+    if (replayText) {
+      await playBrowserTts(replayText);
+    }
+    if (typeof showToast === 'function') showToast('🔊 浏览器语音播报已解锁');
+  };
+
+  function buildQuickstartMcpJson() {
+    const origin = (typeof location !== 'undefined' && /^https?:/.test(location.origin)) ? location.origin : 'http://127.0.0.1:8890';
+    return JSON.stringify({
+      mcpServers: {
+        'desk-core': {
+          command: 'node',
+          args: ['/path/to/desk-core/mcp/server.js'],
+          env: {
+            DESK_CORE_URL: origin,
+            DESK_CORE_TOKEN: '<查看 data/auth-token 或你的 DESK_CORE_TOKEN>'
+          }
+        }
+      }
+    }, null, 2);
+  }
+
+  window.openQuickstartModal = function () {
+    const pre = el('qsMcpSnippet');
+    if (pre) pre.textContent = buildQuickstartMcpJson();
+    if (el('modalCore')) el('modalCore').classList.remove('open');
+    if (typeof openModal === 'function') openModal('modalQuickstart');
+    else if (el('modalQuickstart')) el('modalQuickstart').classList.add('open');
+  };
+
+  window.dismissQuickstart = function (closeModalToo) {
+    try { localStorage.setItem('deskCore_onboardingDone', '1'); } catch (_) {}
+    const b = el('coreQuickstartBanner');
+    if (b) b.style.display = 'none';
+    if (closeModalToo) {
+      if (typeof closeModal === 'function') closeModal('modalQuickstart');
+      else if (el('modalQuickstart')) el('modalQuickstart').classList.remove('open');
+    }
+  };
+
+  window.copyQuickstartMcpJson = async function () {
+    const txt = buildQuickstartMcpJson();
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(txt);
+        if (typeof showToast === 'function') showToast('📋 已复制 MCP JSON 配置');
+        return;
+      }
+    } catch (_) {}
+    if (typeof showToast === 'function') showToast('请手动选中上方 JSON 复制');
+  };
+
+  window.triggerQuickstartDemoAsk = async function () {
+    if (typeof closeModal === 'function') closeModal('modalQuickstart');
+    else if (el('modalQuickstart')) el('modalQuickstart').classList.remove('open');
+    try {
+      const res = await getFetcher()('./api/voice/ask', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: '确认批准 Desk Core 首次具身审批测试吗？',
+          kind: 'confirm',
+          riskLevel: 'low',
+          timeoutSec: 25,
+          source: 'Quickstart',
+          wait: false
+        })
+      });
+      const d = await res.json();
+      if (d && d.ok) {
+        if (typeof showToast === 'function') showToast('⚡ 已触发测试审批卡片，请点击下方确认或拒绝');
+      } else {
+        if (typeof showToast === 'function') showToast((d && d.msg) || '触发测试失败');
+      }
+    } catch (_) {
+      if (typeof showToast === 'function') showToast('触发测试审批失败');
+    }
+  };
 
   function hideAskApprovalCard() {
     activeBrowserAsk = null;
@@ -1121,12 +1304,14 @@
   window.submitBrowserAskDecision = async function (approved) {
     if (!activeBrowserAsk || !activeBrowserAsk.askId) return;
     const askId = activeBrowserAsk.askId;
+    const browserNonce = activeBrowserAsk.browserNonce || '';
     try {
       const res = await getFetcher()('./api/voice/ask/reply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           askId,
+          browserNonce,
           answered: !!approved,
           approved: !!approved,
           inputMethod: 'browser',
@@ -1156,12 +1341,14 @@
       return;
     }
     const askId = activeBrowserAsk.askId;
+    const browserNonce = activeBrowserAsk.browserNonce || '';
     try {
       const res = await getFetcher()('./api/voice/ask/reply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           askId,
+          browserNonce,
           answered: true,
           inputMethod: 'browser',
           text: txt,
@@ -1172,6 +1359,9 @@
         hideAskApprovalCard();
         stopBrowserAudio();
         if (typeof showToast === 'function') showToast('📤 回复已送达 Agent');
+      } else {
+        const err = await res.json().catch(() => ({}));
+        if (typeof showToast === 'function') showToast(err.msg || '发送回复失败');
       }
     } catch (_) {
       if (typeof showToast === 'function') showToast('发送回复失败');
@@ -1320,5 +1510,13 @@
     if (document.visibilityState === 'hidden') stopVoiceSse();
     else startVoiceSse();
   });
+  // 首次访问真实部署时展示非阻塞轻量上手胶囊（可一键体验或关闭，不遮挡时钟）
+  try {
+    const isDemoMode = typeof IS_DEMO !== 'undefined' && IS_DEMO;
+    if (!isDemoMode && !localStorage.getItem('deskCore_onboardingDone')) {
+      const qsBanner = el('coreQuickstartBanner');
+      if (qsBanner) qsBanner.style.display = 'inline-flex';
+    }
+  } catch (_) {}
   startVoiceSse();
 })();

@@ -47,14 +47,22 @@ function createAuditLogStore({ filePath, maxEntries = 200 } = {}) {
 
   function compactDiskIfNeeded() {
     if (!logFile) return;
+    const dir = path.dirname(logFile);
+    const tmp = `${logFile}.tmp.${process.pid}.${Date.now()}`;
+    const content = memoryRing.map(x => JSON.stringify(x)).join('\n') + (memoryRing.length ? '\n' : '');
     try {
-      const dir = path.dirname(logFile);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      const content = memoryRing.map(x => JSON.stringify(x)).join('\n') + (memoryRing.length ? '\n' : '');
-      const tmp = `${logFile}.tmp.${process.pid}.${Date.now()}`;
       fs.writeFileSync(tmp, content, 'utf8');
-      fs.renameSync(tmp, logFile);
-    } catch (_) {}
+      try {
+        fs.renameSync(tmp, logFile);
+      } catch (_) {
+        // Windows 杀毒/索引瞬时锁文件回退直接覆盖并清理临时文件，防止残留 .tmp
+        fs.writeFileSync(logFile, content, 'utf8');
+        try { fs.unlinkSync(tmp); } catch (__) {}
+      }
+    } catch (_) {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (__) {}
+    }
   }
 
   function append(raw) {

@@ -67,10 +67,9 @@ volatile bool gWifiConnecting = false;
 volatile bool gWifiConnectedEvent = false;
 volatile uint8_t gWifiLastReason = 0;
 
-// 服务端最近下发的待批 askId（由 HTTP 响应体回填，带 15s TTL 防陈旧误批）
+// 服务端最近下发的待批 askId（由 HTTP 响应体回填，带 5s TTL 防陈旧误批）
 char gLastPendingAskId[64] = "";
 unsigned long gLastPendingAskMs = 0;
-bool gLastPendingConfirm = false;
 
 // 断网/队列满时的单槽旋钮事件暂存（仅在 loop() 单线程读写，且按钮优先于旋转）
 bool hasPendingKnob = false;
@@ -239,9 +238,26 @@ void sendReportBlocking(const SensorReportMsg &msg) {
     }
     int code = http.POST((uint8_t*)json, strlen(json));
     if (code >= 200 && code < 300) {
-      String body = http.getString();
-      // 轻量解析响应中的 pendingAsk.askId 与 confirm 标志（零外部 JSON 库依赖）
-      const char* resp = body.c_str();
+      // 有界读取响应体（最多 512 字节），避免大响应或异常流引起 ESP32 堆碎片与 OOM
+      char resp[513];
+      size_t rLen = 0;
+      WiFiClient* stream = http.getStreamPtr();
+      if (stream != nullptr) {
+        unsigned long readStart = millis();
+        while ((stream->connected() || stream->available() > 0) && rLen < sizeof(resp) - 1 && (millis() - readStart) < 400) {
+          int avail = stream->available();
+          if (avail > 0) {
+            size_t toRead = (size_t)avail;
+            if (toRead > sizeof(resp) - 1 - rLen) toRead = sizeof(resp) - 1 - rLen;
+            int got = stream->readBytes(resp + rLen, toRead);
+            if (got > 0) rLen += (size_t)got;
+          } else {
+            delay(2);
+          }
+        }
+      }
+      resp[rLen] = '\0';
+      // 轻量解析响应中的 pendingAsk.askId（零外部 JSON 库依赖）
       const char* pAsk = strstr(resp, "\"pendingAsk\":{\"askId\":\"");
       if (pAsk != nullptr) {
         const char* idStart = pAsk + strlen("\"pendingAsk\":{\"askId\":\"");
@@ -253,14 +269,12 @@ void sendReportBlocking(const SensorReportMsg &msg) {
           memcpy(gLastPendingAskId, idStart, len);
           gLastPendingAskId[len] = '\0';
           gLastPendingAskMs = millis();
-          gLastPendingConfirm = (strstr(pAsk, "\"kind\":\"confirm\"") != nullptr);
           portEXIT_CRITICAL(&gKnobMux);
         }
         setBoardLed(36, 22, 0); // 呼吸琥珀：存在待审批提问
       } else {
         portENTER_CRITICAL(&gKnobMux);
         gLastPendingAskId[0] = '\0';
-        gLastPendingConfirm = false;
         portEXIT_CRITICAL(&gKnobMux);
         if (strstr(resp, "\"action\":\"ask_confirmed\"") != nullptr) setBoardLed(0, 40, 8);
         else if (strstr(resp, "\"action\":\"ask_rejected\"") != nullptr || strstr(resp, "\"action\":\"high_risk_blocked\"") != nullptr) setBoardLed(40, 4, 4);
@@ -303,10 +317,10 @@ bool enqueueReport(bool presenceNow, const char* knobEvent = nullptr, int knobSt
     strncpy(msg.knobEvent, knobEvent, sizeof(msg.knobEvent) - 1);
     msg.knobEvent[sizeof(msg.knobEvent) - 1] = '\0';
     msg.knobSteps = knobSteps > 0 ? knobSteps : 1;
-    // 按钮审批事件若存在 15s 内最新已知 pendingAskId，则显式绑定以防临界切换误批
+    // 按钮审批事件仅在 5s 内新鲜已知 pendingAskId 时显式绑定，避免陈旧被动心跳误绑已过期提问
     if (isPriorityButtonEvent(msg.knobEvent)) {
       portENTER_CRITICAL(&gKnobMux);
-      if (gLastPendingAskId[0] != '\0' && (msg.createdMs - gLastPendingAskMs) <= 15000) {
+      if (gLastPendingAskId[0] != '\0' && (msg.createdMs - gLastPendingAskMs) <= 5000) {
         strncpy(msg.askId, gLastPendingAskId, sizeof(msg.askId) - 1);
         msg.askId[sizeof(msg.askId) - 1] = '\0';
       }

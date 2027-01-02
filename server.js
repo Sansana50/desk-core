@@ -1,6 +1,6 @@
 // =========================================================================
-// Desk Core v1.7.0 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + 离线声纹连续对话语音助手引擎
-// 零第三方依赖纯 Node.js（支持安卓平板 Termux / Linux 小盒子 / Windows / macOS）
+// Desk Core v2.0.0 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + MCP 物理/浏览器审批总线
+// 轻量纯 Node.js 后端内核（零 npm 第三方依赖，支持 Docker / Termux / Linux / Windows / macOS）
 //
 // 模块分层：
 //   - src/security.js      : 私网/Tailscale 白名单、常量时间鉴权、SSRF 防护、原子 JSON I/O
@@ -67,9 +67,10 @@ const { createMiHealthStore } = require('./src/mi-health');
 const { readEdgeMemory } = require('./src/edge-telemetry');
 const { createAuditLogStore } = require('./src/audit-log');
 const { createVoiceBus } = require('./src/voice-bus');
-const { synthesizeWithFallback } = require('./src/tts-router');
+const { synthesizeWithFallback, isSafeTtsEndpointUrl } = require('./src/tts-router');
+const { sanitizeSpeakerByOrigin } = require('./src/ai/actions');
 
-const CORE_VERSION = '1.8.0';
+const CORE_VERSION = '2.0.0';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const PUBLIC_PREFIX = PUBLIC_DIR + path.sep;
@@ -665,7 +666,7 @@ function sampleEdgeTelemetry() {
 // ==================== 构造统一对外 /api/status ====================
 let localClipboardCache = '';
 
-function buildUnifiedStatus() {
+function buildUnifiedStatus({ includeBrowserNonce = false } = {}) {
   const pc = pcState.online && pcState.status ? pcState.status : null;
   const mergedNotifies = getMergedNotifications();
   const sensors = getSensorsSummary();
@@ -756,7 +757,7 @@ function buildUnifiedStatus() {
       voice: isExtEnabled('voice') ? voiceBus.getVoiceState() : { ...voiceBus.getVoiceState(), state: 'idle', ask: null, disabled: true },
       voiceClients: getConnectedVoiceClientCount(),
       uiClients: getConnectedUiClientCount(),
-      activeAsk: isExtEnabled('voice') ? voiceBus.getActiveAskSnapshot() : null,
+      activeAsk: isExtEnabled('voice') ? voiceBus.getActiveAskSnapshot({ includeBrowserNonce }) : null,
       voicePrefs: normalizeVoicePrefs(appConfig.voice),
       memory: assistant.getMemoryStats(),
       lifeMemory: { ...lifeMemory.getSummary(), disabled: !isExtEnabled('lifeMemory') },
@@ -770,11 +771,47 @@ function buildUnifiedStatus() {
 }
 
 // ==================== 局域网地址发现与扫码页 ====================
+function escapeHtml(raw) {
+  return String(raw == null ? '' : raw)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function resolveAdvertisedPublicUrl() {
+  const raw = String(process.env.DESK_CORE_PUBLIC_HOST || process.env.DESK_ADVERTISE_HOST || '').trim();
+  if (!raw) return null;
+  try {
+    const withScheme = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`;
+    const u = new URL(withScheme);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (!u.port) u.port = String(PORT);
+    const cleanUrl = `${u.protocol}//${u.host}/`;
+    return {
+      type: 'lan',
+      iface: 'PUBLIC_HOST',
+      label: '宿主机 / 外部地址',
+      ip: u.hostname,
+      url: cleanUrl,
+      priority: 0
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
 function getNetworkUrls({ embedToken = '' } = {}) {
   const ifaces = os.networkInterfaces();
   const lanList = [];
   const tsList = [];
   const seen = new Set();
+  const advertised = resolveAdvertisedPublicUrl();
+  if (advertised) {
+    seen.add(advertised.ip);
+    lanList.push(advertised);
+  }
   for (const [name, addrs] of Object.entries(ifaces)) {
     if (!Array.isArray(addrs)) continue;
     const isVirtual = /vEthernet|WSL|Hyper-V|VMware|VirtualBox|Loopback|Docker|Bluetooth|dummy|rmnet/i.test(name);
@@ -818,14 +855,19 @@ function renderCoreQrConnectPage({ embedToken = '', authRequired = false } = {})
     : (authRequired
       ? `<div class="tip" style="border-color:rgba(245,158,11,.35);color:#fde68a">🔒 <b>已启用口令保护</b>：请在本机打开 <code>http://127.0.0.1:${PORT}/qr</code> 扫码自动配对，或在设置中手动输入 <code>DESK_CORE_TOKEN</code>。</div>`
       : '');
-  const cards = urls.length ? urls.map(u => `
+  const cards = urls.length ? urls.map(u => {
+    const safeType = u.type === 'tailscale' ? 'tailscale' : 'lan';
+    const safeIface = escapeHtml(u.iface);
+    const safeUrl = escapeHtml(u.url);
+    return `
     <div class="card">
-      <div class="badge ${u.type}">${u.type === 'tailscale' ? 'Tailscale 异地/内网' : '局域网 Wi-Fi / LAN'}</div>
+      <div class="badge ${safeType}">${safeType === 'tailscale' ? 'Tailscale 异地/内网' : '局域网 Wi-Fi / LAN'}</div>
       <div class="qr">${u.qrSvg}</div>
-      <div class="iface">${u.iface}</div>
-      <a class="url" href="${u.url}" target="_blank">${u.url}</a>
+      <div class="iface">${safeIface}</div>
+      <a class="url" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${safeUrl}</a>
     </div>
-  `).join('') : `<div class="empty">未检测到可用局域网 IPv4 地址。<br/>本机访问：<a class="url" href="http://127.0.0.1:${PORT}/">http://127.0.0.1:${PORT}/</a></div>`;
+  `;
+  }).join('') : `<div class="empty">未检测到可用局域网 IPv4 地址。<br/>本机访问：<a class="url" href="http://127.0.0.1:${PORT}/">http://127.0.0.1:${PORT}/</a></div>`;
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>Desk Core · 扫码连接 / QR Connect</title>
 <style>
@@ -1049,7 +1091,7 @@ function createDeskCoreServer() {
     if (urlPath === '/api/status' && req.method === 'GET') {
       const ua = String((req.headers && req.headers['user-agent']) || '');
       if (/Mozilla|Chrome|Safari|WebKit/i.test(ua)) voiceBus.markUiSeen();
-      return sendJson(res, 200, buildUnifiedStatus());
+      return sendJson(res, 200, buildUnifiedStatus({ includeBrowserNonce: true }));
     }
 
     if (urlPath === '/api/widgets' && req.method === 'GET') {
@@ -1200,10 +1242,14 @@ function createDeskCoreServer() {
       const body = await readBody(req, res);
       if (!body) return;
       const incoming = body.voice || body;
+      const hasForwardHdr = !!(req.headers && (req.headers['x-forwarded-for'] || req.headers.forwarded));
+      const canEditEnrolled = !hasForwardHdr && isSafeLoopbackBypass(req, remoteIp);
       appConfig.voice = normalizeVoicePrefs({
         ...appConfig.voice,
         ...incoming,
-        knownEnrolledCount: incoming.knownEnrolledCount !== undefined ? incoming.knownEnrolledCount : appConfig.voice.knownEnrolledCount
+        knownEnrolledCount: (canEditEnrolled && incoming.knownEnrolledCount !== undefined)
+          ? incoming.knownEnrolledCount
+          : appConfig.voice.knownEnrolledCount
       });
       saveConfig(CONFIG_FILE, appConfig);
       return sendJson(res, 200, { ok: true, voice: appConfig.voice, msg: '语音交互偏好已保存并同步' });
@@ -1354,12 +1400,15 @@ function createDeskCoreServer() {
           rateOverride: rate,
           pitchOverride: pitch,
           edgeSynthesizer: edgeTts.synthesizeEdgeTts,
-          timeoutMs: 8500
+          timeoutMs: 8500,
+          selfPort: PORT
         });
         res.writeHead(200, {
           'Content-Type': synth.contentType || 'audio/mpeg',
           'Content-Length': synth.buffer.length,
           'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Disposition': 'inline',
           'X-TTS-Provider': synth.usedProvider || 'edge',
           'X-TTS-Fallback': synth.fallbackUsed ? '1' : '0',
           'X-Voice-Cancel-Seq': String(voiceBus.getVoiceCancelSeq())
@@ -1446,8 +1495,8 @@ function createDeskCoreServer() {
       voiceBus.registerSseClient(res, role, cleanup);
       try {
         res.write(`event: voice\ndata: ${JSON.stringify({ voice: voiceBus.getVoiceState(), compute: pcDock.getComputeRouteInfo() })}\n\n`);
-        // 若连接时已有活跃审批/提问，立刻同步给刚连上的 UI/语音端，确保页面刷新零丢失
-        const activeAsk = voiceBus.getActiveAskSnapshot();
+        // 若连接时已有活跃审批/提问，立刻同步给刚连上的 UI 端（附带 browserNonce），确保页面刷新零丢失
+        const activeAsk = voiceBus.getActiveAskSnapshot({ includeBrowserNonce: role === 'ui' });
         if (activeAsk && role === 'ui') {
           res.write(`event: ask\ndata: ${JSON.stringify(activeAsk)}\n\n`);
         }
@@ -1573,7 +1622,11 @@ function createDeskCoreServer() {
         source,
         wakeWord,
         wakeScreen,
-        fallbackNotify
+        fallbackNotify,
+        securitySnapshot: {
+          voiceprintPolicy: normalizeAiRouter(appConfig.aiRouter).voiceprintPolicy,
+          knownEnrolledCount: normalizeVoicePrefs(appConfig.voice).knownEnrolledCount
+        }
       });
       if (enq.immediate) {
         return sendJson(res, 200, enq.immediate);
@@ -1625,6 +1678,9 @@ function createDeskCoreServer() {
     }
 
     if (urlPath === '/api/voice/ask/reply' && req.method === 'POST') {
+      if (!isExtEnabled('voice')) {
+        return sendJson(res, 503, { ok: false, disabled: true, settled: false, msg: 'AI 语音助手拓展已关闭' });
+      }
       const body = await readBody(req, res, { maxBytes: 32 * 1024, tooLargeMsg: '回复内容过大' });
       if (!body) return;
       const askId = String(body.askId || '').trim();
@@ -1639,16 +1695,56 @@ function createDeskCoreServer() {
       const hasApprovedFlag = typeof body.approved === 'boolean';
       const answered = body.answered === true && (text.length > 0 || (inputMethod === 'browser' && hasApprovedFlag));
       const reason = String(body.reason || (inputMethod === 'browser' ? (body.approved === false ? 'browser_reject' : 'browser_reply') : (answered ? 'ok' : 'empty'))).trim().slice(0, 32);
-      const speaker = inputMethod === 'browser'
-        ? { channel: 'browser-hud', verified: true, isOwner: null, score: null }
-        : (body.speaker && typeof body.speaker === 'object' ? body.speaker : null);
 
-      // 语音回复侧补齐 voiceprintPolicy 与 riskLevel === 'high' 守卫（与小七日常对话安全边界一致）
-      if (activeEntry && inputMethod === 'voice' && answered) {
-        const vpPolicy = normalizeAiRouter(appConfig.aiRouter).voiceprintPolicy;
-        const enrolledCount = normalizeVoicePrefs(appConfig.voice).knownEnrolledCount;
-        const requireOwner = enrolledCount > 0 && vpPolicy !== 'off' && (activeEntry.riskLevel === 'high' || vpPolicy === 'strict');
-        if (requireOwner && !(speaker && speaker.isOwner === true)) {
+      // P0-1b 根治：浏览器审批通道必须校验一次性绑定当前 askId 的 browserNonce，禁止 ESP32 等局域网节点伪造 browser 跳过声纹
+      if (activeEntry && inputMethod === 'browser') {
+        if (!voiceBus.verifyBrowserAskNonce(askId, body.browserNonce)) {
+          auditLog.append({
+            type: 'voice_ask_nonce_blocked',
+            askId,
+            kind: activeEntry.kind,
+            riskLevel: activeEntry.riskLevel,
+            source: activeEntry.source,
+            reason: 'invalid_browser_nonce'
+          });
+          return sendJson(res, 403, {
+            ok: false,
+            askId,
+            settled: false,
+            reason: 'invalid_browser_nonce',
+            msg: '浏览器审批凭证无效或已过期，请刷新桌面界面后重试'
+          });
+        }
+      }
+
+      let speaker = null;
+      if (inputMethod === 'browser') {
+        speaker = { channel: 'browser-hud', verified: true, isOwner: null, score: null };
+      } else {
+        const hasForwardHdr = !!(req.headers && (req.headers['x-forwarded-for'] || req.headers.forwarded));
+        const isLocalVoice = !hasForwardHdr && isSafeLoopbackBypass(req, remoteIp);
+        const hasValidVoiceNonce = voiceBus.verifyVoiceAskNonce(askId, body.voiceNonce);
+        // P0-1c 根治：无论是否开启全局口令，本机回环的 Desk Voice APK 均可同步真实声纹库容量
+        if (isLocalVoice && body.speaker && Number.isInteger(Number(body.speaker.enrolledCount))) {
+          const nextCnt = Math.max(0, Math.min(50, parseInt(body.speaker.enrolledCount, 10) || 0));
+          if (nextCnt !== appConfig.voice.knownEnrolledCount) {
+            appConfig.voice = normalizeVoicePrefs({ ...appConfig.voice, knownEnrolledCount: nextCnt });
+            saveConfig(CONFIG_FILE, appConfig);
+          }
+        }
+        const snap = (activeEntry && activeEntry.securitySnapshot) || {};
+        const vpPolicy = snap.voiceprintPolicy || normalizeAiRouter(appConfig.aiRouter).voiceprintPolicy;
+        const snapEnrolled = Math.max(Number(snap.knownEnrolledCount) || 0, normalizeVoicePrefs(appConfig.voice).knownEnrolledCount);
+        // 语音通道来源可信校验：本机回环（且若携带 voiceNonce 则须校验通过）或局域网有效 role=voice 能力令牌
+        const voiceNonceMismatch = body.voiceNonce !== undefined && String(body.voiceNonce || '').trim() !== '' && !hasValidVoiceNonce;
+        const isTrustedVoiceOrigin = !voiceNonceMismatch && (isLocalVoice || hasValidVoiceNonce);
+        speaker = sanitizeSpeakerByOrigin(body.speaker, {
+          isTrustedOrigin: isTrustedVoiceOrigin,
+          knownEnrolledCount: snapEnrolled
+        });
+        const effEnrolled = Math.max(snapEnrolled, speaker.enrolledCount || 0);
+        const requireOwner = effEnrolled > 0 && vpPolicy !== 'identify' && vpPolicy !== 'off' && (activeEntry && (activeEntry.riskLevel === 'high' || vpPolicy === 'strict'));
+        if (activeEntry && answered && requireOwner && !speaker.isOwner) {
           auditLog.append({
             type: 'voice_ask_vp_blocked',
             askId,
@@ -1697,8 +1793,17 @@ function createDeskCoreServer() {
       }
       const body = await readBody(req, res);
       if (!body) return;
-      const vs = updateVoiceState(body);
-      return sendJson(res, 200, { ok: true, voice: vs, cancelSeq: voiceBus.getVoiceCancelSeq() });
+      const resState = voiceBus.updateVoiceState(body, { fromClient: true });
+      if (resState.conflict) {
+        return sendJson(res, 409, {
+          ok: false,
+          conflict: true,
+          voice: resState.voice,
+          cancelSeq: voiceBus.getVoiceCancelSeq(),
+          msg: '当前存在活跃的审批/提问，已保护状态不被外部客户端覆盖'
+        });
+      }
+      return sendJson(res, 200, { ok: true, voice: resState.voice, cancelSeq: voiceBus.getVoiceCancelSeq() });
     }
 
     // 一键打断 / 退出当前 AI 语音交互
@@ -1709,19 +1814,58 @@ function createDeskCoreServer() {
       return sendJson(res, 200, { ok: true, seq, msg: '已打断并退出语音助手' });
     }
 
-    // 测试 AI 引擎连通性
+    // 测试 AI 引擎连通性（防自定义 BaseURL 窃取已存 API Key 与云元数据 SSRF）
     if (urlPath === '/api/ai/test' && req.method === 'POST') {
       const body = await readBody(req, res);
       if (!body) return;
+      const rawIn = (body.aiRouter && typeof body.aiRouter === 'object') ? body.aiRouter : (body || {});
+      const hasExplicitGoKey = !!(rawIn.opencodeGoApiKey && rawIn.opencodeGoApiKey !== '******');
+      const hasExplicitCloudKey = !!(rawIn.cloudApiKey && rawIn.cloudApiKey !== '******');
       const mergedAi = normalizeAiRouter({
         ...appConfig.aiRouter,
-        ...(body.aiRouter || body || {})
+        ...rawIn
       });
-      if (!body.opencodeGoApiKey && !(body.aiRouter && body.aiRouter.opencodeGoApiKey)) {
-        mergedAi.opencodeGoApiKey = appConfig.aiRouter.opencodeGoApiKey;
+      const normUrl = (u) => String(u || '').trim().replace(/\/+$/, '');
+      const goBaseChanged = normUrl(mergedAi.opencodeGoBaseUrl) !== normUrl(appConfig.aiRouter.opencodeGoBaseUrl);
+      const cloudBaseChanged = normUrl(mergedAi.cloudApiBase) !== normUrl(appConfig.aiRouter.cloudApiBase);
+
+      // 校验目标 BaseURL 合法性，防止 SSRF 探测云元数据或回环递归
+      if (mergedAi.opencodeGoBaseUrl) {
+        const chkGo = isSafeTtsEndpointUrl(mergedAi.opencodeGoBaseUrl, { selfPort: PORT });
+        if (!chkGo.ok) {
+          auditLog.append({ type: 'ai_test_ssrf_blocked', provider: 'opencode-go', reason: chkGo.msg });
+          return sendJson(res, 400, { ok: false, reason: 'invalid_base_url', msg: 'OpenCode Go Base URL 校验未通过：' + chkGo.msg });
+        }
       }
-      if (!body.cloudApiKey && !(body.aiRouter && body.aiRouter.cloudApiKey)) {
-        mergedAi.cloudApiKey = appConfig.aiRouter.cloudApiKey;
+      if (mergedAi.cloudApiBase) {
+        const chkCloud = isSafeTtsEndpointUrl(mergedAi.cloudApiBase, { selfPort: PORT });
+        if (!chkCloud.ok) {
+          auditLog.append({ type: 'ai_test_ssrf_blocked', provider: 'cloud', reason: chkCloud.msg });
+          return sendJson(res, 400, { ok: false, reason: 'invalid_base_url', msg: 'Cloud API Base URL 校验未通过：' + chkCloud.msg });
+        }
+      }
+      // 严禁在更换自定义 BaseURL 时自动回填已存储的明文 API Key（防凭证外泄）
+      if (goBaseChanged && !hasExplicitGoKey && appConfig.aiRouter.opencodeGoApiKey) {
+        auditLog.append({ type: 'ai_test_key_exfil_blocked', provider: 'opencode-go', reason: 'custom_base_requires_explicit_key' });
+        return sendJson(res, 400, {
+          ok: false,
+          reason: 'custom_base_requires_explicit_key',
+          msg: '安全策略：修改自定义 OpenCode Go 地址测试时，请显式填写该地址对应的 API Key（禁止向新地址回填旧密钥）'
+        });
+      }
+      if (cloudBaseChanged && !hasExplicitCloudKey && appConfig.aiRouter.cloudApiKey) {
+        auditLog.append({ type: 'ai_test_key_exfil_blocked', provider: 'cloud', reason: 'custom_base_requires_explicit_key' });
+        return sendJson(res, 400, {
+          ok: false,
+          reason: 'custom_base_requires_explicit_key',
+          msg: '安全策略：修改自定义 Cloud API 地址测试时，请显式填写该地址对应的 API Key（禁止向新地址回填旧密钥）'
+        });
+      }
+      if (!hasExplicitGoKey) {
+        mergedAi.opencodeGoApiKey = goBaseChanged ? '' : appConfig.aiRouter.opencodeGoApiKey;
+      }
+      if (!hasExplicitCloudKey) {
+        mergedAi.cloudApiKey = cloudBaseChanged ? '' : appConfig.aiRouter.cloudApiKey;
       }
       const r = await assistant.testAiConnection(mergedAi);
       return sendJson(res, r.ok ? 200 : 502, r);
@@ -1738,11 +1882,13 @@ function createDeskCoreServer() {
       const wakeWord = String(body.wakeWord || '小七小七').trim().slice(0, 20);
       const speaker = body.speaker && typeof body.speaker === 'object' ? body.speaker : null;
       const loopbackTokRequired = isLoopbackTokenRequired(['DESK_REQUIRE_LOOPBACK_TOKEN', 'DESK_CORE_REQUIRE_LOOPBACK_TOKEN']);
-      const fromLoopback = !loopbackTokRequired && isSafeLoopbackBypass(req, remoteIp);
+      const hasForwardHdr = !!(req.headers && (req.headers['x-forwarded-for'] || req.headers.forwarded));
+      const isLocalLoopback = !hasForwardHdr && isSafeLoopbackBypass(req, remoteIp);
+      const fromLoopback = !loopbackTokRequired && isLocalLoopback;
       const isTrustedOrigin = fromLoopback || (!!expectedTok && isRequestAuthorized(req, parsedUrl, expectedTok));
 
-      // 记录本机 APK 上报的真实声纹库容量，防止外部裸请求通过省略 speaker 字段绕过已录声纹保护
-      if (fromLoopback && speaker && Number.isInteger(Number(speaker.enrolledCount))) {
+      // P0-1c 根治：只要是已通过鉴权的本机回环 Desk Voice 请求（无论是否启用全局口令），均同步真实声纹库容量
+      if (isLocalLoopback && speaker && Number.isInteger(Number(speaker.enrolledCount))) {
         const nextCnt = Math.max(0, Math.min(50, parseInt(speaker.enrolledCount, 10) || 0));
         if (nextCnt !== appConfig.voice.knownEnrolledCount) {
           appConfig.voice = normalizeVoicePrefs({ ...appConfig.voice, knownEnrolledCount: nextCnt });
@@ -2056,6 +2202,9 @@ function createDeskCoreServer() {
         }
       }
       if (act === 'demo-voice') {
+        if (voiceBus.getActiveVoiceAskId()) {
+          return sendJson(res, 409, { ok: false, conflict: true, msg: '当前存在活跃的审批/提问，请先处理或取消后再演示语音' });
+        }
         const route = pcDock.getComputeRouteInfo();
         updateVoiceState({
           state: 'listening',
@@ -2066,6 +2215,7 @@ function createDeskCoreServer() {
           speaker: null
         });
         setTimeout(() => {
+          if (voiceBus.getActiveVoiceAskId()) return;
           updateVoiceState({
             state: 'thinking',
             wakeWord: '小七小七',
@@ -2076,6 +2226,7 @@ function createDeskCoreServer() {
           });
         }, 2000);
         setTimeout(() => {
+          if (voiceBus.getActiveVoiceAskId()) return;
           const wTxt = localWeather ? `${localWeather.city} ${localWeather.tempC}°C ${localWeather.text}` : '天气就绪';
           const pcTxt = pcState.online ? `主力主机算力坞已挂载（${route.labelZh}）` : '主机当前休眠，需要时一句话即可 WOL 唤醒';
           updateVoiceState({
@@ -2088,6 +2239,7 @@ function createDeskCoreServer() {
           });
         }, 3800);
         setTimeout(() => {
+          if (voiceBus.getActiveVoiceAskId()) return;
           updateVoiceState({
             state: 'listening',
             wakeWord: '💬 继续追问',
@@ -2098,6 +2250,7 @@ function createDeskCoreServer() {
           });
         }, 6600);
         setTimeout(() => {
+          if (voiceBus.getActiveVoiceAskId()) return;
           updateVoiceState({ state: 'idle', wakeWord: '', transcript: '', reply: '', speaker: null });
         }, 11600);
         return sendJson(res, 200, { ok: true, msg: '已触发 AI 语音四边流光与免唤醒追问演示' });

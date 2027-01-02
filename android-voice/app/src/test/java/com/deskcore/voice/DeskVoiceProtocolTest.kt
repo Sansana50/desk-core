@@ -43,4 +43,22 @@ class DeskVoiceProtocolTest {
         assertTrue(multi.first().endsWith("。"))
         assertTrue(multi.joinToString("").contains("记得多喝水哦！"))
     }
+
+    @Test
+    fun voiceprintMatchResultPayloadEmitsExplicitIsOwnerContract() {
+        val owner = VoiceprintStore.MatchResult("主人", "owner", 0.91f, verified = true, enrolledCount = 2)
+        val member = VoiceprintStore.MatchResult("家人", "member", 0.88f, verified = true, enrolledCount = 2)
+        val unverified = VoiceprintStore.MatchResult("主人", "owner", 0.42f, verified = false, enrolledCount = 2)
+
+        assertTrue(owner.isOwner)
+        assertEquals(true, owner.toPayloadMap()["isOwner"])
+        assertEquals("owner", owner.toPayloadMap()["role"])
+        assertEquals(2, owner.toPayloadMap()["enrolledCount"])
+
+        assertFalse(member.isOwner)
+        assertEquals(false, member.toPayloadMap()["isOwner"])
+
+        assertFalse(unverified.isOwner)
+        assertEquals(false, unverified.toPayloadMap()["isOwner"])
+    }
 }

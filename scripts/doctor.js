@@ -62,7 +62,7 @@ async function runDoctorDiagnostics({
   httpProbe = defaultHttpProbe
 } = {}) {
   const checks = [];
-  checks.push(checkNodeVersion(18));
+  checks.push(checkNodeVersion(20));
   checks.push({ name: '数据目录写权限', ...checkDataDirWritable(dataDir) });
 
   const authDiag = diagnoseAuthToken(dataDir, {
@@ -138,6 +138,12 @@ async function runDoctorDiagnostics({
           : `PC 主机或 Desk Hub 离线 (${pcTargets.baseUrl} 不可达)，当前纯边缘自治运行`
       });
     }
+  } else {
+    checks.push({
+      name: 'PC 端 Desk Hub 联动',
+      status: 'PASS',
+      detail: '未启用 PC 联动（可选，当前以 L1 纯边缘自治模式运行）'
+    });
   }
 
   return {

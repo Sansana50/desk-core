@@ -3,12 +3,23 @@ services:
     build: .
     container_name: desk-core
     restart: unless-stopped
+    # Linux 宿主机若需局域网 UDP Wake-on-Lan 魔术包，可改用 network_mode: host 并注释 ports
     ports:
       - "${DESK_CORE_PORT:-8890}:8890"
     environment:
       - DESK_CORE_PORT=8890
       - DESK_CORE_DATA_DIR=/app/data
-      # 可选：自定义固定访问口令（留空则首次自动生成 24 位随机口令写入 ./data/auth-token）
+      # 可选：自定义固定访问口令（留空则首次自动生成 24 位随机口令写入容器卷 /app/data/auth-token）
       - DESK_CORE_TOKEN=${DESK_CORE_TOKEN:-}
+      # 可选：填写宿主机局域网 IP（如 192.168.1.50），使 /qr 扫码页直接展示宿主机地址而非 Docker 内网网桥 IP
+      - DESK_CORE_PUBLIC_HOST=${DESK_CORE_PUBLIC_HOST:-}
     volumes:
-      - ./data:/app/data
+      # 使用 Docker 命名卷以彻底避免 Linux 宿主机 root 挂载目录导致容器内 USER node EACCES
+      - desk_core_data:/app/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  desk_core_data:

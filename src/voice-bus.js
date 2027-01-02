@@ -13,6 +13,9 @@
 
 'use strict';
 
+const crypto = require('crypto');
+const { timingSafeTokenMatch } = require('./security');
+
 function createVoiceBus({
   maxSseClients = 16,
   maxVoiceSseClients = 6,
@@ -30,7 +33,8 @@ function createVoiceBus({
   const voiceAskQueue = [];
   let activeVoiceAskId = null;
 
-  let uiCmdSeq = 0;
+  // 以毫秒级基准初始化单调序列，既保证跨重启不碰撞又确保同毫秒严格单调递增
+  let uiCmdSeq = Date.now() * 1000;
   let latestUiCommand = { id: 0, cmd: '', arg: null, ts: 0 };
   const uiCmdHistory = [];
 
@@ -78,10 +82,11 @@ function createVoiceBus({
     return 'none';
   }
 
-  function broadcastSseRaw(eventName, dataObj) {
+  function broadcastSseRaw(eventName, dataObj, { onlyRole = '' } = {}) {
     if (!voiceSseClients.size) return;
     const payload = `event: ${eventName}\ndata: ${JSON.stringify(dataObj)}\n\n`;
     for (const [clientRes, meta] of Array.from(voiceSseClients.entries())) {
+      if (onlyRole && (!meta || meta.role !== onlyRole)) continue;
       try {
         clientRes.write(payload);
       } catch (_) {
@@ -127,9 +132,13 @@ function createVoiceBus({
     broadcastSseRaw('voice', { voice: vs, compute: getComputeRouteInfo() });
   }
 
-  function updateVoiceState(patch) {
+  function updateVoiceState(patch, { fromClient = false } = {}) {
     const validStates = new Set(['idle', 'listening', 'thinking', 'speaking', 'asking']);
     const nextState = validStates.has(patch.state) ? patch.state : 'idle';
+    // 状态机保护：存在活跃 MCP 审批/提问时，拒绝外部客户端用非 asking 状态抹掉当前审批卡或冲回 idle
+    if (fromClient && activeVoiceAskId && pendingVoiceAsks.has(activeVoiceAskId) && nextState !== 'asking') {
+      return { conflict: true, voice: voiceState };
+    }
     const nextSpeaker = patch.speaker !== undefined
       ? patch.speaker
       : (nextState === 'idle' ? null : voiceState.speaker);
@@ -159,12 +168,12 @@ function createVoiceBus({
       }, ttl);
       if (typeof voiceAutoClearTimer.unref === 'function') voiceAutoClearTimer.unref();
     }
-    return voiceState;
+    return fromClient ? { conflict: false, voice: voiceState } : voiceState;
   }
 
   function dispatchUiCommand(cmd, arg) {
     uiCmdSeq += 1;
-    const item = { id: Date.now() * 100 + (uiCmdSeq % 100), cmd: String(cmd || ''), arg: arg === undefined ? null : arg, ts: Date.now() };
+    const item = { id: uiCmdSeq, cmd: String(cmd || ''), arg: arg === undefined ? null : arg, ts: Date.now() };
     latestUiCommand = item;
     uiCmdHistory.push(item);
     if (uiCmdHistory.length > maxUiCmdHistory) {
@@ -180,11 +189,11 @@ function createVoiceBus({
     return uiCmdHistory.filter(x => x.id > idNum && (now - x.ts) < maxAgeMs);
   }
 
-  function getActiveAskSnapshot() {
+  function getActiveAskSnapshot({ includeBrowserNonce = false, includeVoiceNonce = false } = {}) {
     if (!activeVoiceAskId || !pendingVoiceAsks.has(activeVoiceAskId)) return null;
     const entry = pendingVoiceAsks.get(activeVoiceAskId);
     if (!entry) return null;
-    return {
+    const snap = {
       askId: entry.askId,
       prompt: entry.prompt,
       kind: entry.kind,
@@ -196,6 +205,27 @@ function createVoiceBus({
       activatedAt: entry.activatedAt,
       expiresAt: entry.expiresAt
     };
+    if (includeBrowserNonce && entry.browserNonce) {
+      snap.browserNonce = entry.browserNonce;
+    }
+    if (includeVoiceNonce && entry.voiceNonce) {
+      snap.voiceNonce = entry.voiceNonce;
+    }
+    return snap;
+  }
+
+  function verifyBrowserAskNonce(askId, candidateNonce) {
+    if (!askId || !candidateNonce) return false;
+    const entry = pendingVoiceAsks.get(askId);
+    if (!entry || !entry.browserNonce || askId !== activeVoiceAskId) return false;
+    return timingSafeTokenMatch(String(candidateNonce).trim(), entry.browserNonce);
+  }
+
+  function verifyVoiceAskNonce(askId, candidateNonce) {
+    if (!askId || !candidateNonce) return false;
+    const entry = pendingVoiceAsks.get(askId);
+    if (!entry || !entry.voiceNonce || askId !== activeVoiceAskId) return false;
+    return timingSafeTokenMatch(String(candidateNonce).trim(), entry.voiceNonce);
   }
 
   function activateVoiceAskEntry(entry) {
@@ -232,6 +262,8 @@ function createVoiceBus({
     entry.deliveryTarget = target;
     entry.activatedAt = Date.now();
     entry.expiresAt = entry.activatedAt + entry.waitMs;
+    entry.browserNonce = crypto.randomBytes(18).toString('hex');
+    entry.voiceNonce = crypto.randomBytes(18).toString('hex');
     entry.payload = {
       ...entry.payload,
       deliveryTarget: target,
@@ -251,7 +283,10 @@ function createVoiceBus({
     }, entry.waitMs);
     if (typeof entry.timer.unref === 'function') entry.timer.unref();
 
-    broadcastSseRaw('ask', entry.payload);
+    // 按角色隔离一次性能力令牌：browserNonce 仅给 role=ui，voiceNonce 仅给 role=voice，绝不向 ESP32/other 泄漏
+    broadcastSseRaw('ask', { ...entry.payload, browserNonce: entry.browserNonce }, { onlyRole: 'ui' });
+    broadcastSseRaw('ask', { ...entry.payload, voiceNonce: entry.voiceNonce }, { onlyRole: 'voice' });
+    broadcastSseRaw('ask', entry.payload, { onlyRole: 'other' });
     updateVoiceState({
       state: 'asking',
       wakeWord: entry.wakeWord,
@@ -374,7 +409,8 @@ function createVoiceBus({
     source = 'MCP',
     wakeWord = '',
     wakeScreen = true,
-    fallbackNotify = true
+    fallbackNotify = true,
+    securitySnapshot = null
   }) {
     const deliveryTarget = getAskDeliveryTarget();
     const voiceClients = getConnectedVoiceClientCount();
@@ -439,7 +475,10 @@ function createVoiceBus({
         timeoutSec: normTimeout,
         waitMs,
         fallbackNotify: fallbackNotify !== false,
+        securitySnapshot: securitySnapshot && typeof securitySnapshot === 'object' ? { ...securitySnapshot } : null,
         deliveryTarget,
+        browserNonce: '',
+        voiceNonce: '',
         payload,
         active: false,
         createdAt: Date.now(),
@@ -521,6 +560,8 @@ function createVoiceBus({
     getPendingVoiceAsk: (id) => pendingVoiceAsks.get(id) || null,
     hasPendingVoiceAsk: (id) => pendingVoiceAsks.has(id),
     getActiveAskSnapshot,
+    verifyBrowserAskNonce,
+    verifyVoiceAskNonce,
     listPendingAsks
   };
 }

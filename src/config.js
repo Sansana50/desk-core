@@ -49,9 +49,9 @@ const DEFAULT_UI_CONFIG = {
 const DEFAULT_CORE_CONFIG = {
   weather: { auto: true, city: '', lat: null, lon: null },
   pcNode: {
-    enabled: true,
+    enabled: false,
     name: 'My-PC',
-    baseUrl: 'http://192.168.1.100:8899',
+    baseUrl: '',
     mac: '',
     broadcast: '255.255.255.255',
     token: '',
@@ -59,7 +59,7 @@ const DEFAULT_CORE_CONFIG = {
     wakeServiceUrl: ''
   },
   aiRouter: {
-    provider: 'opencode',
+    provider: 'cloud',
     preferPcCompute: true,
     opencodeGoApiKey: '',
     opencodeGoModel: 'deepseek-v4.1-flash',
@@ -126,10 +126,12 @@ function normalizeUiConfig(raw) {
 function normalizePcNode(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const d = DEFAULT_CORE_CONFIG.pcNode;
+  const baseUrl = String(src.baseUrl !== undefined ? src.baseUrl : d.baseUrl).trim().replace(/\/+$/, '').slice(0, 200);
+  const enabled = src.enabled !== undefined ? (src.enabled === true) : !!baseUrl;
   return {
-    enabled: src.enabled !== false,
+    enabled,
     name: String(src.name || d.name).trim().slice(0, 40) || d.name,
-    baseUrl: String(src.baseUrl || d.baseUrl).trim().replace(/\/+$/, ''),
+    baseUrl,
     mac: String(src.mac || d.mac).trim().toUpperCase().slice(0, 32),
     broadcast: String(src.broadcast || d.broadcast).trim().slice(0, 32) || '255.255.255.255',
     token: String(src.token || '').trim().slice(0, 128),

@@ -1,14 +1,25 @@
 #!/data/data/com.termux/files/usr/bin/sh
-export PREFIX=/data/data/com.termux/files/usr
-export HOME=/data/data/com.termux/files/home
-export PATH=$PREFIX/bin:$PATH
-export LD_LIBRARY_PATH=$PREFIX/lib
-export TMPDIR=$PREFIX/tmp
+export PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+export HOME="${HOME:-/data/data/com.termux/files/home}"
+export PATH="$PREFIX/bin:$PATH"
+export LD_LIBRARY_PATH="$PREFIX/lib"
+export TMPDIR="${TMPDIR:-$PREFIX/tmp}"
 
-APP_DIR="$HOME/desk-core"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
+if [ -n "${DESK_CORE_DIR:-}" ]; then
+  APP_DIR="$DESK_CORE_DIR"
+elif [ -f "$SCRIPT_DIR/server.js" ]; then
+  APP_DIR="$SCRIPT_DIR"
+else
+  APP_DIR="$HOME/desk-core"
+fi
+
 PID_FILE="$APP_DIR/data/core.pid"
 LOG_FILE="$APP_DIR/data/core.log"
 MAX_LOG_BYTES=2097152
+NODE_BIN="$PREFIX/bin/node"
+[ -x "$NODE_BIN" ] || NODE_BIN="$(command -v node)"
+CHILD_PID=""
 
 mkdir -p "$APP_DIR/data"
 
@@ -24,6 +35,16 @@ if [ -f "$PID_FILE" ]; then
   fi
 fi
 
+cleanup_watchdog() {
+  if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
+    kill "$CHILD_PID" 2>/dev/null
+    wait "$CHILD_PID" 2>/dev/null
+  fi
+  rm -f "$PID_FILE"
+  exit 0
+}
+trap cleanup_watchdog TERM INT HUP
+
 echo $$ > "$PID_FILE"
 cd "$APP_DIR" || exit 1
 
@@ -37,8 +58,11 @@ while true; do
     fi
   fi
   START_TS=$(date +%s)
-  "$PREFIX/bin/node" "$APP_DIR/server.js" >> "$LOG_FILE" 2>&1
+  "$NODE_BIN" "$APP_DIR/server.js" >> "$LOG_FILE" 2>&1 &
+  CHILD_PID=$!
+  wait "$CHILD_PID"
   EXIT_CODE=$?
+  CHILD_PID=""
   NOW_TS=$(date +%s)
   UP_SEC=$((NOW_TS - START_TS))
   # 正常收到停止信号直接退出；运行超 60s 视为稳定后重置退避
@@ -53,3 +77,4 @@ while true; do
   BACKOFF=$((BACKOFF * 2))
   if [ "$BACKOFF" -gt 15 ]; then BACKOFF=15; fi
 done
+rm -f "$PID_FILE"

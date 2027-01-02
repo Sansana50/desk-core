@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.8.0-0ea5e9?style=flat-square" alt="Version v1.8.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.0.0-0ea5e9?style=flat-square" alt="Version v2.0.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
-  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.8.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v2.0.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D20-10b981?style=flat-square" alt="Node.js >= 20" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
@@ -148,11 +148,11 @@ git clone https://github.com/Sansana50/desk-core.git
 cd desk-core
 # Either run directly with Node.js >= 20:
 npm start
-# Or start with Docker Compose:
-docker compose up -d
+# Or start with Docker Compose (named volume avoids EACCES; set DESK_CORE_PUBLIC_HOST for LAN QR pairing):
+DESK_CORE_PUBLIC_HOST=192.168.1.50 docker compose up -d
 ```
 
-Open `http://127.0.0.1:8890/`, click the top Core status pill, and configure your PC Node (`Desk Hub`), Ethernet MAC (WOL), AI provider, and TTS voice. All settings persist locally in gitignored `data/core-config.json`.
+Open `http://127.0.0.1:8890/` and follow the built-in 3-step Quickstart Wizard to unlock browser TTS, copy your MCP JSON, and test a live approval card in under 3 minutes. All settings persist locally in gitignored `data/core-config.json`.
 
 ### Option B: 24/7 on an Android Tablet via Termux + Termux:Boot
 

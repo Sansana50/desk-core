@@ -105,6 +105,10 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
             echo "Release keystore decoded for persistent cross-release upgrades."
           else
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "::error::Release tag builds require persistent DESK_VOICE_KEYSTORE_* secrets so users can upgrade without losing voiceprint profiles."
+              exit 1
+            fi
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "::warning::DESK_VOICE_KEYSTORE_* secrets are not configured; APK will use an ephemeral debug keystore and cannot upgrade in-place across CI builds."
           fi

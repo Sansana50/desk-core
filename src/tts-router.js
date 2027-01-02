@@ -1,31 +1,65 @@
 // =========================================================================
 // Desk Core · 多源容灾 TTS 路由器 (src/tts-router.js)
 // -------------------------------------------------------------------------
-// 解决 Edge TTS 非官方微软协议单点脆弱性：
-//   - 支持 Edge Neural TTS（默认，零配置）
-//   - 支持 OpenAI-compatible /v1/audio/speech（兼容 PC 本地 Kokoro / CosyVoice /
-//     FishSpeech 或任意标准云端 TTS，既可设为首选，也可作 Edge 失效时的热备兜底）
+// 解决 Edge TTS 非官方微软协议单点脆弱性，并严格加固出站安全边界：
+//   1. 阻断云元数据、链路本地 (169.254/16, fe80::)、IPv6 映射地址与本机自端口递归；
+//   2. 禁用 3xx 重定向 (redirect: 'error') 防 SSRF 绕过；
+//   3. 强制 audio/* Content-Type 白名单 + 8MB 流式字节上限防 XSS 与旧平板 OOM。
 // =========================================================================
 
 'use strict';
 
-function isSafeTtsEndpointUrl(rawUrl) {
+const ALLOWED_AUDIO_CT_RE = /^audio\/(mpeg|mp3|wav|x-wav|ogg|opus|aac|flac|webm)$/i;
+const DEFAULT_MAX_AUDIO_BYTES = 8 * 1024 * 1024; // 8 MB 上限
+
+function normalizeHostname(rawHost) {
+  let h = String(rawHost || '').trim().toLowerCase();
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
+  const dotted = h.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (dotted) return dotted[1];
+  const hex = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hex) {
+    const hi = parseInt(hex[1], 16);
+    const lo = parseInt(hex[2], 16);
+    return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+  }
+  return h;
+}
+
+function isLoopbackHost(host) {
+  return host === 'localhost'
+    || host === '127.0.0.1'
+    || host === '::1'
+    || host.startsWith('127.');
+}
+
+function isSafeTtsEndpointUrl(rawUrl, { selfPort = 0 } = {}) {
   const s = String(rawUrl || '').trim();
-  if (!s) return { ok: false, reason: 'empty' };
+  if (!s) return { ok: false, reason: 'empty', msg: '地址不能为空' };
   let parsed;
   try {
     parsed = new URL(s);
   } catch (_) {
-    return { ok: false, reason: 'invalid_url' };
+    return { ok: false, reason: 'invalid_url', msg: 'URL 格式无效' };
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return { ok: false, reason: 'unsupported_protocol' };
+    return { ok: false, reason: 'unsupported_protocol', msg: '仅支持 http/https 协议' };
   }
-  const host = String(parsed.hostname || '').toLowerCase();
-  // 阻断云实例元数据地址（允许局域网 PC 本地 Kokoro/CosyVoice 与公网标准 API）
+  const host = normalizeHostname(parsed.hostname);
   const aliyunMeta = [100, 100, 100, 200].join('.');
-  if (host === '169.254.169.254' || host === 'metadata.google.internal' || host === aliyunMeta) {
-    return { ok: false, reason: 'blocked_metadata_host' };
+  const isBlockedMeta = host === '0.0.0.0'
+    || host === '::'
+    || host === 'metadata.google.internal'
+    || host === 'metadata'
+    || host === aliyunMeta
+    || host.startsWith('169.254.')
+    || host.startsWith('fe80:');
+  if (isBlockedMeta) {
+    return { ok: false, reason: 'blocked_metadata_host', msg: '安全限制：禁止访问云元数据或链路本地保留地址' };
+  }
+  const effPort = parsed.port ? parseInt(parsed.port, 10) : (parsed.protocol === 'https:' ? 443 : 80);
+  if (selfPort > 0 && effPort === Number(selfPort) && isLoopbackHost(host)) {
+    return { ok: false, reason: 'blocked_self_recursion', msg: '安全限制：禁止回调中枢自身端口造成递归' };
   }
   return { ok: true, url: parsed.toString().replace(/\/+$/, '') };
 }
@@ -38,6 +72,40 @@ function buildOpenAiSpeechUrl(baseUrl) {
   return `${clean}/v1/audio/speech`;
 }
 
+async function readResponseBytesBounded(resp, maxBytes = DEFAULT_MAX_AUDIO_BYTES) {
+  const contentLen = parseInt((resp.headers && resp.headers.get && resp.headers.get('content-length')) || '0', 10);
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    throw new Error(`OpenAI-compatible TTS response exceeds ${maxBytes} bytes limit`);
+  }
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.from(value);
+        total += buf.length;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch (_) {}
+          throw new Error(`OpenAI-compatible TTS response exceeds ${maxBytes} bytes limit`);
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch (_) {}
+    }
+    return Buffer.concat(chunks, total);
+  }
+  const ab = await resp.arrayBuffer();
+  const buf = Buffer.from(ab);
+  if (buf.length > maxBytes) {
+    throw new Error(`OpenAI-compatible TTS response exceeds ${maxBytes} bytes limit`);
+  }
+  return buf;
+}
+
 async function synthesizeOpenAiCompatibleTts(text, {
   baseUrl,
   apiKey = '',
@@ -45,9 +113,11 @@ async function synthesizeOpenAiCompatibleTts(text, {
   voice = 'alloy',
   speed = 1.0,
   timeoutMs = 10000,
+  selfPort = 0,
+  maxBytes = DEFAULT_MAX_AUDIO_BYTES,
   fetchImpl = fetch
 } = {}) {
-  const check = isSafeTtsEndpointUrl(baseUrl);
+  const check = isSafeTtsEndpointUrl(baseUrl, { selfPort });
   if (!check.ok) {
     throw new Error(`Invalid OpenAI TTS endpoint (${check.reason})`);
   }
@@ -63,6 +133,7 @@ async function synthesizeOpenAiCompatibleTts(text, {
     const resp = await fetchImpl(endpoint, {
       method: 'POST',
       headers,
+      redirect: 'error',
       body: JSON.stringify({
         model: String(model || 'tts-1').trim() || 'tts-1',
         input: String(text || '').trim().slice(0, 1000),
@@ -72,6 +143,9 @@ async function synthesizeOpenAiCompatibleTts(text, {
       }),
       signal: ctrl.signal
     });
+    if (resp.status >= 300 && resp.status < 400) {
+      throw new Error(`OpenAI-compatible TTS redirect blocked (HTTP ${resp.status})`);
+    }
     if (!resp.ok) {
       let errMsg = `HTTP ${resp.status}`;
       try {
@@ -80,11 +154,13 @@ async function synthesizeOpenAiCompatibleTts(text, {
       } catch (_) {}
       throw new Error(`OpenAI-compatible TTS failed (${errMsg})`);
     }
-    const ab = await resp.arrayBuffer();
-    const buf = Buffer.from(ab);
+    const rawCt = String((resp.headers && resp.headers.get && resp.headers.get('content-type')) || '').split(';')[0].trim().toLowerCase();
+    if (!ALLOWED_AUDIO_CT_RE.test(rawCt)) {
+      throw new Error(`OpenAI-compatible TTS returned disallowed Content-Type: ${rawCt || 'missing'}`);
+    }
+    const buf = await readResponseBytesBounded(resp, maxBytes);
     if (!buf.length) throw new Error('OpenAI-compatible TTS returned empty audio');
-    const ct = String(resp.headers && resp.headers.get && resp.headers.get('content-type') || 'audio/mpeg').split(';')[0].trim() || 'audio/mpeg';
-    return { buffer: buf, contentType: ct };
+    return { buffer: buf, contentType: rawCt };
   } finally {
     clearTimeout(timer);
   }
@@ -105,6 +181,8 @@ async function synthesizeWithFallback(text, {
   pitchOverride = '',
   edgeSynthesizer,
   fetchImpl = fetch,
+  selfPort = 0,
+  maxBytes = DEFAULT_MAX_AUDIO_BYTES,
   timeoutMs = 8500
 } = {}) {
   const cleanText = String(text || '').trim();
@@ -126,6 +204,8 @@ async function synthesizeWithFallback(text, {
     voice: ttsConfig.openaiVoice || 'alloy',
     speed: parseEdgeRateToSpeed(edgeOpts.rate),
     timeoutMs: Math.max(timeoutMs, 10000),
+    selfPort,
+    maxBytes,
     fetchImpl
   };
 
@@ -142,7 +222,6 @@ async function synthesizeWithFallback(text, {
     }
   }
 
-  // 默认首选 Edge TTS；若上游失效且已配置 OpenAI-compatible 端点，自动热切换到二级 TTS 避免 502 静音
   try {
     if (typeof edgeSynthesizer !== 'function') throw new Error('Edge TTS synthesizer unavailable');
     const buf = await edgeSynthesizer(cleanText, edgeOpts);
@@ -157,6 +236,8 @@ async function synthesizeWithFallback(text, {
 }
 
 module.exports = {
+  ALLOWED_AUDIO_CT_RE,
+  DEFAULT_MAX_AUDIO_BYTES,
   isSafeTtsEndpointUrl,
   buildOpenAiSpeechUrl,
   parseEdgeRateToSpeed,

@@ -36,7 +36,7 @@ if command -v pkg >/dev/null 2>&1; then
   fi
 else
   echo "[1/5] 未检测到 Termux pkg（当前可能为通用 Linux/macOS），直接检测 node 与 git ..."
-  command -v node >/dev/null 2>&1 || { echo "[ERROR] 请先安装 Node.js >= 18"; exit 1; }
+  command -v node >/dev/null 2>&1 || { echo "[ERROR] 请先安装 Node.js >= 20"; exit 1; }
   command -v git >/dev/null 2>&1 || { echo "[ERROR] 请先安装 git"; exit 1; }
 fi
 

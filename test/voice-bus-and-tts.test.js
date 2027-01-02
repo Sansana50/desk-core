@@ -204,7 +204,7 @@ test('HTTP E2E：高风险审批拦截裸旋钮、浏览器 L1 审批闭环、�
     }).then(r => r.json());
     await new Promise(r => setTimeout(r, 60));
 
-    // 3. 裸旋钮短按必须被拦截，且响应体回传 pendingAsk 供板载灯与 askId 绑定
+    // 3. 裸旋钮短按必须被拦截，且响应体回传 pendingAsk（严禁泄漏 browserNonce）
     const knobRes = await (await fetch(`${base}/api/sensor/report`, {
       method: 'POST',
       headers: hdr,
@@ -212,13 +212,48 @@ test('HTTP E2E：高风险审批拦截裸旋钮、浏览器 L1 审批闭环、�
     })).json();
     assert.equal(knobRes.knobAction.action, 'high_risk_blocked');
     assert.ok(knobRes.pendingAsk && knobRes.pendingAsk.askId);
+    assert.equal(knobRes.pendingAsk.browserNonce, undefined, 'ESP32 /api/sensor/report 绝不可泄漏 browserNonce');
 
-    // 4. 浏览器触摸确认批准
+    // 3b. P0-1b 守卫：缺少或伪造 browserNonce 的浏览器审批必须被 403 拒绝
+    const forgedBrowserResp = await fetch(`${base}/api/voice/ask/reply`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        askId: knobRes.pendingAsk.askId,
+        browserNonce: 'forged-nonce-123',
+        answered: true,
+        approved: true,
+        inputMethod: 'browser',
+        reason: 'browser_confirm'
+      })
+    });
+    assert.equal(forgedBrowserResp.status, 403);
+    const forgedJson = await forgedBrowserResp.json();
+    assert.equal(forgedJson.reason, 'invalid_browser_nonce');
+
+    // 3c. P0-2 守卫：存在活跃审批时，外部 /api/voice/state 冲回 idle 与 demo-voice 均须返回 409 Conflict
+    const clobberStateResp = await fetch(`${base}/api/voice/state`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ state: 'idle' })
+    });
+    assert.equal(clobberStateResp.status, 409);
+    const demoConflictResp = await fetch(`${base}/api/action`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ action: 'demo-voice' })
+    });
+    assert.equal(demoConflictResp.status, 409);
+
+    // 4. 从已认证 /api/status 获取绑定当前 askId 的 browserNonce 完成浏览器触摸确认批准
+    const stJson = await (await fetch(`${base}/api/status`, { headers: hdr })).json();
+    assert.ok(stJson.core.activeAsk && stJson.core.activeAsk.browserNonce, '已认证 /api/status 应提供 browserNonce');
     const replyRes = await (await fetch(`${base}/api/voice/ask/reply`, {
       method: 'POST',
       headers: hdr,
       body: JSON.stringify({
         askId: knobRes.pendingAsk.askId,
+        browserNonce: stJson.core.activeAsk.browserNonce,
         answered: true,
         approved: true,
         inputMethod: 'browser',
@@ -232,9 +267,10 @@ test('HTTP E2E：高风险审批拦截裸旋钮、浏览器 L1 审批闭环、�
     assert.equal(askDone.approved, true);
     assert.equal(askDone.inputMethod, 'browser');
 
-    // 5. 审计日志接口必须记录高风险拦截与浏览器批准两条记录
+    // 5. 审计日志接口必须记录高风险拦截、伪造 nonce 拦截与浏览器批准记录
     const auditRes = await (await fetch(`${base}/api/audit-log?limit=10`, { headers: hdr })).json();
     assert.ok(auditRes.items.some(x => x.type === 'knob_high_risk_blocked'));
+    assert.ok(auditRes.items.some(x => x.type === 'voice_ask_nonce_blocked'));
     assert.ok(auditRes.items.some(x => x.type === 'mcp_ask' && x.approved === true && x.inputMethod === 'browser'));
   } finally {
     uiSse.destroy();
@@ -246,5 +282,223 @@ test('HTTP E2E：高风险审批拦截裸旋钮、浏览器 L1 审批闭环、�
     else process.env.DESK_CORE_DATA_DIR = prevDataDir;
     delete require.cache[serverModPath];
     try { fs.rmSync(tmpDataDir, { recursive: true, force: true }); } catch (_) {}
+  }
+});
+
+test('红队回归 P0-1a/1c/3：Kotlin 原始声纹契约、全局口令下声纹库同步、跨机伪造拦截与 /api/ai/test 防 Key 外泄', async () => {
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcore-v20-rt-'));
+  const prevTok = process.env.DESK_CORE_TOKEN;
+  const prevDataDir = process.env.DESK_CORE_DATA_DIR;
+  process.env.DESK_CORE_TOKEN = 'v20-rt-secret-tok';
+  process.env.DESK_CORE_DATA_DIR = tmpDataDir;
+  const serverModPath = require.resolve('../server');
+  delete require.cache[serverModPath];
+  const { createDeskCoreServer } = require('../server');
+  const srv = createDeskCoreServer();
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const hdr = { 'Content-Type': 'application/json', 'X-DeskCore-Token': 'v20-rt-secret-tok' };
+
+  // 搭建一个“攻击者捕获服务器”，验证 /api/ai/test 绝不会向新地址回填已存密钥
+  let exfilHits = 0;
+  const trapSrv = http.createServer((req, res) => {
+    exfilHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise(r => trapSrv.listen(0, '127.0.0.1', r));
+  const trapUrl = `http://127.0.0.1:${trapSrv.address().port}/v1`;
+
+  let voiceNonceReceived = '';
+  const voiceSse = http.get(`${base}/api/voice/stream?role=voice&token=v20-rt-secret-tok`, (res) => {
+    let buf = '';
+    let curEv = '';
+    res.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) curEv = '';
+        else if (line.startsWith('event:')) curEv = line.slice(6).trim();
+        else if (line.startsWith('data:') && curEv === 'ask') {
+          try {
+            const obj = JSON.parse(line.slice(5).trim());
+            if (obj.voiceNonce) voiceNonceReceived = obj.voiceNonce;
+          } catch (_) {}
+        }
+      }
+    });
+  });
+
+  try {
+    for (let i = 0; i < 20; i++) {
+      const h = await (await fetch(`${base}/api/health`)).json();
+      if (h.voiceClients >= 1) break;
+      await new Promise(r => setTimeout(r, 25));
+    }
+
+    // 1. P0-3：保存已存 API Key 后，用自定义新 BaseURL 调用 /api/ai/test 不传 key 必须 400 且 0 出站
+    await fetch(`${base}/api/core/config`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        aiRouter: {
+          provider: 'cloud',
+          cloudApiBase: 'https://api.deepseek.com/v1',
+          cloudModel: 'deepseek-chat',
+          cloudApiKey: 'dummy-cloud-secret-val'
+        },
+        tts: {
+          provider: 'openai',
+          openaiBaseUrl: 'http://192.168.1.50:8880/v1',
+          openaiApiKey: 'dummy-tts-secret-val',
+          openaiModel: 'kokoro',
+          openaiVoice: 'zf_xiaoxiao'
+        }
+      })
+    });
+    const exfilResp = await fetch(`${base}/api/ai/test`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ provider: 'cloud', cloudApiBase: trapUrl })
+    });
+    assert.equal(exfilResp.status, 400);
+    assert.equal((await exfilResp.json()).reason, 'custom_base_requires_explicit_key');
+    assert.equal(exfilHits, 0, '绝不可向攻击者新 BaseURL 发起任何携带旧 Key 的出站请求');
+
+    const metaResp = await fetch(`${base}/api/ai/test`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ provider: 'cloud', cloudApiBase: 'http://169.254.169.254/latest', cloudApiKey: 'sk-x' })
+    });
+    assert.equal(metaResp.status, 400);
+
+    // 验证 OpenAI TTS 配置完整持久化且不回传明文 Key
+    const cfgOut = await (await fetch(`${base}/api/core/config`, { headers: hdr })).json();
+    assert.equal(cfgOut.tts.provider, 'openai');
+    assert.equal(cfgOut.tts.hasOpenaiApiKey, true);
+    assert.equal(cfgOut.tts.openaiApiKey, undefined);
+
+    // 2. P0-1c：全局口令开启时，本机回环上报 enrolledCount=2 必须生效并持久化
+    await fetch(`${base}/api/assistant/command`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        text: '现在几点了',
+        speaker: { name: '主人', role: 'owner', score: 0.92, verified: true, enrolledCount: 2 }
+      })
+    });
+    const vc = await (await fetch(`${base}/api/voice/config`, { headers: hdr })).json();
+    assert.equal(vc.voice.knownEnrolledCount, 2, '启用全局口令时本机回环仍须正常同步 knownEnrolledCount');
+
+    // 3. P0-1a：发起高风险提问并依次测试非主人、未认证、代理头伪造主人与真实 Kotlin 主人（即使不含 isOwner 字段）
+    const askP = fetch(`${base}/api/voice/ask`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ prompt: '确认重启主力机？', kind: 'confirm', riskLevel: 'high', timeoutSec: 15, source: 'Antigravity' })
+    }).then(r => r.json());
+    await new Promise(r => setTimeout(r, 80));
+    const activeSnap = (await (await fetch(`${base}/api/voice/ask`, { headers: hdr })).json()).activeAsk;
+    assert.ok(activeSnap && activeSnap.askId);
+    assert.ok(voiceNonceReceived.length >= 16, 'role=voice SSE 应收到一次性 voiceNonce');
+
+    // 非主人成员必须 403
+    const memResp = await fetch(`${base}/api/voice/ask/reply`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        askId: activeSnap.askId,
+        answered: true,
+        text: '确认',
+        speaker: { name: '家人', role: 'member', score: 0.88, verified: true, isOwner: false, enrolledCount: 2 }
+      })
+    });
+    assert.equal(memResp.status, 403);
+
+    // 伪造非回环来源 (带 X-Forwarded-For 且无有效 voiceNonce) 冒充主人必须被 sanitizeSpeakerByOrigin 降级为访客并 403
+    const spoofResp = await fetch(`${base}/api/voice/ask/reply`, {
+      method: 'POST',
+      headers: { ...hdr, 'X-Forwarded-For': '192.168.1.99' },
+      body: JSON.stringify({
+        askId: activeSnap.askId,
+        answered: true,
+        text: '确认',
+        speaker: { name: '主人', role: 'owner', score: 0.99, verified: true, isOwner: true, enrolledCount: 2 }
+      })
+    });
+    assert.equal(spoofResp.status, 403);
+
+    // 真实 Kotlin 旧版/新版 MatchResult.toJson()（即使旧版未带 isOwner 字段）在合法本机回环下必须 200 放行且推导 isOwner=true
+    const ownerResp = await fetch(`${base}/api/voice/ask/reply`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        askId: activeSnap.askId,
+        voiceNonce: voiceNonceReceived,
+        answered: true,
+        text: '确认重启',
+        speaker: { name: '主人', role: 'owner', score: 0.91, verified: true, enrolledCount: 2 }
+      })
+    });
+    assert.equal(ownerResp.status, 200);
+    const done = await askP;
+    assert.equal(done.answered, true);
+    assert.equal(done.speaker.isOwner, true);
+  } finally {
+    voiceSse.destroy();
+    if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
+    if (typeof trapSrv.closeAllConnections === 'function') trapSrv.closeAllConnections();
+    await new Promise(r => srv.close(r));
+    await new Promise(r => trapSrv.close(r));
+    if (prevTok === undefined) delete process.env.DESK_CORE_TOKEN;
+    else process.env.DESK_CORE_TOKEN = prevTok;
+    if (prevDataDir === undefined) delete process.env.DESK_CORE_DATA_DIR;
+    else process.env.DESK_CORE_DATA_DIR = prevDataDir;
+    delete require.cache[serverModPath];
+    try { fs.rmSync(tmpDataDir, { recursive: true, force: true }); } catch (_) {}
+  }
+});
+
+test('红队回归 P1：tts-router 拦截 IPv6 映射元数据/selfPort/3xx/非音频/超8MB + ui-cmd 单调递增 + 零内联 onclick XSS', async () => {
+  // 1. SSRF 变体与 selfPort 自递归拦截
+  assert.equal(isSafeTtsEndpointUrl('http://[::ffff:169.254.169.254]/v1').ok, false);
+  assert.equal(isSafeTtsEndpointUrl('http://[fe80::1]/v1').ok, false);
+  assert.equal(isSafeTtsEndpointUrl('http://0.0.0.0:8880/v1').ok, false);
+  assert.equal(isSafeTtsEndpointUrl('http://127.0.0.1:8890/v1', { selfPort: 8890 }).ok, false);
+  assert.equal(isSafeTtsEndpointUrl('http://127.0.0.1:8880/v1', { selfPort: 8890 }).ok, true);
+
+  // 2. 拦截非 audio/* MIME、>8MB 体积与强制 redirect:'error'
+    await assert.rejects(() => synthesizeWithFallback('测试', {
+      ttsConfig: { provider: 'openai', openaiBaseUrl: 'http://127.0.0.1:8880/v1', openaiModel: 'tts-1', openaiVoice: 'alloy' },
+      fetchImpl: async (_url, opts) => {
+        assert.equal(opts.redirect, 'error', '必须禁止 3xx 重定向防止 SSRF 绕过');
+        return { ok: true, status: 200, headers: { get: () => 'text/html' }, arrayBuffer: async () => Buffer.from('<script>alert(1)</script>') };
+      }
+    }), /disallowed content-type/i);
+
+    await assert.rejects(() => synthesizeWithFallback('测试', {
+      ttsConfig: { provider: 'openai', openaiBaseUrl: 'http://127.0.0.1:8880/v1', openaiModel: 'tts-1', openaiVoice: 'alloy' },
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'audio/mpeg' : String(9 * 1024 * 1024)) },
+        arrayBuffer: async () => Buffer.alloc(10)
+      })
+    }), /exceeds.*limit/i);
+
+  // 3. ui-cmd 200 次高频派发严格单调递增
+  const bus = createVoiceBus();
+  let prevId = 0;
+  for (let i = 0; i < 200; i++) {
+    const item = bus.dispatchUiCommand('wake-standby', i);
+    assert.ok(item.id > prevId, `ui-cmd id 必须严格递增: ${item.id} <= ${prevId}`);
+    prevId = item.id;
+  }
+
+  // 4. DOM XSS 静态防回归守卫：public/app.js 与 public/core-addon.js 禁止任何插值型 inline onclick="...('${...}')"
+  for (const rel of ['public/app.js', 'public/core-addon.js']) {
+    const src = fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+    assert.equal(/onclick="[^"]*\$\{/.test(src), false, `${rel} 不得包含插值型内联 onclick 事件处理，必须改用 data-* 属性`);
   }
 });

@@ -4,6 +4,23 @@
 
 ---
 
+## [2.0.0] - 2027-01-03
+
+### 安全边界彻底封口、跨端契约锁死与 3 分钟开源冷启动体验
+- **零 P0 能力令牌与跨端声纹契约加固**：
+  - 修复 Android `VoiceprintStore.MatchResult.toJson()` 缺失 `isOwner` 字段与服务端未走 `sanitizeSpeakerByOrigin()` 导致的真实主人 403 / 伪造绕过风险；引入按角色隔离的一次性能力令牌（`browserNonce` 仅给 `role=ui` SSE 与已认证 `/api/status`，`voiceNonce` 仅给 `role=voice` SSE），阻断局域网或受陷 ESP32 伪造浏览器/语音审批回复；
+  - 根治启用全局口令后 `knownEnrolledCount` 静默归零漏洞，并在 `enqueueVoiceAsk` 时快照 `voiceprintPolicy` 与 `knownEnrolledCount`；`/api/voice/ask/reply` 补齐 `voice` 拓展开关守卫，`/api/voice/config` 禁止非本机节点改写 `knownEnrolledCount`；
+  - `/api/voice/state` 与 `demo-voice` 在存在活跃审批时返回 `409 Conflict` 保护状态机不被客户端冲回 `idle`，Android `VoiceWakeService` 移除答复后盲发 `idle` 并将 `splitSentencesForTts` / `cosineSimilarity` 统一收拢至 `DeskVoiceProtocol`；
+  - `/api/ai/test` 拦截自定义 BaseURL 窃取已存明文 API Key（返回 `400` + 审计落盘）及云元数据/本机回环 SSRF；`tts-router.js` 封锁 3xx 跳转、强制 `audio/*` 与 8MB 流式上限、拦截 IPv4-mapped IPv6 元数据及 `selfPort` 自递归，`/api/tts/synthesize` 下发 `X-Content-Type-Options: nosniff`；
+  - 根除 `public/app.js`（同步双仓 `desk-hub`）、`public/core-addon.js` 与双仓 `/qr` 页面的全部内联 `onclick` 与未转义 DOM XSS 风险。
+- **开源 3 分钟冷启动体验与端到端 CI 验证**：
+  - 新增非阻塞 3 步新手上手向导（一键解锁浏览器语音 → 复制当前域名 MCP JSON → 试驾真实审批卡）、浏览器 Autoplay 拦截轻量解锁条 + Web Speech API 离线回退朗读，以及设置页 OpenAI 兼容 TTS 完整配置表单（Android 端同步保留 `openai` 选项）；
+  - 全新安装默认关闭未配置 PC 节点 (`pcNode.enabled: false`) 与 `cloud` AI 默认路由，`doctor.js` 对齐 Node `>= 20` 并将未启用 PC 联动判定为 `PASS (可选)`；
+  - `docker-compose.yml` 切换为 Docker 命名卷（根治 Linux 挂载权限 `EACCES`）、支持 `DESK_CORE_PUBLIC_HOST` 宿主机扫码地址并启用 `cap_drop: [ALL]` 与 `no-new-privileges`；CI 新增 `docker-verify` 全容器冒烟门禁，`android-apk.yml` 在正式 Tag 发布时强校验固定发布签名 Secrets；
+  - `boot-termux.sh`/`start-termux.sh`/`stop-termux.sh` 自动推导目录并捕获信号同步停止子进程；ESP32 固件改为 512B 有界读取响应体并缩短 `pendingAsk.askId` 绑定窗口至 5s。
+
+---
+
 ## [1.8.0] - 2027-01-02
 
 ### 核心架构升级：协议零倒置、具身审批驾驶舱、TTS 热备与开源 3 分钟部署
