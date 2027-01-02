@@ -120,13 +120,19 @@ jobs:
           chmod +x ./gradlew
           ./gradlew :app:assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk ../DeskVoice-arm64-release.apk
-          rm -f release.keystore
 
-      - name: Print APK signing certificate SHA-256 fingerprint
+      - name: Cleanup decoded keystore (always)
+        if: always()
         working-directory: android-voice
+        run: rm -f release.keystore
+
+      - name: Verify APK v2/v3 signing certificate SHA-256
         shell: bash
         run: |
-          keytool -printcert -jarfile ../DeskVoice-arm64-release.apk | grep -E "Owner:|SHA256:" || true
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)
+          test -n "$APKSIGNER"
+          "$APKSIGNER" verify --print-certs DeskVoice-arm64-release.apk | tee /tmp/apk-certs.txt
+          grep -q "SHA-256 digest:" /tmp/apk-certs.txt
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4

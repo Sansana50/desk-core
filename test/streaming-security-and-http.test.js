@@ -217,7 +217,12 @@ test('Desk Core HTTP Server 集成测试：全路由口令保护与 ESP32 毫米
       assert.equal((await fetch(`${base}${okPath}`, { headers: { 'X-DeskHub-Token': 'core-test-secret' } })).status, 200, `认证 GET ${okPath} 应返回 200`);
     }
 
-    // 订阅 SSE 并验证 ESP32 毫米波雷达上报 presence: true 时实时收到 wake-standby UI 指令
+    // 订阅 SSE 并验证开启 ESP32 拓展后，毫米波雷达上报 presence: true 实时收到 wake-standby UI 指令
+    await fetch(`${base}/api/extensions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DeskHub-Token': 'core-test-secret' },
+      body: JSON.stringify({ esp32: true, voice: true })
+    });
     const abortCtrl = new AbortController();
     const sseResp = await fetch(`${base}/api/voice/stream?role=ui&token=core-test-secret`, { signal: abortCtrl.signal });
     assert.equal(sseResp.status, 200);
@@ -1056,7 +1061,7 @@ test('ESP32-S3 EC11 物理审批旋钮 ↔ MCP /api/voice/ask 联动：confirm/o
     'utf8'
   );
   assert.match(voiceKt, /currentEvent\s*==\s*"ask-settled"/, 'VoiceWakeService.kt 必须监听 SSE ask-settled 事件');
-  assert.match(voiceKt, /activeExtAskId\.get\(\)\s*==\s*settledId/, 'ask-settled 仅允许打断当前匹配的 activeExtAskId');
+  assert.match(voiceKt, /shouldInterruptActiveAsk\(activeExtAskId\.get\(\),\s*settledId\)/, 'ask-settled 仅允许打断当前匹配的 activeExtAskId');
   assert.match(voiceKt, /settledExtAskIds\.contains\(extAsk\.askId\)/, '外部结算后必须跳过多余的 postAskReply 回传');
 
   // 2. 真实 HTTP 端到端验证（使用独立临时 data dir 隔离落盘验证）

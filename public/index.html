@@ -1382,7 +1382,15 @@
           🧩 <b>AI 语音 / ESP32 / 小米手环 / Muse 记忆：</b>已收拢至右上角 <b>⚙️ 设置 → 🧩 拓展</b>
         </div>
         <div class="set-save-bar">
+          <button class="mini-btn" type="button" onclick="toggleCoreAuditPanel()">📜 审批审计日志</button>
           <button class="mini-btn accent" type="button" onclick="savePcNodeConfig()">💾 保存主机节点配置</button>
+        </div>
+        <div class="core-audit-panel" id="coreAuditPanel" style="display:none;">
+          <div class="core-audit-head">
+            <span>🛡️ 近期 MCP 审批与语音拦截审计</span>
+            <button class="mini-btn" type="button" onclick="loadCoreAuditLog()">刷新</button>
+          </div>
+          <div class="core-audit-list" id="coreAuditList">点击刷新加载…</div>
         </div>
       </div>
     </div>
@@ -1412,6 +1420,28 @@
     </div>
     <button class="voice-stop-btn" id="btnVoiceStop" type="button" onclick="cancelVoiceAssistant(event)" title="打断播报并退出 AI">⏹ 退出</button>
     <div class="voice-fu-track" id="voiceFuTrack" aria-hidden="true"><div class="voice-fu-bar" id="voiceFuBar"></div></div>
+  </div>
+
+  <!-- 具身 AI 审批驾驶舱（支持 confirm 触摸/旋钮审批、open 快捷回复与 L1 零门槛纯浏览器闭环） -->
+  <div class="ask-approval-card" id="askApprovalCard" role="dialog" aria-live="polite">
+    <div class="ask-card-head">
+      <span class="ask-card-source" id="askCardSource">AI Agent</span>
+      <span class="ask-card-badge" id="askCardBadge">🎛️ 物理审批</span>
+      <span class="ask-card-risk" id="askCardRisk" style="display:none;">🛡️ 高风险</span>
+      <span class="ask-card-timer" id="askCardTimer">20s</span>
+    </div>
+    <div class="ask-card-prompt" id="askCardPrompt"></div>
+    <div class="ask-card-hint" id="askCardHint"></div>
+    <div class="ask-card-actions" id="askCardConfirmActions">
+      <button class="ask-btn approve" id="btnAskApprove" type="button" onclick="submitBrowserAskDecision(true)">✅ 确认批准</button>
+      <button class="ask-btn reject" id="btnAskReject" type="button" onclick="submitBrowserAskDecision(false)">❌ 拒绝</button>
+    </div>
+    <div class="ask-card-open" id="askCardOpenActions" style="display:none;">
+      <input class="city-input ask-open-input" id="askCardInput" type="text" maxlength="400" placeholder="直接语音回答，或在此输入回复…" />
+      <button class="ask-btn approve" id="btnAskSendText" type="button" onclick="submitBrowserAskText()">发送</button>
+      <button class="ask-btn reject" id="btnAskCancelOpen" type="button" onclick="submitBrowserAskDecision(false)">取消</button>
+    </div>
+    <div class="ask-card-track" aria-hidden="true"><div class="ask-card-progress" id="askCardProgress"></div></div>
   </div>
 
   <div class="hud-banner" id="hudBanner" onclick="onBannerClick()"></div>

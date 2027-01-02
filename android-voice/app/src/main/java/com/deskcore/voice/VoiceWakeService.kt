@@ -267,8 +267,11 @@ class VoiceWakeService : Service() {
     private val activeHttpConns = CopyOnWriteArraySet<HttpURLConnection>()
     private val ttsExecutor: ExecutorService = Executors.newFixedThreadPool(2)
     private val duckExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val speakCommandExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     @Volatile
     private var activeSseConn: HttpURLConnection? = null
+    @Volatile
+    private var sseConnected: Boolean = false
     @Volatile
     private var activeTurnCancelSeq: Int = -1
     private var engine: VoiceEngine? = null
@@ -302,7 +305,7 @@ class VoiceWakeService : Service() {
             ACTION_SPEAK_TEST -> {
                 val txt = intent.getStringExtra(EXTRA_TEXT)
                     ?: "你好呀，我是小七，现在已经切换成微软自然神经音色，听起来是不是流畅很多啦？"
-                Thread {
+                speakCommandExecutor.execute {
                     val eng = engine
                     if (eng != null && eng.isReady) {
                         interruptRequested.set(false)
@@ -312,7 +315,7 @@ class VoiceWakeService : Service() {
                     } else {
                         addLog("⚠️ 语音引擎尚未就绪，请先启动监听")
                     }
-                }.start()
+                }
                 return START_STICKY
             }
             ACTION_INTERRUPT -> {
@@ -636,6 +639,14 @@ class VoiceWakeService : Service() {
         }
     }
 
+    private fun interruptActiveAskOnly(settledId: String, reason: String) {
+        // 仅打断当前正在播报/等待录音的提问，不断开无关 HTTP 连接，不覆写队列下一题状态
+        interruptRequested.set(true)
+        engine?.stopSpeaking()
+        Log.i(TAG, "Scoped ask-settled interrupt (askId=$settledId, reason=$reason)")
+        addLog("🎛️ 当前提问 [$settledId] 已由外部结算 ($reason)")
+    }
+
     private fun startCancelSseWatcher() {
         cancelSseThread = Thread({
             while (loopActive.get()) {
@@ -656,6 +667,7 @@ class VoiceWakeService : Service() {
                         addLog("🔐 SSE 连接被拒 (401)：请在底部填写正确的 DESK_CORE_TOKEN")
                         try { Thread.sleep(6000L) } catch (_: Exception) {}
                     } else if (conn.responseCode in 200..299) {
+                        sseConnected = true
                         Log.i(TAG, "Cancel/Reminder/MCP SSE connected to ${getCoreUrl()}")
                         BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
                             var currentEvent = ""
@@ -721,10 +733,17 @@ class VoiceWakeService : Service() {
                                                     while (it.hasNext()) {
                                                         if (it.next().askId == settledId) it.remove()
                                                     }
-                                                    if (activeExtAskId.get() == settledId) {
-                                                        Log.i(TAG, "SSE received ask-settled for active askId=$settledId (reason=$reason)")
-                                                        triggerInterrupt("物理旋钮已结算 ($reason)", notifyCore = false)
+                                                    if (DeskVoiceProtocol.shouldInterruptActiveAsk(activeExtAskId.get(), settledId)) {
+                                                        interruptActiveAskOnly(settledId, reason)
                                                     }
+                                                }
+                                            } catch (_: Exception) {}
+                                        } else if (currentEvent == "ui-cmd") {
+                                            try {
+                                                val obj = JSONObject(jsonStr)
+                                                val cmd = obj.optString("cmd", "")
+                                                if (DeskVoiceProtocol.isWakeUiCommand(cmd)) {
+                                                    wakeScreenBriefly()
                                                 }
                                             } catch (_: Exception) {}
                                         }
@@ -736,6 +755,7 @@ class VoiceWakeService : Service() {
                 } catch (e: Exception) {
                     Log.w(TAG, "SSE watcher reconnecting: ${e.message}")
                 } finally {
+                    sseConnected = false
                     try { conn?.disconnect() } catch (_: Exception) {}
                     if (activeSseConn === conn) activeSseConn = null
                 }
@@ -807,7 +827,7 @@ class VoiceWakeService : Service() {
     private fun applyCoreAuth(conn: HttpURLConnection) {
         val tok = getCoreToken()
         if (tok.isNotEmpty()) {
-            conn.setRequestProperty("X-DeskHub-Token", tok)
+            conn.setRequestProperty("X-DeskCore-Token", tok)
         }
     }
 
@@ -1223,11 +1243,13 @@ class VoiceWakeService : Service() {
 
                     val extAsk = pendingAsks.poll()
                     if (extAsk != null) {
+                        // 先登记 activeExtAskId 再检查 settledExtAskIds，消灭出队与设值之间的窄窗口竞态
+                        activeExtAskId.set(extAsk.askId)
                         if (settledExtAskIds.remove(extAsk.askId)) {
+                            activeExtAskId.compareAndSet(extAsk.askId, null)
                             addLog("⏭️ 外部提问 [${extAsk.askId}] 已由外部结算，跳过播报")
                             continue
                         }
-                        activeExtAskId.set(extAsk.askId)
                         // 收到外部 Agent 语音提问时立刻后台预热 Paraformer（走 filesDir 磁盘直读）
                         eng.prewarmAsrAsync()
                         ringFrames.clear()
@@ -2358,10 +2380,10 @@ class VoiceWakeService : Service() {
             addLog("🤖 [$route$memTag] $reply")
             updateState("🔊 播报中（${getTtsLabelShort()}）：$reply")
 
-            // 播报期间开启 200ms 轻量取消序号校对（待机 0 开销），即使 SSE 瞬断也能 <=200ms 掐断播报并阻止追问
+            // SSE 断连时才开启 200ms 轻量取消序号兜底轮询，SSE 在线时零额外 HTTP 轮询开销
             val cancelPollActive = AtomicBoolean(true)
             val seqToWatch = if (baseCancelSeq >= 0) baseCancelSeq else cmdSeq
-            val cancelPoller = if (seqToWatch >= 0) {
+            val cancelPoller = if (seqToWatch >= 0 && !sseConnected) {
                 Thread({
                     while (cancelPollActive.get() && loopActive.get() && !interruptRequested.get()) {
                         try { Thread.sleep(200L) } catch (_: Exception) { break }

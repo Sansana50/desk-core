@@ -1,0 +1,10 @@
+.git
+.github
+android-voice
+hardware
+docs
+test
+data
+*.log
+*.md
+!mcp/README.md

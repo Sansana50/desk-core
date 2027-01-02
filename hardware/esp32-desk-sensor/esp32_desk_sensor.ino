@@ -45,17 +45,20 @@ struct SensorReportMsg {
   bool isKnob;
   char knobEvent[16];
   int knobSteps;
+  char askId[64];
   unsigned long createdMs;
 };
 
 QueueHandle_t gReportQueue = nullptr;
 TaskHandle_t gHttpTaskHandle = nullptr;
+portMUX_TYPE gKnobMux = portMUX_INITIALIZER_UNLOCKED;
 
 bool lastPresence = false;
 bool hasInitialReport = false;
 unsigned long lastReportMs = 0;
 unsigned long lastEdgeMs = 0;
 unsigned long lastWifiAttemptMs = 0;
+uint8_t gWifiReconnectStreak = 0;
 bool pendingCandidate = false;
 
 bool hasSht30 = false;
@@ -64,11 +67,16 @@ volatile bool gWifiConnecting = false;
 volatile bool gWifiConnectedEvent = false;
 volatile uint8_t gWifiLastReason = 0;
 
-// 断网/队列满时的单槽旋钮事件暂存（仅在 loop() 单线程读写，零数据竞争）
+// 服务端最近下发的待批 askId（由 HTTP 响应体回填，带 15s TTL 防陈旧误批）
+char gLastPendingAskId[64] = "";
+unsigned long gLastPendingAskMs = 0;
+bool gLastPendingConfirm = false;
+
+// 断网/队列满时的单槽旋钮事件暂存（仅在 loop() 单线程读写，且按钮优先于旋转）
 bool hasPendingKnob = false;
 SensorReportMsg pendingKnobMsg = {};
 
-// EC11 硬件中断状态（IRAM_ATTR 防 Flash Cache 冲突）
+// EC11 硬件中断状态（IRAM_ATTR + 双核安全 portMUX_TYPE 临界区）
 volatile int32_t isrKnobDelta = 0;
 volatile uint32_t isrLastStepUs = 0;
 unsigned long lastKnobFlushMs = 0;
@@ -79,16 +87,30 @@ bool swLongFired = false;
 unsigned long swChangedMs = 0;
 unsigned long swPressedAtMs = 0;
 
+void setBoardLed(uint8_t r, uint8_t g, uint8_t b) {
+#ifdef RGB_BUILTIN
+  rgbLedWrite(RGB_BUILTIN, r, g, b);
+#else
+  (void)r; (void)g; (void)b;
+#endif
+}
+
+bool isPriorityButtonEvent(const char* ev) {
+  return ev != nullptr && (strcmp(ev, "click") == 0 || strcmp(ev, "long_press") == 0);
+}
+
 void IRAM_ATTR onKnobClkFall() {
   uint32_t nowUs = micros();
   if ((uint32_t)(nowUs - isrLastStepUs) < 2500) return; // 2.5ms 硬件级消抖
   isrLastStepUs = nowUs;
   // CLK 下降沿时采样 DT 电平判方向（如方向相反对调 +1/-1 即可）
+  portENTER_CRITICAL_ISR(&gKnobMux);
   if (digitalRead(PIN_KNOB_DT) == HIGH) {
     isrKnobDelta = isrKnobDelta + 1;
   } else {
     isrKnobDelta = isrKnobDelta - 1;
   }
+  portEXIT_CRITICAL_ISR(&gKnobMux);
 }
 
 bool probeI2cAddr(uint8_t addr) {
@@ -138,6 +160,7 @@ void tickWifiNonBlocking(unsigned long now) {
   }
   if (WiFi.status() == WL_CONNECTED) {
     gWifiConnecting = false;
+    gWifiReconnectStreak = 0;
     return;
   }
   if (gWifiLastReason != 0) {
@@ -150,8 +173,16 @@ void tickWifiNonBlocking(unsigned long now) {
   if (lastWifiAttemptMs == 0 || (now - lastWifiAttemptMs) >= WIFI_RETRY_MS) {
     lastWifiAttemptMs = now;
     gWifiConnecting = true;
-    WiFi.reconnect();
-    Serial.println("[DeskSensor] Wi-Fi reconnecting (non-blocking)...");
+    gWifiReconnectStreak++;
+    if (gWifiReconnectStreak >= 3) {
+      gWifiReconnectStreak = 0;
+      WiFi.disconnect(false, false);
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+      Serial.println("[DeskSensor] Wi-Fi fallback re-begin (non-blocking)...");
+    } else {
+      WiFi.reconnect();
+      Serial.println("[DeskSensor] Wi-Fi reconnecting (non-blocking)...");
+    }
   }
 }
 
@@ -186,6 +217,10 @@ void sendReportBlocking(const SensorReportMsg &msg) {
   if (msg.isKnob && msg.knobEvent[0] != '\0') {
     int n = snprintf(json + offset, sizeof(json) - offset, ",\"knobEvent\":\"%s\",\"knobSteps\":%d", msg.knobEvent, msg.knobSteps);
     if (n > 0 && offset + n < (int)sizeof(json)) offset += n;
+    if (msg.askId[0] != '\0') {
+      int m = snprintf(json + offset, sizeof(json) - offset, ",\"askId\":\"%s\"", msg.askId);
+      if (m > 0 && offset + m < (int)sizeof(json)) offset += m;
+    }
   }
   if (offset + 2 <= (int)sizeof(json)) {
     json[offset++] = '}';
@@ -204,12 +239,41 @@ void sendReportBlocking(const SensorReportMsg &msg) {
     }
     int code = http.POST((uint8_t*)json, strlen(json));
     if (code >= 200 && code < 300) {
+      String body = http.getString();
+      // 轻量解析响应中的 pendingAsk.askId 与 confirm 标志（零外部 JSON 库依赖）
+      const char* resp = body.c_str();
+      const char* pAsk = strstr(resp, "\"pendingAsk\":{\"askId\":\"");
+      if (pAsk != nullptr) {
+        const char* idStart = pAsk + strlen("\"pendingAsk\":{\"askId\":\"");
+        const char* idEnd = strchr(idStart, '"');
+        if (idEnd != nullptr && idEnd > idStart) {
+          size_t len = (size_t)(idEnd - idStart);
+          if (len >= sizeof(gLastPendingAskId)) len = sizeof(gLastPendingAskId) - 1;
+          portENTER_CRITICAL(&gKnobMux);
+          memcpy(gLastPendingAskId, idStart, len);
+          gLastPendingAskId[len] = '\0';
+          gLastPendingAskMs = millis();
+          gLastPendingConfirm = (strstr(pAsk, "\"kind\":\"confirm\"") != nullptr);
+          portEXIT_CRITICAL(&gKnobMux);
+        }
+        setBoardLed(36, 22, 0); // 呼吸琥珀：存在待审批提问
+      } else {
+        portENTER_CRITICAL(&gKnobMux);
+        gLastPendingAskId[0] = '\0';
+        gLastPendingConfirm = false;
+        portEXIT_CRITICAL(&gKnobMux);
+        if (strstr(resp, "\"action\":\"ask_confirmed\"") != nullptr) setBoardLed(0, 40, 8);
+        else if (strstr(resp, "\"action\":\"ask_rejected\"") != nullptr || strstr(resp, "\"action\":\"high_risk_blocked\"") != nullptr) setBoardLed(40, 4, 4);
+        else setBoardLed(0, 0, 0);
+      }
       Serial.printf("[DeskSensor] POST %d OK -> %s\n", code, json);
     } else if (code == 401 || code == 403) {
+      setBoardLed(40, 0, 0);
       Serial.printf("[DeskSensor][AUTH] HTTP %d rejected: check DESK_CORE_TOKEN\n", code);
     } else if (code == 503) {
       Serial.println("[DeskSensor][EXT] HTTP 503: ESP32 extension disabled on Desk Core");
     } else {
+      setBoardLed(30, 0, 12);
       Serial.printf("[DeskSensor][ERR] POST failed code=%d\n", code);
     }
     http.end();
@@ -239,13 +303,30 @@ bool enqueueReport(bool presenceNow, const char* knobEvent = nullptr, int knobSt
     strncpy(msg.knobEvent, knobEvent, sizeof(msg.knobEvent) - 1);
     msg.knobEvent[sizeof(msg.knobEvent) - 1] = '\0';
     msg.knobSteps = knobSteps > 0 ? knobSteps : 1;
+    // 按钮审批事件若存在 15s 内最新已知 pendingAskId，则显式绑定以防临界切换误批
+    if (isPriorityButtonEvent(msg.knobEvent)) {
+      portENTER_CRITICAL(&gKnobMux);
+      if (gLastPendingAskId[0] != '\0' && (msg.createdMs - gLastPendingAskMs) <= 15000) {
+        strncpy(msg.askId, gLastPendingAskId, sizeof(msg.askId) - 1);
+        msg.askId[sizeof(msg.askId) - 1] = '\0';
+      }
+      portEXIT_CRITICAL(&gKnobMux);
+    }
   }
 
-  // 断网时暂存最新旋钮事件（带 10s TTL，防重连后误触发陈旧审批）
+  // 断网/队列满时暂存旋钮事件（带 10s TTL，且低优先级旋转绝不覆盖已暂存的按钮审批）
+  auto cacheKnobIfAllowed = [&]() {
+    if (!msg.isKnob) return;
+    if (hasPendingKnob && isPriorityButtonEvent(pendingKnobMsg.knobEvent) && !isPriorityButtonEvent(msg.knobEvent)) {
+      return;
+    }
+    pendingKnobMsg = msg;
+    hasPendingKnob = true;
+  };
+
   if (WiFi.status() != WL_CONNECTED) {
     if (msg.isKnob) {
-      pendingKnobMsg = msg;
-      hasPendingKnob = true;
+      cacheKnobIfAllowed();
       Serial.printf("[DeskSensor] Wi-Fi offline, cached knob event (%s)\n", msg.knobEvent);
     }
     return false;
@@ -256,8 +337,7 @@ bool enqueueReport(bool presenceNow, const char* knobEvent = nullptr, int knobSt
     return true;
   }
   if (msg.isKnob) {
-    pendingKnobMsg = msg;
-    hasPendingKnob = true;
+    cacheKnobIfAllowed();
     Serial.printf("[DeskSensor] Report queue busy, cached knob event (%s)\n", msg.knobEvent);
   }
   return false;
@@ -279,10 +359,10 @@ void flushPendingKnob(unsigned long now) {
 void tickKnobEvents(unsigned long now) {
   // 1. 旋转脉冲 120ms 合并上报
   if ((now - lastKnobFlushMs) >= KNOB_COALESCE_MS) {
-    noInterrupts();
+    portENTER_CRITICAL(&gKnobMux);
     int32_t delta = isrKnobDelta;
     isrKnobDelta = 0;
-    interrupts();
+    portEXIT_CRITICAL(&gKnobMux);
     if (delta != 0) {
       lastKnobFlushMs = now;
       int steps = abs((int)delta);
@@ -363,10 +443,11 @@ void loop() {
   }
 
   if (WiFi.status() == WL_CONNECTED && !hasInitialReport) {
-    hasInitialReport = true;
     lastPresence = pendingCandidate;
-    enqueueReport(lastPresence);
-    lastReportMs = now;
+    if (enqueueReport(lastPresence)) {
+      hasInitialReport = true;
+      lastReportMs = now;
+    }
   } else if (pendingCandidate != lastPresence && (now - lastEdgeMs) >= DEBOUNCE_MS) {
     lastPresence = pendingCandidate;
     enqueueReport(lastPresence);

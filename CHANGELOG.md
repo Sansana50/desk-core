@@ -4,15 +4,22 @@
 
 ---
 
-## [Unreleased]
+## [1.8.0] - 2027-01-02
 
-### 安全加固、运维闭环与 MCP 物理审批旋钮
-- **安全与 HTTP 健壮性毕业收口**：全部写路由统一迁移至带外 `readBodyOrReject`（防半截断连副作用与带内污染）；新增口令轮换即时踢断存量 SSE、`/api/auth/enable` 零字节快拒、Fail-Closed 保护与真实 HTTP E2E 测试（65 项全绿）。
-- **运维与发布链**：抽取共享 `src/doctor-kit.js` 与 `npm run doctor` 一键体检 CLI；新增固定 Release Keystore 签名支持（Gradle + `android-apk.yml` CI）；新增 Termux 一键引导脚本 `scripts/install-termux.sh` 与一页式架构速查 [ARCHITECTURE.md](./ARCHITECTURE.md)。
-- **MCP & ESP32-S3 物理终端闭环**：
-  - `mcp/server.js` 支持 `DESK_CORE_TOKEN_FILE` 每请求热重载与回环自动发现本地口令；
-  - `ask_user_by_voice` 拆分 `kind: "confirm" | "open"` 语义（物理旋钮短按仅批准确认型提问，返回诚实来源元数据 `channel: "esp32-knob"`，不伪造声纹满分），长按改为 scoped `ask-settled` 事件且 Android `VoiceWakeService.kt` 同步消费（立即停播停录、绝不误杀排队下一题）；
-  - `esp32_desk_sensor.ino` 升级为 FreeRTOS Core 0 异步队列上报 + 断网暂存 + Wi-Fi 事件驱动重连（兼容 ESP32 Core 4.x）+ HTTP 状态码校验；`esphome-desk-sensor.yaml` 补齐 `X-DeskCore-Token` 鉴权头。
+### 核心架构升级：协议零倒置、具身审批驾驶舱、TTS 热备与开源 3 分钟部署
+- **单点语音总线与状态机 (`src/voice-bus.js`)**：
+  - 将 SSE 客户端池、角色配额、`ui-cmd` 16 槽环形重放队列（支持 `?sinceCmd=`）、独立 `state: 'asking'` 状态与 `pendingVoiceAsks` 串行队列收拢至单点模块；
+  - `settlePendingVoiceAsk` 严格按「清理 → 写审计 → 先广播 `ask-settled` → `resolve` → 激活下一题 / 回 `idle`」执行，彻底消除多题队列时序倒置及 `timeout` / `no_voice_client` / `caller_disconnected` 三条漏发路径。
+- **具身 AI 审批驾驶舱 & L1 纯浏览器零门槛闭环**：
+  - 平板/浏览器端订阅 `ask` / `ask-settled` / `speak`，新增零 `blur` 琥珀色审批浮卡（支持 `confirm` 触摸批准/拒绝、`open` 文本回复、GPU `scaleX` 倒计时条、刷新自动恢复 `activeAsk`），在无 Android APK 的 L1 模式下支持浏览器端认证拉取音频直接播报与触摸审批；
+  - 新增 `riskLevel: "low" | "high"` 风险分级（高风险禁止裸旋钮一键批准，且语音回复强制校验 `voiceprintPolicy`）与环形 JSONL 审计账本（`src/audit-log.js`、`GET /api/audit-log` 及面板查看）。
+- **OpenAI-compatible TTS 二级容灾 (`src/tts-router.js`)**：
+  - 支持接入标准 `/v1/audio/speech`（兼容 PC 本地 Kokoro / CosyVoice / FishSpeech 或云端 TTS），作为首选或 Edge TTS 失效时的热备兜底，彻底消灭 Web 端 502 静音单点。
+- **多端闭环、CI 门禁与开源一键部署**：
+  - Android 端抽出零依赖纯逻辑 `DeskVoiceProtocol.kt` 与 JUnit 单元测试；`VoiceWakeService.kt` 串行化试听播放、消费 `ui-cmd` 亮屏、按 `activeExtAskId` 精准打断、SSE 在线时跳过冗余 200ms 轮询并统一请求头 `X-DeskCore-Token`；
+  - `.github/workflows/ci.yml` 新增 `android-verify`（每次 push/PR 真编 Release Kotlin + 跑 JUnit 单测）；`android-apk.yml` 改用 `apksigner verify --print-certs` 强制校验 v2/v3 证书并 `if: always()` 清理临时 keystore；
+  - ESP32-S3 固件升级为双核安全 `portMUX_TYPE`、按钮优先级暂存保护、解析回传 `pendingAsk.askId`、板载 `RGB_BUILTIN` 状态灯与连续重连 `WiFi.begin()` 兜底；
+  - 新增 `Dockerfile`、`docker-compose.yml`、Termux 崩溃退避 watchdog + 2MB 日志轮转，新装默认面保持干净（`esp32`/`miHealth`/`lifeMemory` 默认关闭，存量配置不受影响），Node `engines` 升至 `>=20.0.0`。
 
 ---
 

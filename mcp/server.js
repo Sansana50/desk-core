@@ -16,7 +16,7 @@ const fs = require('fs');
 const path = require('path');
 
 const SERVER_NAME = 'desk-core-mcp';
-let SERVER_VERSION = '1.7.0';
+let SERVER_VERSION = '1.8.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
   if (pkg && pkg.version) SERVER_VERSION = String(pkg.version);
@@ -69,7 +69,12 @@ const TOOLS = [
         kind: {
           type: 'string',
           enum: ['open', 'confirm'],
-          description: 'Question type: "confirm" for approval/yes-no prompts (allows physical EC11 knob short-press approval), or "open" for free-form spoken answers (default: "open").'
+          description: 'Question type: "confirm" for approval/yes-no prompts (allows physical EC11 knob short-press approval for low-risk prompts, or browser HUD touch approval), or "open" for free-form spoken/text answers (default: "open").'
+        },
+        riskLevel: {
+          type: 'string',
+          enum: ['low', 'high'],
+          description: 'Risk level for approval prompts: "high" blocks bare physical knob approval and requires owner voiceprint or authenticated screen touch confirmation (default: "low").'
         },
         timeoutSec: {
           type: 'integer',
@@ -386,15 +391,18 @@ function createMcpHandler({ coreUrl, coreToken = '', tokenFile = '', fetchImpl =
       if (!prompt) throw new Error('Parameter "prompt" is required and must be non-empty.');
       const timeoutSec = Math.max(5, Math.min(60, parseInt(args.timeoutSec, 10) || 20));
       const kind = args.kind === 'confirm' ? 'confirm' : 'open';
+      const riskLevel = args.riskLevel === 'high' ? 'high' : 'low';
+      // 预留排队等待安全裕量，避免前序提问未结束时当前调用提前 Abort
       const res = await callCoreApi('/api/voice/ask', 'POST', {
         prompt,
         kind,
+        riskLevel,
         timeoutSec,
         source: String(args.source || 'AI Agent').trim().slice(0, 24),
         wakeScreen: args.wakeScreen !== false,
         fallbackNotify: args.fallbackNotify !== false,
         wait: true
-      }, (timeoutSec + 25) * 1000);
+      }, (timeoutSec + 65) * 1000);
       return res;
     }
 

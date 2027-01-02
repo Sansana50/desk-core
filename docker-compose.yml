@@ -1,0 +1,14 @@
+services:
+  desk-core:
+    build: .
+    container_name: desk-core
+    restart: unless-stopped
+    ports:
+      - "${DESK_CORE_PORT:-8890}:8890"
+    environment:
+      - DESK_CORE_PORT=8890
+      - DESK_CORE_DATA_DIR=/app/data
+      # 可选：自定义固定访问口令（留空则首次自动生成 24 位随机口令写入 ./data/auth-token）
+      - DESK_CORE_TOKEN=${DESK_CORE_TOKEN:-}
+    volumes:
+      - ./data:/app/data

@@ -76,7 +76,11 @@ const DEFAULT_CORE_CONFIG = {
     provider: 'edge',
     edgeVoice: 'zh-CN-XiaoxiaoNeural',
     edgeRate: '+5%',
-    edgePitch: '+0Hz'
+    edgePitch: '+0Hz',
+    openaiBaseUrl: '',
+    openaiApiKey: '',
+    openaiModel: 'tts-1',
+    openaiVoice: 'alloy'
   },
   voice: {
     memoryEnabled: true,
@@ -89,7 +93,14 @@ const DEFAULT_CORE_CONFIG = {
     wakeOnPresence: true,
     standbyOnLeaveSec: 0
   },
-  extensions: { ...DEFAULT_EXTENSIONS },
+  // 全新安装默认面保持克制：保留 voice（支撑 L1 浏览器播报/审批与 MCP），
+  // 硬件/手环/Muse 等个人拓展默认关闭，避免新用户首启满屏探活噪音；存量 core-config.json 保持原样。
+  extensions: {
+    voice: true,
+    esp32: false,
+    miHealth: false,
+    lifeMemory: false
+  },
   ui: DEFAULT_UI_CONFIG
 };
 
@@ -147,20 +158,49 @@ function normalizeAiRouter(raw) {
   };
 }
 
-function normalizeTtsConfig(raw) {
+function normalizeTtsConfig(raw, prev = null) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const validProviders = new Set(['edge', 'offline']);
+  const old = prev && typeof prev === 'object' ? prev : {};
+  const validProviders = new Set(['edge', 'openai', 'offline']);
   const validVoiceIds = new Set(edgeTts.EDGE_VOICES.map(v => v.id));
-  const rateRaw = String(src.edgeRate || '+5%').trim();
+  const rateRaw = String(src.edgeRate || old.edgeRate || '+5%').trim();
   const rateOk = /^[+-]?\d{1,2}%$/.test(rateRaw) ? rateRaw : '+5%';
-  const pitchRaw = String(src.edgePitch || '+0Hz').trim();
+  const pitchRaw = String(src.edgePitch || old.edgePitch || '+0Hz').trim();
   const pitchOk = /^[+-]?\d{1,2}Hz$/.test(pitchRaw) ? pitchRaw : '+0Hz';
-  const voiceRaw = String(src.edgeVoice || 'zh-CN-XiaoxiaoNeural').trim();
+  const voiceRaw = String(src.edgeVoice || old.edgeVoice || 'zh-CN-XiaoxiaoNeural').trim();
+  const openaiBaseUrl = String(src.openaiBaseUrl !== undefined ? src.openaiBaseUrl : (old.openaiBaseUrl || '')).trim().slice(0, 240);
+  let openaiApiKey = String(old.openaiApiKey || '').trim();
+  if (src.clearOpenaiApiKey === true) {
+    openaiApiKey = '';
+  } else if (typeof src.openaiApiKey === 'string' && src.openaiApiKey.trim()) {
+    openaiApiKey = src.openaiApiKey.trim().slice(0, 240);
+  }
+  const openaiModel = String(src.openaiModel !== undefined ? src.openaiModel : (old.openaiModel || 'tts-1')).trim().slice(0, 64) || 'tts-1';
+  const openaiVoice = String(src.openaiVoice !== undefined ? src.openaiVoice : (old.openaiVoice || 'alloy')).trim().slice(0, 64) || 'alloy';
   return {
-    provider: validProviders.has(src.provider) ? src.provider : 'edge',
+    provider: validProviders.has(src.provider) ? src.provider : (validProviders.has(old.provider) ? old.provider : 'edge'),
     edgeVoice: validVoiceIds.has(voiceRaw) ? voiceRaw : 'zh-CN-XiaoxiaoNeural',
     edgeRate: rateOk,
-    edgePitch: pitchOk
+    edgePitch: pitchOk,
+    openaiBaseUrl,
+    openaiApiKey,
+    openaiModel,
+    openaiVoice
+  };
+}
+
+function sanitizeTtsConfigForPublic(raw) {
+  const cfg = normalizeTtsConfig(raw);
+  return {
+    provider: cfg.provider,
+    edgeVoice: cfg.edgeVoice,
+    edgeRate: cfg.edgeRate,
+    edgePitch: cfg.edgePitch,
+    openaiBaseUrl: cfg.openaiBaseUrl,
+    openaiModel: cfg.openaiModel,
+    openaiVoice: cfg.openaiVoice,
+    hasOpenaiApiKey: !!cfg.openaiApiKey,
+    openaiApiKeyMasked: maskSecret(cfg.openaiApiKey)
   };
 }
 
@@ -263,6 +303,7 @@ module.exports = {
   normalizePcNode,
   normalizeAiRouter,
   normalizeTtsConfig,
+  sanitizeTtsConfigForPublic,
   normalizeVoicePrefs,
   normalizeSensorAutomation,
   maskSecret,

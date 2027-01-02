@@ -6,15 +6,15 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.7.0-0ea5e9?style=flat-square" alt="Version v1.7.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.8.0-0ea5e9?style=flat-square" alt="Version v1.8.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
-  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.7.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
-  <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.8.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
+  <img src="https://img.shields.io/badge/Node.js-%3E%3D20-10b981?style=flat-square" alt="Node.js >= 20" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
 
 <p align="center">
-  <a href="./README.md">简体中文</a> | <strong>English</strong> | <a href="./CHANGELOG.md">Changelog</a>
+  <a href="./README.md">简体中文</a> | <strong>English</strong> | <a href="./ARCHITECTURE.md">Architecture</a> | <a href="./CHANGELOG.md">Changelog</a>
 </p>
 
 > **Relationship to [Desk Hub](https://github.com/Sansana50/desk-hub)**: `Desk Core` is the 24/7 central service running on your spare tablet or mini Linux box, while `Desk Hub` acts as its optional lightweight PC host agent. When your PC is asleep or powered off, `Desk Core` continues running autonomously (clock, weather, notifications, reminders, voice assistant, Wake-on-LAN); when the PC powers on, it automatically hot-mounts PC telemetry, SMTC media controls, clipboard, and optional local GPU inference.
@@ -45,7 +45,12 @@
 - Compared with ESP32 voice hardware kits (e.g., `xiaozhi-esp32`): **reuses an old Android tablet you already own**, with screen, mic, and speaker included.
 - Compared with smart-home-first panels (e.g., `Home Assistant Assist` / `dash-voice`): built specifically around a **personal desk + PC workflow** (bilingual wake words, reminders, cross-device notifications, WOL, and desktop triggers).
 
-> **Deployment note**: On Android, `Desk Core` currently runs via **Termux + browser + the `Desk Voice` companion APK**. It is geared toward tinkerers repurposing spare tablets rather than a one-tap consumer app store install.
+> **Progressive 3-Level Adoption (3-Minute Quickstart)**:
+> - **L1 · 3-Minute Browser Quickstart (Start here)**: Run `npm start` or `docker compose up -d` on your PC/Mac/Linux box, then open the QR URL on any spare tablet/phone browser to get the StandBy display + **MCP voice playback & touch approval cockpit** (no Termux or APK required; requires host online and has no offline background wake word).
+> - **L2 · 24/7 Autonomous Old Tablet**: Deploy Termux + `Desk Voice` APK on a 64-bit Android 8.0+ (`arm64-v8a`) tablet for PC-off autonomy, offline bilingual wake word, speaker filtering, and two-stage WOL.
+> - **L3 · Physical Desk Hardware**: Add an ESP32-S3 mmWave radar + EC11 rotary approval knob (~$5) for presence wake and tactile approvals.
+>
+> **Dependency scope**: The companion repo **[Desk Hub](https://github.com/Sansana50/desk-hub)** stays strictly zero-dependency; `Desk Core`'s Node server stays lightweight (no `npm install` needed), while its full edge stack includes Sherpa-ONNX models in the Android companion and optional OpenAI-compatible / Edge TTS & LLM providers.
 
 ---
 
@@ -136,12 +141,15 @@ Measured on-device via `dumpsys meminfo` (Android 8.1, Termux + Via fullscreen +
 
 ## Quick Start
 
-### Option A: Linux / macOS / Windows / SBC (Node.js >= 18)
+### Option A: L1 3-Minute Quickstart — Docker or Node.js >= 20 (Linux / macOS / Windows / SBC)
 
 ```bash
 git clone https://github.com/Sansana50/desk-core.git
 cd desk-core
-node server.js
+# Either run directly with Node.js >= 20:
+npm start
+# Or start with Docker Compose:
+docker compose up -d
 ```
 
 Open `http://127.0.0.1:8890/`, click the top Core status pill, and configure your PC Node (`Desk Hub`), Ethernet MAC (WOL), AI provider, and TTS voice. All settings persist locally in gitignored `data/core-config.json`.

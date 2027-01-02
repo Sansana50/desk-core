@@ -6,10 +6,10 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.7.0-0ea5e9?style=flat-square" alt="Version v1.7.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.8.0-0ea5e9?style=flat-square" alt="Version v1.8.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
-  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.7.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
-  <img src="https://img.shields.io/badge/Node.js-%3E%3D18%20(Zero%20Deps)-10b981?style=flat-square" alt="Node.js >= 18" />
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v1.8.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
+  <img src="https://img.shields.io/badge/Node.js-%3E%3D20-10b981?style=flat-square" alt="Node.js >= 20" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
 
@@ -45,7 +45,12 @@
 - 相比需要单独购买硬件开发板的语音伴侣（如 `xiaozhi-esp32`）：**直接复用闲置旧安卓平板**，自带大屏、麦克风与扬声器。
 - 相比围绕智能家居设计的语音面板（如 `Home Assistant Assist` / `dash-voice`）：更偏向**个人书桌与 PC 联动场景**（中文唤醒、定时提醒、跨端通知、远程开机与桌面指令）。
 
-> **诚实说明部署门槛**：当前安卓端采用 **Termux + 浏览器 + `Desk Voice` 伴侣 APK** 组合，适合愿意折腾旧平板的进阶玩家，尚未打包成免 Termux 的单 APK 产品。
+> **渐进式三层上手（3 分钟即可跑通）**：
+> - **L1 · 3 分钟纯浏览器零门槛（推荐新人先试）**：主机运行 `npm start` 或 `docker compose up -d`，任意旧平板/手机浏览器扫码即享 StandBy 屏 + **MCP 语音播报与具身触摸审批驾驶舱**（免 Termux、免装 APK；依赖主机在线，无离线后台唤醒）。
+> - **L2 · 24/7 旧平板独立自治**：在 64 位 Android 8.0+ (`arm64-v8a`) 旧平板部署 Termux + `Desk Voice` APK，实现 PC 关机仍常驻、离线中英唤醒、声纹过滤与两阶段 WOL。
+> - **L3 · 硬核物理桌搭**：接入约 ¥30 的 ESP32-S3 毫米波雷达 + EC11 物理旋钮，实现落座亮屏、旋钮物理审批与板载灯回执。
+>
+> **依赖边界诚实说明**：兄弟仓 **[Desk Hub](https://github.com/Sansana50/desk-hub)** 坚持零依赖；`Desk Core` 服务端保持轻量（无需 `npm install`），但完整形态包含端侧 Sherpa-ONNX 语音模型及可选 OpenAI-compatible / Edge TTS 与云端/本地大模型。
 
 ---
 
