@@ -26,11 +26,20 @@ function createActionRoutes(deps) {
   } = deps;
 
   async function executeCoreWebhook(urlStr, method = 'POST', rawBody = '') {
-    const urlCheck = validateExternalHttpUrl(urlStr, { selfPort: PORT, allowLocalhost: true });
+    const allowLoopback = process.env.DESK_ALLOW_WEBHOOK_LOOPBACK === '1';
+    const urlCheck = validateExternalHttpUrl(urlStr, { selfPort: PORT, allowLocalhost: allowLoopback, allowPrivateLan: true });
     if (!urlCheck.ok) throw new Error(urlCheck.msg);
     const effMethod = String(method || 'POST').toUpperCase() === 'GET' ? 'GET' : 'POST';
-    const headers = { 'User-Agent': 'DeskCore/2.1' };
-    const opts = { method: effMethod, timeoutMs: 5000, selfPort: PORT, maxBytes: 128 * 1024, headers };
+    const headers = { 'User-Agent': 'DeskCore/2.2' };
+    const opts = {
+      method: effMethod,
+      timeoutMs: 5000,
+      selfPort: PORT,
+      allowLocalhost: allowLoopback,
+      allowPrivateLan: true,
+      maxBytes: 128 * 1024,
+      headers
+    };
     if (effMethod === 'POST') {
       if (rawBody) {
         opts.body = rawBody;

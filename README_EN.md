@@ -186,7 +186,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 ## Security & Privacy Boundaries
 
 - **Network allowlist**: Only permits loopback, RFC1918 private LANs, and Tailscale (`100.64.0.0/10`). Do not expose directly to the public internet.
-- **Default-deny token auth, Fail-Closed & scoped sensor isolation**: Fresh installs automatically generate and persist a random 24-char token to `data/auth-token` (`0600`). Except `/api/health`, `/api/network`, and `/api/auth/enable`, **every `/api/*` endpoint enforces default-deny auth**; if `data/auth-token` becomes unreadable or corrupted, the server keeps its in-memory cached token or enters Fail-Closed `503` mode rather than silently falling back to unauthenticated access. In Docker bridge mode, always keep token auth enabled (never set `DESK_CORE_TOKEN=off`). To isolate ESP32 peripherals from browser/voice approvals, configure a dedicated `DESK_SENSOR_TOKEN` env var or persist it in `data/sensor-token` (`0600`, scoped strictly to `POST /api/sensor/report`; set `off` to disable); devices sharing a single `DESK_CORE_TOKEN` share that trust domain. Loopback requests are exempt with CSRF/DNS-rebinding and proxy-header guards (`Host`, `Sec-Fetch-Site`, `Origin`, `Referer`, `X-Forwarded-For`). Authenticated `/qr` pages embed `#token=...` automatically and strip it after pairing.
+- **Default-deny token auth, Fail-Closed & scoped sensor isolation**: Fresh installs automatically generate and persist a random 24-char token to `data/auth-token` (`0600`). Except `/api/health`, `/api/network`, and `/api/auth/enable`, **every `/api/*` endpoint enforces a single centralized default-deny auth gate** (verified by static route coverage tests); if `data/auth-token` becomes unreadable or corrupted, the server keeps its in-memory cached token or enters Fail-Closed `503` mode. In Docker bridge mode, always keep token auth enabled (never set `DESK_CORE_TOKEN=off`). ESP32 & ESPHome sketches default to a scoped `DESK_SENSOR_TOKEN` / `data/sensor-token` (`0600`) via `X-DeskSensor-Token` (strictly limited to `POST /api/sensor/report`, isolated from dashboard status and approvals). All browser requests and SSE streams (`public/js/sse-client.js`) authenticate via HTTP headers with zero `?token=` query strings; `/qr` embeds `#token=...` and strips it immediately on load. Outbound requests use `src/outbound-fetch.js` with connection-level DNS IP pinning, strict default-deny loopback/private-LAN policies, and real NIC self-recursion guards.
 - **Voiceprint storage & threat model**:
   - Voiceprint feature profiles (`voiceprints.json`) remain strictly on-device in private app storage and are never uploaded; runtime configs, API keys, cached weather, and `public/local-theme.css` are gitignored.
   - **Important**: CAM++ speaker recognition is designed to filter background audio and distinguish household speakers for convenience. It is **not cryptographically resistant to replay or voice-cloning attacks** and should not replace network token authentication.
@@ -222,6 +222,8 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/notify` | `GET` / `POST` | 24h notification intake with automatic OTP extraction |
 | `/api/sensor/report` | `POST` | ESP32 / IoT sensor telemetry with presence wake |
 
-## License
+## Contributing & License
+
+See **[ARCHITECTURE.md](./ARCHITECTURE.md)** and **[CONTRIBUTING.md](./CONTRIBUTING.md)** for the modular codebase map, zero-dependency rules, and shared-UI sync workflow.
 
 [MIT](./LICENSE)

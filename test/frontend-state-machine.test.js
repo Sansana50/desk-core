@@ -6,7 +6,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const APP_JS_PATH = path.resolve(__dirname, '..', 'public', 'app.js');
+const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
+const FRONTEND_SCRIPTS = [
+  'js/i18n.js',
+  'js/sse-client.js',
+  'js/settings-and-controls.js',
+  'js/demo-mode.js',
+  'app.js'
+];
 
 /**
  * 零依赖轻量浏览器环境桩：直接加载真实 public/app.js 并在内存中暴露状态机测试钩子，
@@ -216,6 +223,8 @@ function createAppSandbox({ fetchImpl, initialToken = '' } = {}) {
     setInterval: noopSetTimer,
     clearInterval: noopClearTimer,
     Date: ControlledDate,
+    AbortController,
+    TextDecoder,
     URLSearchParams,
     console: { log() {}, warn() {}, error() {} }
   };
@@ -225,12 +234,18 @@ function createAppSandbox({ fetchImpl, initialToken = '' } = {}) {
 
   const ctx = vm.createContext(windowStub);
 
-  const src = fs.readFileSync(APP_JS_PATH, 'utf8');
+  for (const rel of FRONTEND_SCRIPTS.slice(0, -1)) {
+    const modSrc = fs.readFileSync(path.join(PUBLIC_DIR, rel), 'utf8');
+    vm.runInContext(modSrc, ctx, { filename: `public/${rel}` });
+  }
+  const src = fs.readFileSync(path.join(PUBLIC_DIR, 'app.js'), 'utf8');
   const instrumented = `${src}
 ;globalThis.__TEST_HOOKS__ = {
   renderMedia,
   updateStandbyPill,
   pollStatus,
+  startHubSse,
+  stopHubSse,
   handleAuthTokenUpdated,
   saveLocalToken,
   clearLocalToken,

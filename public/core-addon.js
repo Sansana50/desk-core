@@ -1427,83 +1427,79 @@
   }
 
   function startVoiceSse() {
-    if (typeof EventSource === 'undefined') return;
+    if (typeof window.openDeskSse !== 'function') return;
     if (typeof IS_DEMO !== 'undefined' && IS_DEMO) return;
     if (document.visibilityState === 'hidden') return;
     stopVoiceSse();
     try {
       const savedTok = localStorage.getItem('deskHub_token') || '';
       const qs = ['role=ui'];
-      if (savedTok) qs.push('token=' + encodeURIComponent(savedTok));
       if (lastHandledUiCmdId > 0) qs.push('sinceCmd=' + encodeURIComponent(String(lastHandledUiCmdId)));
       const url = './api/voice/stream?' + qs.join('&');
-      const es = new EventSource(url);
-      voiceSse = es;
-      es.addEventListener('voice', function (ev) {
-        try {
-          const data = JSON.parse(ev.data || '{}');
-          if (data && data.voice) {
-            renderVoiceHud(data.voice, data.compute || (latestCore && latestCore.compute), false);
-          }
-        } catch (_) {}
-      });
-      es.addEventListener('ask', function (ev) {
-        try {
-          const askObj = JSON.parse(ev.data || '{}');
-          if (askObj && askObj.askId) {
-            renderAskApprovalCard(askObj);
-            if (askObj.deliveryTarget === 'browser' && askObj.prompt) {
-              playBrowserTts(askObj.prompt);
-            }
-          }
-        } catch (_) {}
-      });
-      es.addEventListener('ask-settled', function (ev) {
-        try {
-          const settled = JSON.parse(ev.data || '{}');
-          if (activeBrowserAsk && settled && settled.askId === activeBrowserAsk.askId) {
+      voiceSse = window.openDeskSse(url, {
+        token: savedTok,
+        onEvent: function (evName, rawData) {
+          if (evName === 'voice') {
+            try {
+              const data = JSON.parse(rawData || '{}');
+              if (data && data.voice) {
+                renderVoiceHud(data.voice, data.compute || (latestCore && latestCore.compute), false);
+              }
+            } catch (_) {}
+          } else if (evName === 'ask') {
+            try {
+              const askObj = JSON.parse(rawData || '{}');
+              if (askObj && askObj.askId) {
+                renderAskApprovalCard(askObj);
+                if (askObj.deliveryTarget === 'browser' && askObj.prompt) {
+                  playBrowserTts(askObj.prompt);
+                }
+              }
+            } catch (_) {}
+          } else if (evName === 'ask-settled') {
+            try {
+              const settled = JSON.parse(rawData || '{}');
+              if (activeBrowserAsk && settled && settled.askId === activeBrowserAsk.askId) {
+                hideAskApprovalCard();
+                stopBrowserAudio();
+                if (settled.reason === 'knob_confirm' && typeof showToast === 'function') showToast('🎛️ 已通过物理旋钮批准');
+                else if (settled.reason === 'knob_reject' && typeof showToast === 'function') showToast('🎛️ 已通过物理旋钮拒绝');
+              }
+            } catch (_) {}
+          } else if (evName === 'speak') {
+            try {
+              const spkObj = JSON.parse(rawData || '{}');
+              if (spkObj && spkObj.deliveryTarget === 'browser' && spkObj.text) {
+                if (spkObj.wakeScreen !== false && typeof exitStandby === 'function') exitStandby();
+                playBrowserTts(spkObj.text);
+              }
+            } catch (_) {}
+          } else if (evName === 'ui-cmd') {
+            try {
+              const cmdObj = JSON.parse(rawData || '{}');
+              uiCmdBootstrapped = true;
+              executeUiCommandPayload(cmdObj);
+            } catch (_) {}
+          } else if (evName === 'cancel') {
+            localCancelTs = Date.now();
+            localCancelGuardUntil = localCancelTs + 2600;
             hideAskApprovalCard();
             stopBrowserAudio();
-            if (settled.reason === 'knob_confirm' && typeof showToast === 'function') showToast('🎛️ 已通过物理旋钮批准');
-            else if (settled.reason === 'knob_reject' && typeof showToast === 'function') showToast('🎛️ 已通过物理旋钮拒绝');
+            renderVoiceHud({ state: 'idle' }, latestCore && latestCore.compute, false);
+          } else if (evName === 'reminder') {
+            try {
+              if (typeof pollStatus === 'function') setTimeout(pollStatus, 120);
+              if (typeof fetchNotifications === 'function') setTimeout(fetchNotifications, 180);
+            } catch (_) {}
           }
-        } catch (_) {}
-      });
-      es.addEventListener('speak', function (ev) {
-        try {
-          const spkObj = JSON.parse(ev.data || '{}');
-          if (spkObj && spkObj.deliveryTarget === 'browser' && spkObj.text) {
-            if (spkObj.wakeScreen !== false && typeof exitStandby === 'function') exitStandby();
-            playBrowserTts(spkObj.text);
+        },
+        onError: function () {
+          stopVoiceSse();
+          if (document.visibilityState !== 'hidden') {
+            voiceSseRetryTimer = setTimeout(startVoiceSse, 4000);
           }
-        } catch (_) {}
-      });
-      es.addEventListener('ui-cmd', function (ev) {
-        try {
-          const cmdObj = JSON.parse(ev.data || '{}');
-          uiCmdBootstrapped = true;
-          executeUiCommandPayload(cmdObj);
-        } catch (_) {}
-      });
-      es.addEventListener('cancel', function () {
-        localCancelTs = Date.now();
-        localCancelGuardUntil = localCancelTs + 2600;
-        hideAskApprovalCard();
-        stopBrowserAudio();
-        renderVoiceHud({ state: 'idle' }, latestCore && latestCore.compute, false);
-      });
-      es.addEventListener('reminder', function (ev) {
-        try {
-          if (typeof pollStatus === 'function') setTimeout(pollStatus, 120);
-          if (typeof fetchNotifications === 'function') setTimeout(fetchNotifications, 180);
-        } catch (_) {}
-      });
-      es.onerror = function () {
-        stopVoiceSse();
-        if (document.visibilityState !== 'hidden') {
-          voiceSseRetryTimer = setTimeout(startVoiceSse, 4000);
         }
-      };
+      });
     } catch (_) {}
   }
 

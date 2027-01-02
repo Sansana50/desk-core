@@ -202,7 +202,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 ## 安全与隐私边界
 
 - **局域网白名单**：服务端仅放行回环地址、RFC1918 私有局域网与 Tailscale（`100.64.0.0/10`），请勿暴露到公网。
-- **访问口令、最小权限隔离与默认拒绝策略**：全新安装时自动生成 24 位随机口令并持久化至 `data/auth-token`（`0600`），存量老配置升级不静默断连，可在设置页点击「🔑 一键启用」或通过环境变量 `DESK_CORE_TOKEN` 指定（显式设为 `off` 可关闭，Docker 桥接模式严禁关闭）。除 `/api/health`、`/api/network` 与 `/api/auth/enable` 外，**全部 `/api/*` 读写接口均受默认拒绝守卫保护**；若口令文件异常不可读或被误删，服务沿用内存缓存或自动进入 Fail-Closed 熔断。若希望将 ESP32 外设与浏览器/语音审批隔离在不同信任域，可设置 `DESK_SENSOR_TOKEN` 或写入 `data/sensor-token`（`0600`）（仅放行 `POST /api/sensor/report`，设为 `off` 可关闭）；若共用单一 `DESK_CORE_TOKEN`，则所有持该口令的设备处于同一共享口令信任域。本机回环默认免填并带有四重防跨站盲打守卫（`Host`、`Sec-Fetch-Site`、`Origin`、`Referer` 及反代理头校验）；局域网扫码页与终端二维码自动以 `#token=...` 内嵌配对口令并清洗地址栏。
+- **访问口令、最小权限隔离与默认拒绝策略**：全新安装时自动生成 24 位随机口令并持久化至 `data/auth-token`（`0600`），存量老配置升级不静默断连，可在设置页点击「🔑 一键启用」或通过环境变量 `DESK_CORE_TOKEN` 指定（显式设为 `off` 可关闭，Docker 桥接模式严禁关闭）。除 `/api/health`、`/api/network` 与 `/api/auth/enable` 外，**全部 `/api/*` 读写接口均受单点默认拒绝守卫保护**（并由静态测试审计覆盖率）；若口令文件异常不可读或被误删，服务沿用内存缓存或自动进入 Fail-Closed 熔断。ESP32 / ESPHome 外设固件与文档默认采用低权限 `DESK_SENSOR_TOKEN` / `data/sensor-token` + `X-DeskSensor-Token`（仅放行 `POST /api/sensor/report`，与状态读取及审批完全隔离）。前端所有请求与 SSE 长连接（`public/js/sse-client.js`）均通过 HTTP Header 鉴权，零 `?token=` 查询串泄露；扫码配对使用 `#token=` 并立即清洗地址栏。本机回环默认免填并带有防跨站盲打与反代理头守卫，全部出站请求经 `src/outbound-fetch.js` 连接级 DNS IP Pinning 与真网卡自递归拦截。
 - **声纹存储与安全边界**：
   - 所有声纹特征档案（`voiceprints.json`）仅保存在平板本机应用私有目录，绝不上传云端；运行配置、API Key、缓存天气与 `public/local-theme.css` 均已加入 `.gitignore`。
   - **重要说明**：CAM++ 声纹识别用于区分家庭成员、过滤外放音频与防止旁人误触发，**不具备防录音回放或防语音合成攻击的密码学安全能力**。请将其视为便利层，而非替代网络口令或设备信任的硬安全凭证。
@@ -238,6 +238,8 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/notify` | `GET` / `POST` | 24h 通知写入与验证码自动提取 |
 | `/api/sensor/report` | `POST` | ESP32 / IoT 传感器上报与落座自动亮屏联动 |
 
-## License
+## 参与贡献与 License
+
+欢迎查阅 **[ARCHITECTURE.md](./ARCHITECTURE.md)** 与 **[CONTRIBUTING.md](./CONTRIBUTING.md)** 了解模块化结构、零依赖约束与双仓同步规范。
 
 [MIT](./LICENSE)

@@ -178,6 +178,8 @@ function createDataRoutes(deps) {
         const r = await pinnedFetch(appConfig.pcNode.baseUrl + '/api/media/cover' + (parsedUrl.search || ''), {
           timeoutMs: 3000,
           selfPort: PORT,
+          allowLocalhost: true,
+          allowPrivateLan: true,
           maxBytes: 4 * 1024 * 1024,
           headers: pcDock.getPcHeaders()
         });

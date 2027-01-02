@@ -106,7 +106,7 @@ async function fetchStatusWithTimeout(url, opts, timeoutMs, fetchImpl = null, se
   try {
     const resp = typeof fetchImpl === 'function'
       ? await fetchImpl(url, { ...opts, redirect: 'error', signal: ctrl.signal })
-      : await pinnedFetch(url, { ...opts, timeoutMs, selfPort, maxBytes: 256 * 1024, signal: ctrl.signal });
+      : await pinnedFetch(url, { ...opts, timeoutMs, selfPort, allowLocalhost: true, allowPrivateLan: true, maxBytes: 256 * 1024, signal: ctrl.signal });
     let data = null;
     try { data = await resp.json(); } catch (_) {}
     if (typeof resp.destroy === 'function') {

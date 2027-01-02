@@ -21,7 +21,7 @@ const DEFAULT_MAX_AUDIO_BYTES = 8 * 1024 * 1024; // 8 MB 上限
 function isSafeTtsEndpointUrl(rawUrl, { selfPort = 0 } = {}) {
   const s = String(rawUrl || '').trim();
   if (!s) return { ok: false, reason: 'empty', msg: '地址不能为空' };
-  const r = checkStaticEndpointUrl(s, { selfPort, allowLocalhost: true });
+  const r = checkStaticEndpointUrl(s, { selfPort, allowLocalhost: true, allowPrivateLan: true });
   if (!r.ok) return r;
   return { ok: true, url: r.url.replace(/\/+$/, ''), host: r.host, port: r.port };
 }
@@ -32,7 +32,7 @@ function isSafeTtsEndpointUrl(rawUrl, { selfPort = 0 } = {}) {
 async function verifyResolvedEndpointDns(rawUrl, { selfPort = 0, lookupFn = null } = {}) {
   const s = String(rawUrl || '').trim();
   if (!s) return { ok: false, reason: 'empty', msg: '地址不能为空' };
-  const r = await resolveAndPinEndpoint(s, { selfPort, allowLocalhost: true, lookupFn });
+  const r = await resolveAndPinEndpoint(s, { selfPort, allowLocalhost: true, allowPrivateLan: true, lookupFn });
   if (!r.ok) return r;
   return { ...r, url: r.url.replace(/\/+$/, '') };
 }
@@ -119,7 +119,7 @@ async function synthesizeOpenAiCompatibleTts(text, {
     });
     const resp = useCustomFetch
       ? await fetchImpl(endpoint, { method: 'POST', headers, redirect: 'error', body: reqBody, signal: ctrl.signal })
-      : await pinnedFetch(endpoint, { method: 'POST', headers, body: reqBody, signal: ctrl.signal, timeoutMs: effTimeout, selfPort, maxBytes, lookupFn });
+      : await pinnedFetch(endpoint, { method: 'POST', headers, body: reqBody, signal: ctrl.signal, timeoutMs: effTimeout, selfPort, allowLocalhost: true, allowPrivateLan: true, maxBytes, lookupFn });
     const closeResp = () => {
       if (resp && typeof resp.destroy === 'function') {
         try { resp.destroy(); } catch (_) {}

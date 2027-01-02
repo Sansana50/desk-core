@@ -53,7 +53,7 @@ function createPcDockController({
     pcState.lastAiProbeAt = now;
     try {
       const target = /\/(api|health)/i.test(url) ? url : (url + '/api/tags');
-      const r = await pinnedFetch(target, { timeoutMs: 1200, selfPort, maxBytes: 128 * 1024 });
+      const r = await pinnedFetch(target, { timeoutMs: 1200, selfPort, allowLocalhost: true, allowPrivateLan: true, maxBytes: 128 * 1024 });
       pcState.aiServiceOnline = r.ok;
       if (typeof r.destroy === 'function') r.destroy();
     } catch (_) {
@@ -163,6 +163,8 @@ function createPcDockController({
         method,
         timeoutMs,
         selfPort,
+        allowLocalhost: true,
+        allowPrivateLan: true,
         maxBytes: 4 * 1024 * 1024,
         headers: { ...getPcHeaders() }
       };

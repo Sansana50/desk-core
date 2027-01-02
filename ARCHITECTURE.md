@@ -41,7 +41,7 @@
 | 凭证位置 | 保护对象 | 消费方 | 请求头 |
 | :--- | :--- | :--- | :--- |
 | `desk-core/data/auth-token` | 平板 `:8890` | 平板前端、`Desk Voice APK`、本机 MCP（`DESK_CORE_TOKEN_FILE` 热读） | `X-DeskCore-Token` |
-| `desk-core/data/sensor-token`（可选） | 仅限 `POST /api/sensor/report` | ESP32-S3 等低权限硬件外设（与状态/审批彻底隔离） | `X-DeskCore-Token` |
+| `desk-core/data/sensor-token`（推荐） | 仅限 `POST /api/sensor/report` | ESP32-S3 / ESPHome 等低权限硬件外设（与状态/审批彻底隔离） | `X-DeskSensor-Token` |
 | `desk-hub/data/auth-token` | PC `:8899` 与 `:8898`（共用） | 平板 `Desk Core`（填入 `core-config.json` 的 `pcNode.token`） | `X-DeskHub-Token` |
 
 ---
@@ -49,13 +49,13 @@
 ## 3. 仓库子系统边界与日常修改纪律
 
 - **`desk-core` 内的 4 条线**：
-  1. `server.js`（外壳与鉴权调度）+ `src/routes/{config,voice,data,action}-routes.js`（分域路由）+ `src/outbound-fetch.js`（连接级 DNS IP Pinning 出站引擎）+ `src/voice-bus.js` / `src/tts-router.js` / `assistant.js`：24/7 边缘 Node 后端；
-  2. `public/`：零构建前端（含 10 个同步给 `desk-hub` 的共享文件）；
+  1. `server.js`（`<550` 行纯装配外壳与集中默认拒绝鉴权）+ `src/routes/{config,voice,data,action}-routes.js` + `src/{notifications,sensor-manager,network-qr,status-builder}.js` + `src/outbound-fetch.js`（默认禁回环/私网的按需分权 DNS Pinning 出站引擎）+ `src/voice-bus.js` / `src/tts-router.js` / `assistant.js` + `src/ai/{providers,actions,memory}.js`：24/7 零 npm 依赖边缘 Node 后端；
+  2. `public/`：零构建模块化前端（`public/js/{i18n,sse-client,settings-and-controls,demo-mode}.js` + `public/app.js` + `public/core-addon.js`，全链路 Header 鉴权零 `?token=` 查询串，14 个共享文件同步给 `desk-hub`）；
   3. `android-voice/`：Kotlin 端侧离线语音伴侣 APK（`VoiceWakeService.kt` 等）；
-  4. `hardware/esp32-desk-sensor/` & `mcp/`：ESP32-S3 物理外设固件与 MCP stdio 桥接。
+  4. `hardware/esp32-desk-sensor/` & `mcp/`：ESP32-S3 物理外设固件（默认低权限 `X-DeskSensor-Token`）与 MCP stdio 桥接。
 - **`desk-hub` 内的定位**：
   - 宿主机采集与控制核心：`server.js`、`wake-guard.js`、`host-agent.ps1`、`src/platform.js`、`src/health-bridge.js`；
   - Windows 运维入口：根目录仅保留 6 个 `.bat`（`tray.bat`/`start.bat`/`stop-desk-hub.bat`/`allow-firewall.bat`/`install-startup.bat`/`uninstall-startup.bat`），内部 `.ps1`/`.vbs` 统一收拢于 `scripts/win/`。
 - **单源同步铁律（最重要）**：
-  - 10 个共享文件（见 `shared-ui.manifest.json`：`qr.js`、`public/{app.js,style.css,highlight-card.css}`、`src/{security,doctor-kit,config-schema,otp,weather,widgets}.js`）**永远只在 `desk-core` 修改**，改完在 `desk-core` 执行 `npm run sync-ui`，再分别跑 `npm run check && npm test`。
+  - 14 个共享文件（见 `shared-ui.manifest.json`：`qr.js`、`public/js/{i18n,sse-client,settings-and-controls,demo-mode}.js`、`public/{app.js,style.css,highlight-card.css}`、`src/{security,doctor-kit,config-schema,otp,weather,widgets}.js`）**永远只在 `desk-core` 修改**，改完在 `desk-core` 执行 `npm run sync-ui`，再分别跑 `npm run check && npm test`（全仓自动枚举语法校验 + 敏感文件防跟踪 + 共享清单闭环）。
   - 日常 90% 的功能与界面工作只看 `desk-core`；仅调整 Windows 宿主机采集、托盘或唤醒守卫时才修改 `desk-hub`。

@@ -37,28 +37,34 @@
 
 ## 刷入方式（二选一）
 
+> **无线安全与最小权限边界**：ESP32 采用局域网 HTTP 上报，请将其接入**受信任或隔离的 IoT 内网 Wi-Fi**，并务必在平板上配置低权限专用外设口令（`DESK_SENSOR_TOKEN` 或 `~/desk-core/data/sensor-token`，权限 `0600`），该口令**仅放行 `POST /api/sensor/report`**，无法读取状态、配置或控制主机。**切勿将全局管理员口令 (`data/auth-token`) 写入 ESP32 固件。**
+
 ### 方案 A：Arduino IDE 零第三方库直刷（推荐）
-1. 打开 [`esp32_desk_sensor.ino`](./esp32_desk_sensor.ino)，修改顶部的 `WIFI_SSID`、`WIFI_PASS`、`DESK_CORE_URL`（如 `http://192.168.1.88:8890/api/sensor/report`）与 `DESK_CORE_TOKEN`（填写平板 `~/desk-core/data/auth-token` 中的 24 位口令）。
-2. 在 Arduino IDE 选择开发板 **`ESP32S3 Dev Module`**（无需安装任何外部第三方库），一键编译上传。
-3. 在平板前端点击 **「⚙️ 设置 → 🧩 拓展」** 开启 **「ESP32 桌面传感器」**，串口监视器看到 `POST 200` 即刻生效。
+1. 在平板 Termux 中生成专用外设口令（若尚未生成）：
+   ```sh
+   node -e "require('fs').writeFileSync(process.env.HOME+'/desk-core/data/sensor-token', require('crypto').randomBytes(18).toString('base64url')+'\n', {mode:0o600})"
+   ```
+2. 打开 [`esp32_desk_sensor.ino`](./esp32_desk_sensor.ino)，修改顶部的 `WIFI_SSID`、`WIFI_PASS`、`DESK_CORE_URL`（如 `http://192.168.1.88:8890/api/sensor/report`）与 `DESK_SENSOR_TOKEN`（填入上一步生成的 `data/sensor-token`）。
+3. 在 Arduino IDE 选择开发板 **`ESP32S3 Dev Module`**（无需安装任何外部第三方库），一键编译上传。
+4. 在平板前端点击 **「⚙️ 设置 → 🧩 拓展」** 开启 **「ESP32 桌面传感器」**，串口监视器看到 `POST 200` 即刻生效。
 
 ### 方案 B：ESPHome / Home Assistant 玩家一键部署（仅传感器，不含 EC11 旋钮）
-直接使用 [`esphome-desk-sensor.yaml`](./esphome-desk-sensor.yaml)（覆盖 LD2410 毫米波雷达 + SHT30 + BH1750；如需 EC11 物理审批旋钮请使用上方方案 A 的 `.ino` 固件）。修改顶部 `substitutions` 中的 `desk_core_url`，并在 ESPHome 的 `secrets.yaml` 填入 `desk_core_token`（平板 `~/desk-core/data/auth-token`）后执行 `esphome run esphome-desk-sensor.yaml`。
+直接使用 [`esphome-desk-sensor.yaml`](./esphome-desk-sensor.yaml)（覆盖 LD2410 毫米波雷达 + SHT30 + BH1750；如需 EC11 物理审批旋钮请使用上方方案 A 的 `.ino` 固件）。修改顶部 `substitutions` 中的 `desk_core_url`，并在 ESPHome 的 `secrets.yaml` 填入 `desk_sensor_token`（平板 `~/desk-core/data/sensor-token`）后执行 `esphome run esphome-desk-sensor.yaml`。
 
 ---
 
 ## HTTP 协议规范（兼容任意自定义 MCU / Python / 树莓派上报）
 
 ```bash
-# 1. 上报毫米波在场与温湿度光照
+# 1. 上报毫米波在场与温湿度光照（使用最小权限 X-DeskSensor-Token）
 curl -X POST http://<平板IP>:8890/api/sensor/report \
   -H "Content-Type: application/json" \
-  -H "X-DeskCore-Token: <24位访问口令>" \
+  -H "X-DeskSensor-Token: <data/sensor-token 低权限外设口令>" \
   -d '{"device":"esp32-desk","label":"书桌雷达","tempC":24.6,"humidity":48,"presence":true,"lightLux":320}'
 
 # 2. 上报 EC11 旋钮事件（cw / ccw / click / long_press）
 curl -X POST http://<平板IP>:8890/api/sensor/report \
   -H "Content-Type: application/json" \
-  -H "X-DeskCore-Token: <24位访问口令>" \
+  -H "X-DeskSensor-Token: <data/sensor-token 低权限外设口令>" \
   -d '{"device":"esp32-desk","knobEvent":"click","knobSteps":1}'
 ```

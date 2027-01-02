@@ -54,9 +54,19 @@ test('outbound-fetch 连接级 DNS IP Pinning：仅解析一次、保留 Host �
   const port = srv.address().port;
 
   try {
+    // 0. 默认安全策略：未显式授权时默认阻断本机回环与私有局域网 (allowLocalhost=false, allowPrivateLan=false)
+    await assert.rejects(
+      () => pinnedFetch(`http://127.0.0.1:${port}/ok`),
+      (err) => err && err.code === 'blocked_localhost'
+    );
+    const defaultPriv = await resolveAndPinEndpoint('http://192.168.1.50:8899/api/health');
+    assert.equal(defaultPriv.ok, false);
+    assert.equal(defaultPriv.reason, 'blocked_private_lan');
+
     // 1. 仅执行一次 DNS lookup 并将连接固定到 127.0.0.1，同时保留原始 Host 头
     let lookupCalls = 0;
     const pinnedRes = await pinnedFetch(`http://pinned-demo.example.test:${port}/ok`, {
+      allowLocalhost: true,
       lookupFn: async (hostname) => {
         lookupCalls += 1;
         assert.equal(hostname, 'pinned-demo.example.test');
@@ -92,16 +102,16 @@ test('outbound-fetch 连接级 DNS IP Pinning：仅解析一次、保留 Host �
 
     // 4. 严格阻断 3xx 重定向
     await assert.rejects(
-      () => pinnedFetch(`http://127.0.0.1:${port}/redirect`),
+      () => pinnedFetch(`http://127.0.0.1:${port}/redirect`, { allowLocalhost: true }),
       (err) => err && err.code === 'blocked_redirect'
     );
 
     // 5. 流式字节上限拦截
-    const bigResp = await pinnedFetch(`http://127.0.0.1:${port}/big`, { maxBytes: 1024 });
+    const bigResp = await pinnedFetch(`http://127.0.0.1:${port}/big`, { allowLocalhost: true, maxBytes: 1024 });
     await assert.rejects(() => bigResp.text(), /exceeds 1024 bytes limit/i);
 
     // 6. Web Streams body.getReader() 兼容 SSE 流式读取，并同步强制 maxBytes 与 consumed 锁
-    const sseResp = await pinnedFetch(`http://127.0.0.1:${port}/sse`);
+    const sseResp = await pinnedFetch(`http://127.0.0.1:${port}/sse`, { allowLocalhost: true });
     assert.equal(sseResp.ok, true);
     const reader = sseResp.body.getReader();
     let streamed = '';
@@ -113,7 +123,7 @@ test('outbound-fetch 连接级 DNS IP Pinning：仅解析一次、保留 Host �
     assert.ok(streamed.includes('"hello":"stream"'));
     await assert.rejects(() => sseResp.text(), /already consumed/i);
 
-    const bigStreamResp = await pinnedFetch(`http://127.0.0.1:${port}/big`, { maxBytes: 512 });
+    const bigStreamResp = await pinnedFetch(`http://127.0.0.1:${port}/big`, { allowLocalhost: true, maxBytes: 512 });
     const bigReader = bigStreamResp.body.getReader();
     await assert.rejects(async () => {
       while (true) {
@@ -123,16 +133,16 @@ test('outbound-fetch 连接级 DNS IP Pinning：仅解析一次、保留 Host �
     }, /exceeds 512 bytes limit/i);
 
     // 7. 全生命周期总超时：响应头已到达但正文慢速滴漏时仍按期超时中断
-    const slowResp = await pinnedFetch(`http://127.0.0.1:${port}/slow-body`, { timeoutMs: 160 });
+    const slowResp = await pinnedFetch(`http://127.0.0.1:${port}/slow-body`, { allowLocalhost: true, timeoutMs: 160 });
     await assert.rejects(() => slowResp.text(), /timeout/i);
 
     // 7b. 超时已销毁 res 后才延迟读取正文：必须立即 reject 绝不永挂
-    const lateReadResp = await pinnedFetch(`http://127.0.0.1:${port}/slow-body`, { timeoutMs: 120 });
+    const lateReadResp = await pinnedFetch(`http://127.0.0.1:${port}/slow-body`, { allowLocalhost: true, timeoutMs: 120 });
     await new Promise(r => setTimeout(r, 220));
     await assert.rejects(() => lateReadResp.text(), /timeout|closed/i);
 
     // 8. 显式 destroy() 释放未消费响应连接
-    const unusedResp = await pinnedFetch(`http://127.0.0.1:${port}/ok`);
+    const unusedResp = await pinnedFetch(`http://127.0.0.1:${port}/ok`, { allowLocalhost: true });
     assert.equal(typeof unusedResp.destroy, 'function');
     unusedResp.destroy();
 
@@ -197,9 +207,9 @@ test('v2.1.1 路由模块化与全守卫回归：空白密钥/wakeServiceUrl/原
   const hdr = { 'Content-Type': 'application/json', 'X-DeskCore-Token': 'v211-mod-tok' };
 
   try {
-    // 1. /api/health 必须暴露 version=2.1.1、configCorrupt: true 与 sensorTokenEnabled: false
+    // 1. /api/health 必须暴露 version=2.2.0、configCorrupt: true 与 sensorTokenEnabled: false
     const health = await (await fetch(`${base}/api/health`)).json();
-    assert.equal(health.version, '2.1.1');
+    assert.equal(health.version, '2.2.0');
     assert.equal(health.configCorrupt, true);
     assert.equal(health.sensorTokenEnabled, false, 'DESK_SENSOR_TOKEN=off 必须判定为未启用传感器口令');
     const bakList = fs.readdirSync(tmpDataDir).filter(f => f.startsWith('core-config.json.corrupt.'));

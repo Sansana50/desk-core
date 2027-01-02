@@ -1046,14 +1046,15 @@ test('ESP32-S3 EC11 物理审批旋钮 ↔ MCP /api/voice/ask 联动：confirm/o
   const hwReadme = fs.readFileSync(path.join(hwDir, 'README.md'), 'utf8');
   const esphomeYaml = fs.readFileSync(path.join(hwDir, 'esphome-desk-sensor.yaml'), 'utf8');
   assert.match(ino, /IRAM_ATTR/, 'EC11 旋转编码器必须采用 IRAM_ATTR 硬件中断');
-  assert.match(ino, /X-DeskCore-Token/, 'ESP32 固件请求头应统一使用 X-DeskCore-Token');
+  assert.match(ino, /X-DeskSensor-Token/, 'ESP32 固件请求头必须默认使用低权限 X-DeskSensor-Token');
+  assert.equal(/X-DeskCore-Token/.test(ino), false, 'ESP32 固件严禁引导明文发送全局管理员头 X-DeskCore-Token');
   assert.match(ino, /xTaskCreatePinnedToCore/, 'ESP32 固件必须将 HTTP POST 移入独立 FreeRTOS 任务');
   assert.match(ino, /xQueueCreate/, 'ESP32 固件必须通过队列解耦采样与 HTTP 上报');
   assert.match(ino, /code\s*>=\s*200\s*&&\s*code\s*<\s*300/, 'ESP32 固件必须校验 HTTP 2xx 响应码');
   assert.equal(/192\.168\.2\./.test(ino), false, 'ESP32 固件严禁硬编码真实局域网 IP');
   assert.equal(/192\.168\.2\./.test(hwReadme), false, 'ESP32 README 严禁硬编码真实局域网 IP');
   assert.equal(/while\s*\(\s*WiFi\.status\(\)\s*!=\s*WL_CONNECTED/.test(ino), false, 'ESP32 固件严禁在主循环中使用阻塞式 Wi-Fi 重连循环');
-  assert.match(esphomeYaml, /X-DeskCore-Token:\s*!secret\s+desk_core_token/, 'ESPHome 配置必须携带 X-DeskCore-Token 鉴权头');
+  assert.match(esphomeYaml, /X-DeskSensor-Token:\s*!secret\s+desk_sensor_token/, 'ESPHome 配置必须携带低权限 X-DeskSensor-Token 鉴权头');
 
   // 1b. Android Desk Voice 必须消费 ask-settled 并仅在匹配 activeExtAskId 时打断当前题（不误杀下一题）
   const voiceKt = fs.readFileSync(

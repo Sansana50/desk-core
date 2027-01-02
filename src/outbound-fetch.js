@@ -19,7 +19,12 @@ const https = require('https');
 const dns = require('dns');
 const net = require('net');
 const { Readable, PassThrough } = require('stream');
-const { normalizeUrlHostname, isBlockedMetadataOrLinkLocalHost } = require('./security');
+const {
+  normalizeUrlHostname,
+  isBlockedMetadataOrLinkLocalHost,
+  isLocalMachineAddress,
+  isPrivateOrCgnatIp
+} = require('./security');
 
 function isLoopbackAddress(rawHost) {
   const host = normalizeUrlHostname(rawHost);
@@ -29,7 +34,7 @@ function isLoopbackAddress(rawHost) {
     || host.startsWith('127.');
 }
 
-function checkStaticEndpointUrl(rawUrl, { selfPort = 0, allowLocalhost = true } = {}) {
+function checkStaticEndpointUrl(rawUrl, { selfPort = 0, allowLocalhost = false, allowPrivateLan = false } = {}) {
   const s = String(rawUrl || '').trim();
   if (!s || s.length > 2048 || /[\r\n\0]/.test(s)) {
     return { ok: false, reason: 'invalid_url', msg: 'URL 格式无效' };
@@ -48,12 +53,15 @@ function checkStaticEndpointUrl(rawUrl, { selfPort = 0, allowLocalhost = true } 
     return { ok: false, reason: 'blocked_metadata_host', msg: '安全限制：禁止访问云元数据或链路本地保留地址' };
   }
   const effPort = parsed.port ? parseInt(parsed.port, 10) : (parsed.protocol === 'https:' ? 443 : 80);
+  if (selfPort > 0 && effPort === Number(selfPort) && isLocalMachineAddress(host)) {
+    return { ok: false, reason: 'blocked_self_recursion', msg: '安全限制：禁止回调中枢自身端口造成递归' };
+  }
   const isLocal = isLoopbackAddress(host);
   if (isLocal && !allowLocalhost) {
     return { ok: false, reason: 'blocked_localhost', msg: '安全限制：禁止访问本机回环地址' };
   }
-  if (selfPort > 0 && effPort === Number(selfPort) && isLocal) {
-    return { ok: false, reason: 'blocked_self_recursion', msg: '安全限制：禁止回调中枢自身端口造成递归' };
+  if (!allowPrivateLan && isPrivateOrCgnatIp(host)) {
+    return { ok: false, reason: 'blocked_private_lan', msg: '安全限制：当前出站策略禁止访问私有局域网或 Tailscale 地址' };
   }
   return { ok: true, parsed, url: parsed.toString(), host, port: effPort };
 }
@@ -63,10 +71,11 @@ function checkStaticEndpointUrl(rawUrl, { selfPort = 0, allowLocalhost = true } 
  */
 async function resolveAndPinEndpoint(rawUrl, {
   selfPort = 0,
-  allowLocalhost = true,
+  allowLocalhost = false,
+  allowPrivateLan = false,
   lookupFn = null
 } = {}) {
-  const st = checkStaticEndpointUrl(rawUrl, { selfPort, allowLocalhost });
+  const st = checkStaticEndpointUrl(rawUrl, { selfPort, allowLocalhost, allowPrivateLan });
   if (!st.ok) return st;
 
   const ipVer = net.isIP(st.host);
@@ -110,6 +119,13 @@ async function resolveAndPinEndpoint(rawUrl, {
         msg: `安全限制：域名 ${st.host} 解析到受限元数据/链路本地地址 (${addr})`
       };
     }
+    if (selfPort > 0 && st.port === Number(selfPort) && isLocalMachineAddress(addr)) {
+      return {
+        ok: false,
+        reason: 'blocked_dns_self_recursion',
+        msg: `安全限制：域名 ${st.host} 解析到本机网卡地址 (${addr}) 并指向自身端口`
+      };
+    }
     const isLocal = isLoopbackAddress(addr);
     if (isLocal && !allowLocalhost) {
       return {
@@ -118,11 +134,11 @@ async function resolveAndPinEndpoint(rawUrl, {
         msg: `安全限制：域名 ${st.host} 解析到受禁本机回环地址 (${addr})`
       };
     }
-    if (selfPort > 0 && st.port === Number(selfPort) && isLocal) {
+    if (!allowPrivateLan && isPrivateOrCgnatIp(addr)) {
       return {
         ok: false,
-        reason: 'blocked_dns_self_recursion',
-        msg: `安全限制：域名 ${st.host} 解析到本机回环并指向自身端口`
+        reason: 'blocked_dns_private_lan',
+        msg: `安全限制：域名 ${st.host} 解析到受禁私有局域网地址 (${addr})`
       };
     }
     const dedupKey = `${addr}|${fam}`;
@@ -162,6 +178,9 @@ function createHeadersAdapter(rawHeaders) {
 
 function readStreamBounded(incoming, maxBytes, getAbortError = null) {
   return new Promise((resolve, reject) => {
+    if (incoming.readableEnded || (incoming.complete && !incoming.readableLength)) {
+      return resolve(Buffer.alloc(0));
+    }
     const chunks = [];
     let total = 0;
     let settled = false;
@@ -252,7 +271,8 @@ async function pinnedFetch(rawUrl, options = {}) {
     signal = undefined,
     timeoutMs = 15000,
     selfPort = 0,
-    allowLocalhost = true,
+    allowLocalhost = false,
+    allowPrivateLan = false,
     maxBytes = 8 * 1024 * 1024,
     lookupFn = null
   } = options || {};
@@ -261,7 +281,7 @@ async function pinnedFetch(rawUrl, options = {}) {
   const deadlineAt = effTimeout > 0 ? (Date.now() + effTimeout) : 0;
 
   const pin = await raceWithDeadlineAndAbort(
-    resolveAndPinEndpoint(rawUrl, { selfPort, allowLocalhost, lookupFn }),
+    resolveAndPinEndpoint(rawUrl, { selfPort, allowLocalhost, allowPrivateLan, lookupFn }),
     effTimeout,
     signal
   );
@@ -435,6 +455,9 @@ async function pinnedFetch(rawUrl, options = {}) {
         consumed = true;
         if (res.destroyed || res.errored || lifecycleError) {
           return Promise.reject(lifecycleError || res.errored || new Error('Response stream already closed'));
+        }
+        if (res.readableEnded || (res.complete && !res.readableLength)) {
+          return Promise.resolve(Buffer.alloc(0));
         }
         return readStreamBounded(res, maxBytes, () => lifecycleError);
       };

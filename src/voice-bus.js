@@ -444,7 +444,7 @@ function createVoiceBus({
       };
     }
 
-    const askId = 'ask-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    const askId = 'ask-' + crypto.randomUUID();
     const normKind = String(kind || 'open').trim().toLowerCase() === 'confirm' ? 'confirm' : 'open';
     const normRisk = String(riskLevel || 'low').trim().toLowerCase() === 'high' ? 'high' : 'low';
     const normTimeout = Math.max(5, Math.min(60, parseInt(timeoutSec, 10) || 20));

@@ -4,6 +4,25 @@
 
 ---
 
+## [2.2.0] - 2027-01-03
+
+### 架构深度瘦身（后端/前端去巨石）、零 Query Token SSE 与全栈安全/供应链收口
+- **后端彻底去巨石化（`server.js` 1,395 行 → ~505 行纯装配外壳，`assistant.js` 36KB → ~11KB）**：
+  - 新增 5 个高内聚业务模块：`src/notifications.js`、`src/sensor-manager.js`、`src/network-qr.js`、`src/status-builder.js` 与 `src/ai/providers.js`，职责单一、便于独立单测与社区贡献。
+- **零构建前端模块化 + 全面淘汰明文 Query Token SSE**：
+  - 将 135KB 的 `public/app.js` 拆分为 `public/js/i18n.js`、`public/js/sse-client.js`、`public/js/settings-and-controls.js`、`public/js/demo-mode.js` 与轻量主脚本 `public/app.js`（~58KB），同步纳入双仓 14 文件 `shared-ui.manifest.json` 与 DOM 契约强校验；
+  - `public/js/sse-client.js` 基于原生 `fetch` + `ReadableStream` 经 `X-DeskCore-Token` / `X-DeskHub-Token` 请求头建立 SSE 长连接，彻底清除前端所有 `EventSource` 与 `?token=` 查询串拼接。
+- **安全纵深与外设最小权限终极收口**：
+  - `hardware/esp32-desk-sensor/`（`.ino` 固件、`esphome-desk-sensor.yaml` 与 README）全部改为默认使用低权限专用外设口令 `DESK_SENSOR_TOKEN` + `X-DeskSensor-Token`（`data/sensor-token`，仅放行 `POST /api/sensor/report`），不再引导将全局管理员口令写入明文 HTTP 固件；
+  - `src/security.js` 将 `timingSafeTokenMatch` 改为严格 Fail-Closed（空期望口令一律返回 `false`），`isRequestAuthorized` 为 `POST /api/sensor/report` 增加专属 `acceptSensorHeader` 校验；自递归守卫升级为基于 `os.networkInterfaces()` 真网卡全量集合匹配（覆盖 `172.16/12` 与 Tailscale `100.64/10` 全路径）；
+  - `src/outbound-fetch.js` 默认收紧为 `allowLocalhost: false, allowPrivateLan: false`（按调用方分权授权：公网天气/目录严禁私网，Webhook/Widget 默认禁回环，PC 联动/AI/TTS 显式授权局域网），并补齐 `res.readableEnded` 快速返回防御预检；`src/voice-bus.js` 的 `askId` 升级为密码学随机 `crypto.randomUUID()`。
+- **供应链 CI 加固、自动化检查与开源贡献体验**：
+  - 新增 `scripts/check-all.js`（双仓同步）：自动枚举全仓全部 `.js` 语法检查 + `git ls-files` 零敏感文件跟踪断言 + 共享清单校验；
+  - `.github/workflows/ci.yml` 与 `android-apk.yml` 全部第三方 Action 锁定 40 位 Commit SHA、遵循最小 `permissions` 原则（`publish-release` 独立 Job 隔离写权限），并生成随 Release 发布的 `SHA256SUMS.txt` 与签名证书 SHA-256 指纹核验；
+  - 新增 `CONTRIBUTING.md` 与 `test/v22-architecture-and-guards.test.js`（静态路由鉴权覆盖审计、模块化预算红线、真网卡自递归、Header SSE 实测与 25 轮高并发排队压测）。
+
+---
+
 ## [2.1.1] - 2027-01-03
 
 ### 生产级出站全生命周期加固、配置原子提交与零盲区封口

@@ -1,19 +1,14 @@
 // =========================================================================
-// Desk Core · 双轨 AI 语音指令大脑、流式首句 TTS 预热与多协议模型路由 (assistant.js)
-// 架构：
-//   Track 0 · 声纹来源可信净化、权限网关与间接 Prompt 注入防御（见 src/ai/actions.js）
-//   Track 1 · 本地快车道 (<50ms, 纯离线零费用，见 src/ai/actions.js & src/reminders.js）
-//   Track 2 · 智能 AI 车道（支持 SSE 流式读取 + 首句闭合瞬间后台预热 Edge TTS 内存缓存）：
-//       1) 主机本地 Ollama / GPU 算力坞（主机在线且可用时自动优先）
-//       2) OpenCode Go API Key 直连（自动匹配 chat-completions / messages / responses 三协议）
-//       3) 本机 Termux OpenCode CLI（免费内置模型 opencode/deepseek-v4.1-flash-free）
-//       4) 通用 OpenAI 兼容云端 API（DeepSeek / 硅基流动 / 豆包 / Gemini 等）
+// Desk Core · 双轨 AI 语音指令编排器 (assistant.js)
+// 分层架构：
+//   - Track 0 (src/ai/actions.js)  : 声纹来源可信净化、权限网关与间接 Prompt 注入防御
+//   - Track 1 (src/ai/actions.js)  : 本地快车道 (<50ms, 纯离线零费用)
+//   - Track 2 (src/ai/providers.js): 多协议模型传输层（PC GPU / OpenCode Go / CLI / Cloud）与流式首句 TTS 预热
+//   - Memory  (src/ai/memory.js)   : 5 轮 3 分钟短时对话上下文
 // =========================================================================
 
 'use strict';
 
-const { execFile } = require('child_process');
-const { pinnedFetch } = require('./src/outbound-fetch');
 const { formatReminderTimeZh } = require('./src/reminders');
 const {
   getActiveHistory,
@@ -29,119 +24,14 @@ const {
   tryFastTrack,
   executeTaggedActions
 } = require('./src/ai/actions');
-
-const OPENCODE_GO_CATALOG_URL = 'https://opencode.ai/inference/go/v1/models';
-const OPENCODE_CONSOLE_MODELS_URL = 'https://opencode.ai/console/api/v1/models';
-const OPENCODE_GO_DEFAULT_OPENAI_BASE = 'https://opencode.ai/inference/go/openai/v1';
-const OPENCODE_GO_DEFAULT_ANTHROPIC_BASE = 'https://opencode.ai/inference/go/anthropic/v1';
-
-const FALLBACK_GO_MODELS = [
-  { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash（推荐·快）', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
-  { id: 'deepseek-v4.1-flash-fast', name: 'DeepSeek V4.1 Flash Fast', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
-  { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash（极速中文）', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
-  { id: 'kimi-k3.2-flash', name: 'Kimi K3.2 Flash', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
-  { id: 'mimo-v2.6-flash', name: 'MiMo-V2.6-Flash', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
-  { id: 'minimax-m3.1-flash', name: 'MiniMax M3.1 Flash', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
-  { id: 'minimax-m4', name: 'MiniMax M4', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
-  { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
-  { id: 'glm-5.4', name: 'GLM-5.4', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
-  { id: 'kimi-k3.1-pro', name: 'Kimi K3.1 Pro', recommendedApi: 'chat-completions', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
-  { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', recommendedApi: 'messages', baseUrl: OPENCODE_GO_DEFAULT_ANTHROPIC_BASE },
-  { id: 'qwen3.8-flash', name: 'Qwen3.8 Flash', recommendedApi: 'messages', baseUrl: OPENCODE_GO_DEFAULT_ANTHROPIC_BASE },
-  { id: 'qwen4-max', name: 'Qwen4 Max', recommendedApi: 'messages', baseUrl: OPENCODE_GO_DEFAULT_ANTHROPIC_BASE },
-  { id: 'gpt-5.6-luna', name: 'GPT-5.6 Luna', recommendedApi: 'responses', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE },
-  { id: 'grok-4.7', name: 'Grok 4.7', recommendedApi: 'responses', baseUrl: OPENCODE_GO_DEFAULT_OPENAI_BASE }
-];
-
-let goCatalogCache = { fetchedAt: 0, keyTag: '', models: FALLBACK_GO_MODELS };
-
-function parseGoModelEntries(rawList) {
-  const supportedApis = new Set(['chat-completions', 'messages', 'responses']);
-  const parsed = [];
-  for (const m of rawList) {
-    if (!m || !m.id) continue;
-    const rec = String(m.recommended_api || '').trim();
-    const apiMap = m.api && typeof m.api === 'object' ? m.api : {};
-    let chosenApi = supportedApis.has(rec) ? rec : '';
-    if (!chosenApi) {
-      if (apiMap['chat-completions']) chosenApi = 'chat-completions';
-      else if (apiMap.messages) chosenApi = 'messages';
-      else if (apiMap.responses) chosenApi = 'responses';
-    }
-    if (!chosenApi) continue;
-    const apiObj = apiMap[chosenApi] || {};
-    const baseUrl = String(apiObj.base_url || (chosenApi === 'messages' ? OPENCODE_GO_DEFAULT_ANTHROPIC_BASE : OPENCODE_GO_DEFAULT_OPENAI_BASE)).replace(/\/+$/, '');
-    parsed.push({
-      id: String(m.id),
-      name: String(m.name || m.id),
-      recommendedApi: chosenApi,
-      baseUrl,
-      featured: !!(m.go && m.go.featured)
-    });
-  }
-  return parsed;
-}
-
-async function fetchOpenCodeGoModels(force = false, apiKey = '') {
-  const now = Date.now();
-  const cleanKey = String(apiKey || '').trim();
-  const keyTag = cleanKey ? cleanKey.slice(-6) : 'public';
-  if (!force && goCatalogCache.fetchedAt > 0 && goCatalogCache.keyTag === keyTag && (now - goCatalogCache.fetchedAt) < 15 * 60 * 1000) {
-    return { ok: true, cached: true, scoped: !!cleanKey, models: goCatalogCache.models };
-  }
-
-  if (cleanKey) {
-    const c1 = new AbortController();
-    const t1 = setTimeout(() => c1.abort(), 8000);
-    try {
-      const r1 = await fetch(OPENCODE_CONSOLE_MODELS_URL, {
-        signal: c1.signal,
-        redirect: 'error',
-        headers: { 'User-Agent': 'DeskCore/2.1', 'Authorization': 'Bearer ' + cleanKey }
-      });
-      if (r1.ok) {
-        const j1 = await r1.json();
-        const goMap = j1 && j1['opencode-go'] && j1['opencode-go'].models;
-        const rawArr = goMap && typeof goMap === 'object' ? Object.values(goMap) : [];
-        const parsed = parseGoModelEntries(rawArr);
-        if (parsed.length > 0) {
-          goCatalogCache = { fetchedAt: now, keyTag, models: parsed };
-          return { ok: true, cached: false, scoped: true, models: parsed };
-        }
-      } else if (r1.body && typeof r1.body.cancel === 'function') {
-        r1.body.cancel().catch(() => {});
-      }
-    } catch (_) {
-    } finally {
-      clearTimeout(t1);
-    }
-  }
-
-  const c = new AbortController();
-  const t = setTimeout(() => c.abort(), 8000);
-  try {
-    const r = await fetch(OPENCODE_GO_CATALOG_URL, {
-      signal: c.signal,
-      redirect: 'error',
-      headers: { 'User-Agent': 'DeskCore/2.1' }
-    });
-    if (!r.ok) {
-      if (r.body && typeof r.body.cancel === 'function') r.body.cancel().catch(() => {});
-      throw new Error('HTTP ' + r.status);
-    }
-    const json = await r.json();
-    const rawList = Array.isArray(json && json.data) ? json.data : [];
-    const parsed = parseGoModelEntries(rawList);
-    if (parsed.length > 0) {
-      goCatalogCache = { fetchedAt: now, keyTag, models: parsed };
-      return { ok: true, cached: false, scoped: false, models: parsed };
-    }
-  } catch (_) {
-  } finally {
-    clearTimeout(t);
-  }
-  return { ok: true, fallback: true, models: goCatalogCache.models };
-}
+const {
+  fetchOpenCodeGoModels,
+  createStreamTtsPrewarmer,
+  readSseTextStream,
+  callOpenCodeCli,
+  callOpenAiCompat,
+  callOpenCodeGo
+} = require('./src/ai/providers');
 
 /**
  * 清洗外部不可信通知文本中的疑似控制标记，防间接 Prompt 注入
@@ -221,395 +111,6 @@ function buildAgentPrompt(userText, ctx, speaker, policy) {
 
   const history = getActiveHistory(ctx.memoryEnabled !== false);
   return { system: systemLines.join('\n'), history, user: userText };
-}
-
-/**
- * 流式文本首句预热追踪器：
- * 在 LLM 流式吐字期间，一旦前 1~2 句自然句已闭合且长度稳定 (>=8 字，不会被后续合并)，立刻触发 TTS 预热写入内存 LRU 缓存
- */
-function createStreamTtsPrewarmer(onSentenceReady) {
-  let prewarmedCount = 0;
-  const firedSet = new Set();
-
-  function inspectPartial(rawAccum) {
-    if (typeof onSentenceReady !== 'function' || prewarmedCount >= 2) return;
-    // 若仍在 <think> 思考块内部尚未闭合，暂不预热
-    const lastThinkOpen = rawAccum.lastIndexOf('<think>');
-    const lastThinkClose = rawAccum.lastIndexOf('</think>');
-    if (lastThinkOpen > lastThinkClose) return;
-
-    // 剥离未闭合的 [[ACTION:... 尾部残片
-    const partialClean = rawAccum.replace(/\[\[ACTION:[^\]]*$/i, '');
-    const spoken = sanitizeForSpeech(partialClean);
-    // 只有当总长已超过 28 字（确认安卓端会触发多句切分模式）且至少存在 2 段（即第 1 段已确定闭合）时才流式预热
-    if (spoken.length <= 28) return;
-    const chunks = splitSentencesForTts(spoken);
-    // 仅预热已经完全封口的前序分句（chunks[0..length-2]），且长度 >= 8（避免后续短尾巴合并改变文本）
-    for (let i = 0; i < chunks.length - 1 && prewarmedCount < 2; i++) {
-      const seg = chunks[i];
-      if (seg.length >= 8 && !firedSet.has(seg)) {
-        firedSet.add(seg);
-        prewarmedCount++;
-        try { onSentenceReady(seg); } catch (_) {}
-      }
-    }
-  }
-
-  function finalize(fullRaw) {
-    if (typeof onSentenceReady !== 'function' || prewarmedCount >= 2) return;
-    const spoken = sanitizeForSpeech(fullRaw);
-    if (!spoken) return;
-    const chunks = splitSentencesForTts(spoken);
-    for (let i = 0; i < Math.min(2, chunks.length) && prewarmedCount < 2; i++) {
-      const seg = chunks[i];
-      if (seg && !firedSet.has(seg)) {
-        firedSet.add(seg);
-        prewarmedCount++;
-        try { onSentenceReady(seg); } catch (_) {}
-      }
-    }
-  }
-
-  return { inspectPartial, finalize, getPrewarmedCount: () => prewarmedCount };
-}
-
-const MAX_SSE_TEXT_CHARS = 128 * 1024;
-
-/**
- * 通用零依赖 SSE 流式响应消费器（跨 chunk UTF-8 安全解码 + 有界字符上限 + 确定性取消释放）
- */
-async function readSseTextStream(response, extractDeltaFn, prewarmer) {
-  if (!response.body || typeof response.body.getReader !== 'function') {
-    return null;
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8');
-  let lineBuf = '';
-  let fullText = '';
-  let currentEvent = '';
-  let reachedCap = false;
-
-  function processLine(rawLine) {
-    const line = rawLine.trim();
-    if (!line) {
-      currentEvent = '';
-      return;
-    }
-    if (line.startsWith('event:')) {
-      currentEvent = line.slice(6).trim();
-      return;
-    }
-    if (!line.startsWith('data:')) return;
-    const dataStr = line.slice(5).trim();
-    if (!dataStr || dataStr === '[DONE]') return;
-    try {
-      const obj = JSON.parse(dataStr);
-      const delta = extractDeltaFn(obj, currentEvent);
-      if (delta) {
-        if (fullText.length + delta.length > MAX_SSE_TEXT_CHARS) {
-          fullText += delta.slice(0, Math.max(0, MAX_SSE_TEXT_CHARS - fullText.length));
-          reachedCap = true;
-        } else {
-          fullText += delta;
-        }
-        if (prewarmer) prewarmer.inspectPartial(fullText);
-      }
-    } catch (_) {}
-  }
-
-  try {
-    while (!reachedCap) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      lineBuf += decoder.decode(value, { stream: true });
-      let nlIdx;
-      while ((nlIdx = lineBuf.indexOf('\n')) >= 0) {
-        const line = lineBuf.slice(0, nlIdx);
-        lineBuf = lineBuf.slice(nlIdx + 1);
-        processLine(line);
-        if (reachedCap) break;
-      }
-    }
-    if (!reachedCap) {
-      lineBuf += decoder.decode();
-      if (lineBuf.trim()) {
-        for (const rem of lineBuf.split('\n')) {
-          processLine(rem);
-          if (reachedCap) break;
-        }
-      }
-    }
-  } finally {
-    try { await reader.cancel(); } catch (_) {}
-    try { reader.releaseLock(); } catch (_) {}
-    if (typeof response.destroy === 'function') {
-      try { response.destroy(); } catch (_) {}
-    }
-  }
-  if (prewarmer && fullText) prewarmer.finalize(fullText);
-  return fullText.trim();
-}
-
-function callOpenCodeCli(promptObj, aiCfg) {
-  return new Promise((resolve, reject) => {
-    const bin = (aiCfg && aiCfg.opencodeBin) || 'opencode';
-    const model = (aiCfg && aiCfg.opencodeModel) || 'opencode/deepseek-v4.1-flash-free';
-    const serverUrl = (aiCfg && aiCfg.opencodeServerUrl) ? String(aiCfg.opencodeServerUrl).trim() : '';
-    const histLines = Array.isArray(promptObj.history) && promptObj.history.length
-      ? '\n\n【最近对话上下文】\n' + promptObj.history.map(m => `${m.role === 'user' ? '用户' : '小七'}：${m.content}`).join('\n')
-      : '';
-    const fullPrompt = `${promptObj.system}${histLines}\n\n用户最新语音指令：${promptObj.user}`;
-
-    const args = ['run', '--archived', '-m', model];
-    if (serverUrl) args.push('--server', serverUrl);
-    else args.push('--standalone');
-    args.push(fullPrompt);
-
-    execFile(bin, args, {
-      timeout: 35000,
-      maxBuffer: 2 * 1024 * 1024,
-      env: process.env
-    }, (err, stdout, stderr) => {
-      if (err) {
-        return reject(new Error((stderr || err.message || 'opencode 调用失败').trim().slice(0, 180)));
-      }
-      const lines = String(stdout || '')
-        .replace(/\x1b\[[0-9;]*m/g, '')
-        .split(/\r?\n/)
-        .map(l => l.trim())
-        .filter(l => l && !/^>\s*(build|plan|ask)\s*[·•]/i.test(l));
-      const text = lines.join('\n').trim();
-      if (!text) return reject(new Error('opencode 返回为空'));
-      resolve({ text, route: 'opencode:' + model });
-    });
-  });
-}
-
-function buildOpenCodeHeaders() {
-  const day = new Date().toISOString().slice(0, 10);
-  const reqId = 'dc-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
-  return {
-    'x-opencode-session': 'desk-core-voice-' + day,
-    'x-opencode-request': reqId,
-    'x-opencode-client': 'desk-core'
-  };
-}
-
-async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}, extraBody = {}, onSentenceReady = null) {
-  const endpoint = baseUrl.replace(/\/+$/, '') + (/\/chat\/completions$/i.test(baseUrl) ? '' : '/chat/completions');
-  const wantStream = typeof onSentenceReady === 'function';
-  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/2.1', ...extraHeaders };
-  if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
-
-  const histMsgs = Array.isArray(promptObj.history)
-    ? promptObj.history.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }))
-    : [];
-
-  const reqBody = {
-    model: model || 'deepseek-v4.1-flash',
-    max_tokens: 400,
-    stream: wantStream,
-    messages: [
-      { role: 'system', content: promptObj.system },
-      ...histMsgs,
-      { role: 'user', content: promptObj.user }
-    ],
-    ...extraBody
-  };
-  if (reqBody.temperature === undefined && !/^opencode-go:/i.test(String(routeTag || ''))) {
-    reqBody.temperature = 0.6;
-  }
-
-  const c = new AbortController();
-  const t = setTimeout(() => c.abort(), 25000);
-  try {
-    const selfPort = parseInt(process.env.DESK_CORE_PORT || '8890', 10) || 8890;
-    const r = await pinnedFetch(endpoint, {
-      method: 'POST',
-      signal: c.signal,
-      timeoutMs: 25000,
-      selfPort,
-      maxBytes: 2 * 1024 * 1024,
-      headers,
-      body: JSON.stringify(reqBody)
-    });
-    if (!r.ok) {
-      const errBody = await r.text().catch(() => '');
-      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 180)}`);
-    }
-    const ct = String(r.headers.get('content-type') || '').toLowerCase();
-    if (wantStream && ct.includes('text/event-stream')) {
-      const prewarmer = createStreamTtsPrewarmer(onSentenceReady);
-      const streamedText = await readSseTextStream(r, (obj) => {
-        const delta = obj && obj.choices && obj.choices[0] && obj.choices[0].delta;
-        return (delta && typeof delta.content === 'string') ? delta.content : '';
-      }, prewarmer);
-      if (streamedText) return { text: streamedText, route: routeTag, prewarmed: prewarmer.getPrewarmedCount() };
-      throw new Error('模型流式返回内容为空');
-    }
-    const data = await r.json();
-    const msg = data && data.choices && data.choices[0] && data.choices[0].message;
-    const content = msg && (msg.content || msg.reasoning_content);
-    if (!content) throw new Error('模型返回内容为空');
-    const finalTxt = String(content).trim();
-    if (wantStream) createStreamTtsPrewarmer(onSentenceReady).finalize(finalTxt);
-    return { text: finalTxt, route: routeTag };
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}, onSentenceReady = null) {
-  const endpoint = baseUrl.replace(/\/+$/, '') + (/\/messages$/i.test(baseUrl) ? '' : '/messages');
-  const wantStream = typeof onSentenceReady === 'function';
-  const headers = {
-    'Content-Type': 'application/json',
-    'User-Agent': 'DeskCore/2.1',
-    'anthropic-version': '2023-06-01',
-    ...extraHeaders
-  };
-  if (apiKey) {
-    headers['x-api-key'] = apiKey;
-    headers['Authorization'] = 'Bearer ' + apiKey;
-  }
-
-  const histMsgs = Array.isArray(promptObj.history)
-    ? promptObj.history.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }))
-    : [];
-
-  const c = new AbortController();
-  const t = setTimeout(() => c.abort(), 25000);
-  try {
-    const selfPort = parseInt(process.env.DESK_CORE_PORT || '8890', 10) || 8890;
-    const r = await pinnedFetch(endpoint, {
-      method: 'POST',
-      signal: c.signal,
-      timeoutMs: 25000,
-      selfPort,
-      maxBytes: 2 * 1024 * 1024,
-      headers,
-      body: JSON.stringify({
-        model,
-        max_tokens: 400,
-        stream: wantStream,
-        system: promptObj.system,
-        messages: [...histMsgs, { role: 'user', content: promptObj.user }]
-      })
-    });
-    if (!r.ok) {
-      const errBody = await r.text().catch(() => '');
-      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 180)}`);
-    }
-    const ct = String(r.headers.get('content-type') || '').toLowerCase();
-    if (wantStream && ct.includes('text/event-stream')) {
-      const prewarmer = createStreamTtsPrewarmer(onSentenceReady);
-      const streamedText = await readSseTextStream(r, (obj) => {
-        if (obj && obj.type === 'content_block_delta' && obj.delta && obj.delta.type === 'text_delta') {
-          return obj.delta.text || '';
-        }
-        return '';
-      }, prewarmer);
-      if (streamedText) return { text: streamedText, route: routeTag, prewarmed: prewarmer.getPrewarmedCount() };
-      throw new Error('模型流式返回内容为空');
-    }
-    const data = await r.json();
-    const blocks = Array.isArray(data && data.content) ? data.content : [];
-    const text = blocks.filter(b => b && b.type === 'text' && b.text).map(b => b.text).join('').trim();
-    if (!text) throw new Error('模型返回内容为空');
-    if (wantStream) createStreamTtsPrewarmer(onSentenceReady).finalize(text);
-    return { text, route: routeTag };
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}, onSentenceReady = null) {
-  const endpoint = baseUrl.replace(/\/+$/, '') + (/\/responses$/i.test(baseUrl) ? '' : '/responses');
-  const wantStream = typeof onSentenceReady === 'function';
-  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/2.1', ...extraHeaders };
-  if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
-
-  const histMsgs = Array.isArray(promptObj.history) ? promptObj.history : [];
-  const inputPayload = histMsgs.length
-    ? [...histMsgs.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })), { role: 'user', content: promptObj.user }]
-    : promptObj.user;
-
-  const c = new AbortController();
-  const t = setTimeout(() => c.abort(), 25000);
-  try {
-    const selfPort = parseInt(process.env.DESK_CORE_PORT || '8890', 10) || 8890;
-    const r = await pinnedFetch(endpoint, {
-      method: 'POST',
-      signal: c.signal,
-      timeoutMs: 25000,
-      selfPort,
-      maxBytes: 2 * 1024 * 1024,
-      headers,
-      body: JSON.stringify({
-        model,
-        instructions: promptObj.system,
-        input: inputPayload,
-        stream: wantStream,
-        max_output_tokens: 400
-      })
-    });
-    if (!r.ok) {
-      const errBody = await r.text().catch(() => '');
-      throw new Error(`HTTP ${r.status} ${errBody.slice(0, 180)}`);
-    }
-    const ct = String(r.headers.get('content-type') || '').toLowerCase();
-    if (wantStream && ct.includes('text/event-stream')) {
-      const prewarmer = createStreamTtsPrewarmer(onSentenceReady);
-      const streamedText = await readSseTextStream(r, (obj) => {
-        if (obj && obj.type === 'response.output_text.delta' && typeof obj.delta === 'string') {
-          return obj.delta;
-        }
-        return '';
-      }, prewarmer);
-      if (streamedText) return { text: streamedText, route: routeTag, prewarmed: prewarmer.getPrewarmedCount() };
-      throw new Error('模型流式返回内容为空');
-    }
-    const data = await r.json();
-    let text = typeof data.output_text === 'string' ? data.output_text.trim() : '';
-    if (!text && Array.isArray(data.output)) {
-      const chunks = [];
-      for (const item of data.output) {
-        if (item && Array.isArray(item.content)) {
-          for (const cItem of item.content) {
-            if (cItem && typeof cItem.text === 'string') chunks.push(cItem.text);
-          }
-        }
-      }
-      text = chunks.join('').trim();
-    }
-    if (!text) throw new Error('模型返回内容为空');
-    if (wantStream) createStreamTtsPrewarmer(onSentenceReady).finalize(text);
-    return { text, route: routeTag };
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-async function callOpenCodeGo(promptObj, aiCfg, onSentenceReady = null) {
-  const apiKey = String((aiCfg && aiCfg.opencodeGoApiKey) || '').trim();
-  if (!apiKey) throw new Error('未填写 OpenCode Go API Key');
-  const model = String((aiCfg && aiCfg.opencodeGoModel) || 'deepseek-v4.1-flash').trim().replace(/^opencode-go\//i, '');
-  const customBase = String((aiCfg && aiCfg.opencodeGoBaseUrl) || '').trim().replace(/\/+$/, '');
-
-  const catalog = await fetchOpenCodeGoModels(false, apiKey);
-  const meta = (catalog.models || []).find(m => m.id === model);
-  const proto = meta ? meta.recommendedApi : (/^(claude|qwen)/i.test(model) ? 'messages' : (/^(gpt|grok|muse|subq)/i.test(model) ? 'responses' : 'chat-completions'));
-  const baseUrl = customBase || (meta && meta.baseUrl) || (proto === 'messages' ? OPENCODE_GO_DEFAULT_ANTHROPIC_BASE : OPENCODE_GO_DEFAULT_OPENAI_BASE);
-  const routeTag = 'opencode-go:' + model;
-  const ocHeaders = buildOpenCodeHeaders();
-
-  if (proto === 'messages') {
-    return await callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag, ocHeaders, onSentenceReady);
-  }
-  if (proto === 'responses') {
-    return await callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, ocHeaders, onSentenceReady);
-  }
-  return await callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, ocHeaders, {}, onSentenceReady);
 }
 
 async function testAiConnection(aiCfg) {
@@ -713,9 +214,7 @@ async function handleVoiceCommand(rawText, ctx) {
     }
     const spoken = sanitizeForSpeech(fast.reply);
     const memoryOn = ctx.memoryEnabled !== false;
-    if (!fast.blocked) {
-      appendHistoryTurn(text, spoken, memoryOn);
-    }
+    if (!fast.blocked) appendHistoryTurn(text, spoken, memoryOn);
     const followUpEligible = fast.followUpEligible !== undefined
       ? !!fast.followUpEligible
       : (!fast.blocked && !(fast.actions || []).some(a => TERMINAL_ACTIONS.has(a)));
@@ -760,43 +259,19 @@ async function handleVoiceCommand(rawText, ctx) {
   const hasCloudKey = !!(aiCfg.cloudApiBase && aiCfg.cloudApiKey);
 
   if (!aiRes && aiCfg.provider === 'opencode-go' && hasGoKey) {
-    try {
-      aiRes = await callOpenCodeGo(promptObj, aiCfg, onSentenceReady);
-    } catch (e) {
-      errors.push('OpenCode-Go: ' + e.message);
-    }
+    try { aiRes = await callOpenCodeGo(promptObj, aiCfg, onSentenceReady); } catch (e) { errors.push('OpenCode-Go: ' + e.message); }
   }
-
   if (!aiRes && (aiCfg.provider === 'cloud' || aiCfg.provider === 'cloud-only') && hasCloudKey) {
-    try {
-      aiRes = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'), {}, {}, onSentenceReady);
-    } catch (e) {
-      errors.push('Cloud: ' + e.message);
-    }
+    try { aiRes = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'), {}, {}, onSentenceReady); } catch (e) { errors.push('Cloud: ' + e.message); }
   }
-
   if (!aiRes && aiCfg.provider !== 'cloud-only' && aiCfg.provider !== 'opencode-go' && hasGoKey) {
-    try {
-      aiRes = await callOpenCodeGo(promptObj, aiCfg, onSentenceReady);
-    } catch (e) {
-      errors.push('OpenCode-Go: ' + e.message);
-    }
+    try { aiRes = await callOpenCodeGo(promptObj, aiCfg, onSentenceReady); } catch (e) { errors.push('OpenCode-Go: ' + e.message); }
   }
-
   if (!aiRes && aiCfg.provider !== 'cloud-only' && aiCfg.provider !== 'cloud') {
-    try {
-      aiRes = await callOpenCodeCli(promptObj, aiCfg);
-    } catch (e) {
-      errors.push('OpenCode: ' + e.message);
-    }
+    try { aiRes = await callOpenCodeCli(promptObj, aiCfg); } catch (e) { errors.push('OpenCode: ' + e.message); }
   }
-
   if (!aiRes && aiCfg.provider !== 'cloud' && aiCfg.provider !== 'cloud-only' && hasCloudKey) {
-    try {
-      aiRes = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'), {}, {}, onSentenceReady);
-    } catch (e) {
-      errors.push('Cloud: ' + e.message);
-    }
+    try { aiRes = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'), {}, {}, onSentenceReady); } catch (e) { errors.push('Cloud: ' + e.message); }
   }
 
   if (!aiRes) {
@@ -821,9 +296,7 @@ async function handleVoiceCommand(rawText, ctx) {
   }
 
   const memoryOn = ctx.memoryEnabled !== false;
-  if (blockedActions.length === 0) {
-    appendHistoryTurn(text, spoken, memoryOn);
-  }
+  if (blockedActions.length === 0) appendHistoryTurn(text, spoken, memoryOn);
   const followUpEligible = blockedActions.length === 0 && !actions.some(a => TERMINAL_ACTIONS.has(a));
 
   ctx.setVoiceState({

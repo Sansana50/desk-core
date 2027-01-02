@@ -19,9 +19,17 @@ const CORE_ROOT = path.resolve(__dirname, '..');
 const HUB_ROOT = path.resolve(CORE_ROOT, '..', 'desk-hub');
 const MANIFEST_NAME = 'shared-ui.manifest.json';
 
+const SHARED_FRONTEND_SCRIPTS = [
+  'public/js/i18n.js',
+  'public/js/sse-client.js',
+  'public/js/settings-and-controls.js',
+  'public/js/demo-mode.js',
+  'public/app.js'
+];
+
 const SHARED_FILES = [
   'qr.js',
-  'public/app.js',
+  ...SHARED_FRONTEND_SCRIPTS,
   'public/style.css',
   'public/highlight-card.css',
   'src/security.js',
@@ -164,7 +172,7 @@ function runCheck() {
   }
 
   // 2. 始终强制校验 desk-core 的 DOM 契约闭合
-  const coreHtmlIds = verifyDomContract(CORE_ROOT, ['public/app.js', 'public/core-addon.js'], CORE_OPTIONAL_CROSS_SHELL_IDS);
+  const coreHtmlIds = verifyDomContract(CORE_ROOT, [...SHARED_FRONTEND_SCRIPTS, 'public/core-addon.js'], CORE_OPTIONAL_CROSS_SHELL_IDS);
 
   // 3. 若相邻 ../desk-hub 存在，联动校验跨仓零漂移、desk-hub DOM 契约以及跨壳白名单对端存在性
   if (fs.existsSync(HUB_ROOT)) {
@@ -184,7 +192,7 @@ function runCheck() {
       process.exit(1);
     }
 
-    const hubHtmlIds = verifyDomContract(HUB_ROOT, ['public/app.js'], HUB_OPTIONAL_CROSS_SHELL_IDS);
+    const hubHtmlIds = verifyDomContract(HUB_ROOT, SHARED_FRONTEND_SCRIPTS, HUB_OPTIONAL_CROSS_SHELL_IDS);
     for (const id of CORE_OPTIONAL_CROSS_SHELL_IDS) {
       if (!hubHtmlIds.has(id)) {
         throw new Error(`Stale CORE_OPTIONAL_CROSS_SHELL_IDS entry: #${id} does not exist in ../desk-hub/public/index.html`);
@@ -209,7 +217,7 @@ function runSync({ manifestOnly = false } = {}) {
     process.exit(1);
   }
 
-  verifyDomContract(CORE_ROOT, ['public/app.js', 'public/core-addon.js'], CORE_OPTIONAL_CROSS_SHELL_IDS);
+  verifyDomContract(CORE_ROOT, [...SHARED_FRONTEND_SCRIPTS, 'public/core-addon.js'], CORE_OPTIONAL_CROSS_SHELL_IDS);
   const manifest = computeManifest(CORE_ROOT);
   const manifestJson = JSON.stringify(manifest, null, 2) + '\n';
 
@@ -233,7 +241,7 @@ function runSync({ manifestOnly = false } = {}) {
   }
   fs.writeFileSync(path.join(CORE_ROOT, MANIFEST_NAME), manifestJson, 'utf8');
   fs.writeFileSync(path.join(HUB_ROOT, MANIFEST_NAME), manifestJson, 'utf8');
-  verifyDomContract(HUB_ROOT, ['public/app.js'], HUB_OPTIONAL_CROSS_SHELL_IDS);
+  verifyDomContract(HUB_ROOT, SHARED_FRONTEND_SCRIPTS, HUB_OPTIONAL_CROSS_SHELL_IDS);
   console.log(`[sync-shared] Completed desk-core -> desk-hub (${synced} updated, ${SHARED_FILES.length - synced} up-to-date, manifests & DOM contracts verified).`);
 }
 

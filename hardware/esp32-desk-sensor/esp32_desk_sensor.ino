@@ -17,12 +17,15 @@
 #include <string.h>
 
 // ==================== 用户配置区 ====================
-const char* WIFI_SSID       = "YOUR_WIFI_SSID";
-const char* WIFI_PASS       = "YOUR_WIFI_PASSWORD";
-const char* DESK_CORE_URL   = "http://192.168.1.88:8890/api/sensor/report";
-const char* DESK_CORE_TOKEN = "";           // 填写平板 ~/desk-core/data/auth-token 的 24 位口令
-const char* DEVICE_ID       = "esp32-desk";
-const char* DEVICE_LABEL    = "书桌感知与旋钮节点";
+// 安全建议：请将 ESP32 接入受信任/隔离的家庭内网 Wi-Fi，并优先使用低权限专用外设口令
+// （平板 ~/desk-core/data/sensor-token，服务端仅放行 POST /api/sensor/report），
+// 切勿将管理员全局口令 (data/auth-token) 写入明文 HTTP 物联网固件！
+const char* WIFI_SSID         = "YOUR_WIFI_SSID";
+const char* WIFI_PASS         = "YOUR_WIFI_PASSWORD";
+const char* DESK_CORE_URL     = "http://192.168.1.88:8890/api/sensor/report";
+const char* DESK_SENSOR_TOKEN = "";           // 填写平板 ~/desk-core/data/sensor-token 的低权限外设口令
+const char* DEVICE_ID         = "esp32-desk";
+const char* DEVICE_LABEL      = "书桌感知与旋钮节点";
 
 // ==================== 引脚定义（44 脚 ESP32-S3 推荐布局） ====================
 const int PIN_RADAR_OUT = 4;   // LD2410C OUT 引脚（3.3V 高电平=桌前有人，VCC 接 5V/VBUS）
@@ -233,8 +236,8 @@ void sendReportBlocking(const SensorReportMsg &msg) {
   http.setTimeout(1800);
   if (http.begin(DESK_CORE_URL)) {
     http.addHeader("Content-Type", "application/json");
-    if (strlen(DESK_CORE_TOKEN) > 0) {
-      http.addHeader("X-DeskCore-Token", DESK_CORE_TOKEN);
+    if (strlen(DESK_SENSOR_TOKEN) > 0) {
+      http.addHeader("X-DeskSensor-Token", DESK_SENSOR_TOKEN);
     }
     int code = http.POST((uint8_t*)json, strlen(json));
     if (code >= 200 && code < 300) {
