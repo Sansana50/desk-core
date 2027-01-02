@@ -15,17 +15,21 @@ function escapeHtml(raw) {
     .replace(/'/g, '&#39;');
 }
 
-function createNetworkQrHelper({ port, qr, buildPairingUrl, getScheme }) {
-  const resolveScheme = () => (typeof getScheme === 'function' && getScheme() === 'https' ? 'https' : 'http');
+function createNetworkQrHelper({ port, qr, buildPairingUrl, defaultScheme = 'http' }) {
+  const resolveScheme = (schemeOverride) => {
+    const s = String(schemeOverride || defaultScheme || 'http').toLowerCase();
+    return s === 'https' ? 'https' : 'http';
+  };
 
-  function resolveAdvertisedPublicUrl() {
+  function resolveAdvertisedPublicUrl(scheme) {
     const raw = String(process.env.DESK_CORE_PUBLIC_HOST || process.env.DESK_ADVERTISE_HOST || '').trim();
     if (!raw) return null;
     try {
-      const scheme = resolveScheme();
       const withScheme = /^https?:\/\//i.test(raw) ? raw : `${scheme}://${raw}`;
       const u = new URL(withScheme);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      // 当服务端已启用原生 HTTPS 时，禁止配对二维码输出明文 http:// 死链
+      if (scheme === 'https' && u.protocol === 'http:') u.protocol = 'https:';
       if (!u.port) u.port = String(port);
       const cleanUrl = `${u.protocol}//${u.host}/`;
       return {
@@ -41,13 +45,13 @@ function createNetworkQrHelper({ port, qr, buildPairingUrl, getScheme }) {
     }
   }
 
-  function getNetworkUrls({ embedToken = '' } = {}) {
-    const scheme = resolveScheme();
+  function getNetworkUrls({ embedToken = '', scheme } = {}) {
+    const effScheme = resolveScheme(scheme);
     const ifaces = os.networkInterfaces();
     const lanList = [];
     const tsList = [];
     const seen = new Set();
-    const advertised = resolveAdvertisedPublicUrl();
+    const advertised = resolveAdvertisedPublicUrl(effScheme);
     if (advertised) {
       seen.add(advertised.ip);
       lanList.push(advertised);
@@ -64,14 +68,14 @@ function createNetworkQrHelper({ port, qr, buildPairingUrl, getScheme }) {
         const isTs = parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
         const isLan = ip.startsWith('192.168.') || ip.startsWith('10.') || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31);
         if (isTs) {
-          tsList.push({ type: 'tailscale', iface: name, label: 'Tailscale', ip, url: `${scheme}://${ip}:${port}/`, priority: 10 });
+          tsList.push({ type: 'tailscale', iface: name, label: 'Tailscale', ip, url: `${effScheme}://${ip}:${port}/`, priority: 10 });
         } else if (isLan) {
           lanList.push({
             type: 'lan',
             iface: name,
             label: isVirtual ? name : `LAN (${name})`,
             ip,
-            url: `${scheme}://${ip}:${port}/`,
+            url: `${effScheme}://${ip}:${port}/`,
             priority: isVirtual ? 50 : (ip.startsWith('192.168.') ? 1 : 5)
           });
         }
@@ -87,14 +91,14 @@ function createNetworkQrHelper({ port, qr, buildPairingUrl, getScheme }) {
     });
   }
 
-  function renderCoreQrConnectPage({ embedToken = '', authRequired = false } = {}) {
-    const scheme = resolveScheme();
+  function renderCoreQrConnectPage({ embedToken = '', authRequired = false, scheme } = {}) {
+    const effScheme = resolveScheme(scheme);
     const tok = String(embedToken || '').trim();
-    const urls = getNetworkUrls({ embedToken: tok });
+    const urls = getNetworkUrls({ embedToken: tok, scheme: effScheme });
     const tokenBanner = tok
       ? `<div class="tip" style="border-color:rgba(52,211,153,.35);color:#a7f3d0">🔐 <b>已自动内嵌访问口令</b>：扫码打开后自动完成配对并清洗地址栏，无需手动输入。</div>`
       : (authRequired
-        ? `<div class="tip" style="border-color:rgba(245,158,11,.35);color:#fde68a">🔒 <b>已启用口令保护</b>：请在本机打开 <code>${scheme}://127.0.0.1:${port}/qr</code> 扫码自动配对，或在设置中手动输入 <code>DESK_CORE_TOKEN</code>。</div>`
+        ? `<div class="tip" style="border-color:rgba(245,158,11,.35);color:#fde68a">🔒 <b>已启用口令保护</b>：请在本机打开 <code>${effScheme}://127.0.0.1:${port}/qr</code> 扫码自动配对，或在设置中手动输入 <code>DESK_CORE_TOKEN</code>。</div>`
         : '');
     const cards = urls.length ? urls.map(u => {
       const safeType = u.type === 'tailscale' ? 'tailscale' : 'lan';
@@ -108,7 +112,7 @@ function createNetworkQrHelper({ port, qr, buildPairingUrl, getScheme }) {
       <a class="url" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${safeUrl}</a>
     </div>
   `;
-    }).join('') : `<div class="empty">未检测到可用局域网 IPv4 地址。<br/>本机访问：<a class="url" href="${scheme}://127.0.0.1:${port}/">${scheme}://127.0.0.1:${port}/</a></div>`;
+    }).join('') : `<div class="empty">未检测到可用局域网 IPv4 地址。<br/>本机访问：<a class="url" href="${effScheme}://127.0.0.1:${port}/">${effScheme}://127.0.0.1:${port}/</a></div>`;
     return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>Desk Core · 扫码连接 / QR Connect</title>
 <style>

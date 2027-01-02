@@ -86,7 +86,7 @@ jobs:
       - name: Verify APK v2/v3 signing certificate SHA-256 (Fail-Closed on tags) & emit checksums
         shell: bash
         env:
-          EXPECTED_CERT_SHA256: ${{ secrets.DESK_VOICE_EXPECTED_CERT_SHA256 || '7ddf76b8774c1c689384480fe419363c7f6aa2a92c89db1c188b6a7411193a33' }}
+          EXPECTED_CERT_SHA256: ${{ secrets.DESK_VOICE_EXPECTED_CERT_SHA256 || (github.repository == 'Sansana50/desk-core' && '7ddf76b8774c1c689384480fe419363c7f6aa2a92c89db1c188b6a7411193a33' || '') }}
         run: |
           set -euo pipefail
           APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)
@@ -99,10 +99,13 @@ jobs:
           echo "Signer #1 Cert SHA-256: $ACTUAL_CERT"
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]] || [ "${{ steps.release_signing.outputs.enabled }}" = "true" ]; then
             EXP_NORM=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':\r\n[:space:]' | tr '[:upper:]' '[:lower:]')
-            test -n "$EXP_NORM"
-            if [ "$ACTUAL_CERT" != "$EXP_NORM" ]; then
-              echo "::error::APK signing certificate mismatch! expected=$EXP_NORM actual=$ACTUAL_CERT"
-              exit 1
+            if [ -n "$EXP_NORM" ]; then
+              if [ "$ACTUAL_CERT" != "$EXP_NORM" ]; then
+                echo "::error::APK signing certificate mismatch! expected=$EXP_NORM actual=$ACTUAL_CERT"
+                exit 1
+              fi
+            else
+              echo "::warning::Fork build without DESK_VOICE_EXPECTED_CERT_SHA256 secret; set this secret to pin your release signing certificate ($ACTUAL_CERT)."
             fi
           fi
           sha256sum DeskVoice-arm64-release.apk > SHA256SUMS.txt

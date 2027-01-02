@@ -6,6 +6,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const STATIC_MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -185,19 +186,40 @@ function createCoreRuntime({
     return timers;
   }
 
+  function validateTlsPair(certPem, keyPem, nowMs = Date.now()) {
+    const x509 = new crypto.X509Certificate(certPem);
+    const keyObj = crypto.createPrivateKey(keyPem);
+    if (!x509.checkPrivateKey(keyObj)) {
+      throw new Error('TLS 证书与私钥不匹配 (certificate/private key mismatch)');
+    }
+    const validFromMs = Date.parse(x509.validFrom);
+    const validToMs = Date.parse(x509.validTo);
+    if (Number.isFinite(validFromMs) && nowMs < validFromMs) {
+      throw new Error(`TLS 证书尚未生效 (validFrom=${x509.validFrom})`);
+    }
+    if (Number.isFinite(validToMs) && nowMs >= validToMs) {
+      throw new Error(`TLS 证书已过期 (validTo=${x509.validTo})`);
+    }
+    return { x509, keyObj };
+  }
+
   function resolveTlsOptions(envObj = process.env) {
     const certPath = String(envObj.DESK_CORE_TLS_CERT || '').trim();
     const keyPath = String(envObj.DESK_CORE_TLS_KEY || '').trim();
-    if (!certPath && !keyPath) return null;
+    const requireTls = ['1', 'true', 'yes', 'on'].includes(String(envObj.DESK_CORE_REQUIRE_TLS || '').trim().toLowerCase());
+    if (!certPath && !keyPath) {
+      if (requireTls) {
+        throw new Error('已启用 DESK_CORE_REQUIRE_TLS=1，必须同时配置 DESK_CORE_TLS_CERT 与 DESK_CORE_TLS_KEY');
+      }
+      return null;
+    }
     if (!certPath || !keyPath) {
       throw new Error('TLS 配置不完整：必须同时提供 DESK_CORE_TLS_CERT 与 DESK_CORE_TLS_KEY');
     }
-    return {
-      cert: fs.readFileSync(certPath),
-      key: fs.readFileSync(keyPath),
-      certPath,
-      keyPath
-    };
+    const cert = fs.readFileSync(certPath);
+    const key = fs.readFileSync(keyPath);
+    const { x509 } = validateTlsPair(cert, key);
+    return { cert, key, certPath, keyPath, validFrom: x509.validFrom, validTo: x509.validTo };
   }
 
   function printStartupBanner({ authTokenManager, initialAuthState, getSensorToken, netQr, buildPairingUrl, qr, tlsEnabled = false, loopbackTokenRequired = false }) {
@@ -205,8 +227,8 @@ function createCoreRuntime({
     const authSt = authTokenManager.resolveState();
     const tok = authSt.token;
     const scheme = tlsEnabled ? 'https' : 'http';
-    const urls = netQr.getNetworkUrls({ embedToken: tok });
-    const primary = urls[0] ? urls[0].url.replace(/^http:/, `${scheme}:`) : `${scheme}://127.0.0.1:${PORT}/`;
+    const urls = netQr.getNetworkUrls({ embedToken: tok, scheme });
+    const primary = urls[0] ? urls[0].url : `${scheme}://127.0.0.1:${PORT}/`;
     const qrTarget = tok ? buildPairingUrl(primary, tok) : primary;
     const hasTailscale = urls.some(u => u.type === 'tailscale');
     console.log('');
@@ -276,6 +298,7 @@ function createCoreRuntime({
     getCachedWidgets: () => cachedWidgets,
     createPcSync,
     startBackgroundLoops,
+    validateTlsPair,
     resolveTlsOptions,
     printStartupBanner,
     serveStaticPublicFile

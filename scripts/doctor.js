@@ -91,9 +91,10 @@ async function runDoctorDiagnostics({
 
   const endpoints = collectNetworkEndpoints(port);
 
-  // 传输层加密真实核验（证书/私钥必须真实存在且可由 X509Certificate/createPrivateKey 解析）与出站策略一致性自检
+  // 传输层加密真实核验（证书/私钥可读 + checkPrivateKey 配对 + 有效期校验）与出站策略一致性自检
   const certPath = String(env.DESK_CORE_TLS_CERT || '').trim();
   const keyPath = String(env.DESK_CORE_TLS_KEY || '').trim();
+  const requireTls = ['1', 'true', 'yes', 'on'].includes(String(env.DESK_CORE_REQUIRE_TLS || '').trim().toLowerCase());
   const bindHost = String(env.DESK_CORE_HOST || '0.0.0.0').trim() || '0.0.0.0';
   const hasTailscale = Array.isArray(endpoints.tailscale) && endpoints.tailscale.length > 0;
   let tlsValid = false;
@@ -111,33 +112,57 @@ async function runDoctorDiagnostics({
         const certPem = fs.readFileSync(certPath);
         const keyPem = fs.readFileSync(keyPath);
         const x509 = new crypto.X509Certificate(certPem);
-        crypto.createPrivateKey(keyPem);
+        const keyObj = crypto.createPrivateKey(keyPem);
+        if (!x509.checkPrivateKey(keyObj)) {
+          throw new Error('证书公钥与私钥不匹配 (checkPrivateKey=false)');
+        }
+        const nowMs = Date.now();
+        const validFromMs = Date.parse(x509.validFrom);
+        const validToMs = Date.parse(x509.validTo);
+        if (Number.isFinite(validFromMs) && nowMs < validFromMs) {
+          throw new Error(`证书尚未生效 (validFrom=${x509.validFrom})`);
+        }
+        if (Number.isFinite(validToMs) && nowMs >= validToMs) {
+          throw new Error(`证书已过期 (validTo=${x509.validTo})`);
+        }
         tlsValid = true;
         tlsCaPem = certPem;
         checks.push({
           name: '传输层安全 (TLS/隧道)',
           status: 'PASS',
-          detail: `已启用原生 HTTPS TLS（证书有效至 ${x509.validTo}）`
+          detail: `已启用原生 HTTPS TLS（私钥配对校验通过，有效至 ${x509.validTo}）`
         });
       } catch (tlsErr) {
         checks.push({
           name: '传输层安全 (TLS/隧道)',
           status: 'FAIL',
-          detail: `TLS 证书或私钥无法读取/解析: ${tlsErr.message}`,
-          fix: '检查 DESK_CORE_TLS_CERT / DESK_CORE_TLS_KEY 路径权限与 PEM 格式'
+          detail: `TLS 证书/私钥核验失败: ${tlsErr.message}`,
+          fix: '检查 DESK_CORE_TLS_CERT / DESK_CORE_TLS_KEY 路径、配对关系与证书有效期'
         });
       }
     }
+  } else if (requireTls) {
+    checks.push({
+      name: '传输层安全 (TLS/隧道)',
+      status: 'FAIL',
+      detail: '已启用 DESK_CORE_REQUIRE_TLS=1 但未配置 DESK_CORE_TLS_CERT / DESK_CORE_TLS_KEY',
+      fix: '配置成对 PEM 证书与私钥后再启动服务'
+    });
   } else if (bindHost === '127.0.0.1' || bindHost === '::1') {
     checks.push({ name: '传输层安全 (TLS/隧道)', status: 'PASS', detail: `仅绑定本机回环 (${bindHost})，无局域网明文暴露` });
   } else if (hasTailscale) {
-    checks.push({ name: '传输层安全 (TLS/隧道)', status: 'PASS', detail: '检测到 Tailscale 加密网段 (100.64/10)，建议跨设备优先使用 Tailscale 地址或配置 TLS/反代' });
+    checks.push({
+      name: '传输层安全 (TLS/隧道)',
+      status: 'WARN',
+      detail: `检测到 Tailscale 加密网段 (100.64/10)，但服务仍以明文 HTTP 监听 ${bindHost}:${port}`,
+      fix: '跨设备请优先使用 Tailscale 地址；如需强制加密请配置 DESK_CORE_TLS_CERT/KEY 并设置 DESK_CORE_REQUIRE_TLS=1'
+    });
   } else {
     checks.push({
       name: '传输层安全 (TLS/隧道)',
       status: 'WARN',
       detail: `当前以明文 HTTP 监听 ${bindHost}:${port} 且未检测到 Tailscale，局域网同网段可能嗅探请求头口令`,
-      fix: '建议配置 DESK_CORE_TLS_CERT/KEY、前置 Caddy/Nginx HTTPS 反代，或通过 Tailscale (100.64/10) 访问'
+      fix: '建议配置 DESK_CORE_TLS_CERT/KEY（可叠加 DESK_CORE_REQUIRE_TLS=1）、前置 Caddy/Nginx HTTPS 反代，或通过 Tailscale (100.64/10) 访问'
     });
   }
 

@@ -216,8 +216,7 @@ const reminders = createReminderStore({
   }
 });
 
-let activeScheme = 'http';
-const netQr = createNetworkQrHelper({ port: PORT, qr, buildPairingUrl, getScheme: () => activeScheme });
+const netQr = createNetworkQrHelper({ port: PORT, qr, buildPairingUrl });
 const statusBuilder = createStatusBuilder({
   CORE_VERSION,
   PORT,
@@ -317,8 +316,8 @@ const ROUTE_HANDLERS = createCoreRouteHandlers({
 
 // ==================== HTTP/HTTPS 服务器（统一安全边界与静态分发） ====================
 function createDeskCoreServer({ tls = null } = {}) {
-  const prevScheme = activeScheme;
-  activeScheme = tls ? 'https' : 'http';
+  // 实例级协议绑定（绝不使用模块级可变全局状态，杜绝同进程多实例竞态）
+  const serverScheme = tls ? 'https' : 'http';
   const handler = async (req, res) => {
     try {
       const remoteIp = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : '';
@@ -370,21 +369,21 @@ function createDeskCoreServer({ tls = null } = {}) {
 
       if (urlPath === '/api/network' && req.method === 'GET') {
         const canEmbedTok = !authSt.failClosed && !!expectedTok && isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt);
-        const urls = netQr.getNetworkUrls({ embedToken: canEmbedTok ? expectedTok : '' });
+        const urls = netQr.getNetworkUrls({ embedToken: canEmbedTok ? expectedTok : '', scheme: serverScheme });
         return sendJson(res, 200, {
           ok: true,
           port: PORT,
-          scheme: activeScheme,
+          scheme: serverScheme,
           authRequired: !!expectedTok || !!authSt.failClosed,
           tokenEmbedded: canEmbedTok,
-          primaryUrl: urls[0] ? urls[0].url : `${activeScheme}://127.0.0.1:${PORT}/`,
+          primaryUrl: urls[0] ? urls[0].url : `${serverScheme}://127.0.0.1:${PORT}/`,
           urls
         });
       }
 
       if (urlPath === '/qr' && req.method === 'GET') {
         const canEmbedTok = !authSt.failClosed && !!expectedTok && isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt);
-        const html = Buffer.from(netQr.renderCoreQrConnectPage({ embedToken: canEmbedTok ? expectedTok : '', authRequired: !!expectedTok || !!authSt.failClosed }), 'utf8');
+        const html = Buffer.from(netQr.renderCoreQrConnectPage({ embedToken: canEmbedTok ? expectedTok : '', authRequired: !!expectedTok || !!authSt.failClosed, scheme: serverScheme }), 'utf8');
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': html.length });
         res.end(html);
         return;
@@ -471,9 +470,7 @@ function createDeskCoreServer({ tls = null } = {}) {
       else { try { res.end(); } catch (_) {} }
     }
   };
-  const srv = tls ? https.createServer({ cert: tls.cert, key: tls.key }, handler) : http.createServer(handler);
-  srv.once('close', () => { activeScheme = prevScheme; });
-  return srv;
+  return tls ? https.createServer({ cert: tls.cert, key: tls.key }, handler) : http.createServer(handler);
 }
 
 let activeServer = null;
@@ -505,6 +502,7 @@ module.exports = {
   CORE_PUBLIC_API_ROUTES,
   createDeskCoreServer,
   resolveTlsOptions: runtime.resolveTlsOptions,
+  validateTlsPair: runtime.validateTlsPair,
   authTokenManager,
   pcDock
 };

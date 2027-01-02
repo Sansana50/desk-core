@@ -2,14 +2,17 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
+const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 
 const ROOT = path.resolve(__dirname, '..');
 const {
+  isAllowedIP,
   timingSafeTokenMatch,
   isRequestAuthorized,
   createRateLimiter,
@@ -21,7 +24,61 @@ const { createVoiceBus } = require('../src/voice-bus');
 const { createCoreRouteHandlers } = require('../src/routes');
 const { createNetworkQrHelper } = require('../src/network-qr');
 const { runDoctorDiagnostics } = require('../scripts/doctor');
-const { CORE_PUBLIC_API_ROUTES, createDeskCoreServer, resolveTlsOptions } = require('../server');
+const { CORE_PUBLIC_API_ROUTES, createDeskCoreServer, resolveTlsOptions, validateTlsPair } = require('../server');
+
+// 纯 Node crypto DER 自签名 X.509 证书生成器（仅用于单测验证 TLS 配对、过期与并发双实例，零外部依赖）
+function derLen(n) {
+  if (n < 128) return Buffer.from([n]);
+  const bytes = [];
+  let v = n;
+  while (v > 0) { bytes.unshift(v & 0xff); v >>= 8; }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+function derTag(tag, body) { return Buffer.concat([Buffer.from([tag]), derLen(body.length), body]); }
+function derSeq(...parts) { return derTag(0x30, Buffer.concat(parts)); }
+function derSet(...parts) { return derTag(0x31, Buffer.concat(parts)); }
+function derInt(buf) {
+  let b = Buffer.isBuffer(buf) ? buf : Buffer.from([buf]);
+  if (b[0] & 0x80) b = Buffer.concat([Buffer.from([0x00]), b]);
+  return derTag(0x02, b);
+}
+function derOid(nums) {
+  const out = [40 * nums[0] + nums[1]];
+  for (let i = 2; i < nums.length; i++) {
+    let v = nums[i];
+    const tmp = [v & 0x7f];
+    while ((v >>= 7) > 0) tmp.unshift((v & 0x7f) | 0x80);
+    out.push(...tmp);
+  }
+  return derTag(0x06, Buffer.from(out));
+}
+function derUtcTime(date) {
+  const pad = n => String(n).padStart(2, '0');
+  const s = `${String(date.getUTCFullYear()).slice(-2)}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`;
+  return derTag(0x17, Buffer.from(s, 'ascii'));
+}
+function makeTestSelfSignedCert({ notBefore, notAfter, cn = '127.0.0.1' }) {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const sha256RsaOid = derSeq(derOid([1, 2, 840, 113549, 1, 1, 11]), Buffer.from([0x05, 0x00]));
+  const name = derSeq(derSet(derSeq(derOid([2, 5, 4, 3]), derTag(0x0c, Buffer.from(cn, 'utf8')))));
+  const tbs = derSeq(
+    derTag(0xa0, derInt(2)),
+    derInt(crypto.randomBytes(8)),
+    sha256RsaOid,
+    name,
+    derSeq(derUtcTime(notBefore), derUtcTime(notAfter)),
+    name,
+    spki
+  );
+  const sig = crypto.sign('sha256', tbs, privateKey);
+  const certDer = derSeq(tbs, sha256RsaOid, derTag(0x03, Buffer.concat([Buffer.from([0x00]), sig])));
+  const b64 = certDer.toString('base64').match(/.{1,64}/g).join('\n');
+  return {
+    certPem: `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`,
+    keyPem: privateKey.export({ type: 'pkcs8', format: 'pem' })
+  };
+}
 
 test('v2.2.0 静态路由鉴权覆盖审计：除显式白名单外 100% /api/* 必过单点默认拒绝出口', () => {
   const serverSrc = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
@@ -349,32 +406,96 @@ test('v2.2.0 深度收口：默认禁私网一致、415 防表单 CSRF、禁 GET
     assert.equal(validateExternalHttpUrl('http://[febf::1]:8080/a', { allowPrivateLan: true }).ok, false);
     assert.equal(validateExternalHttpUrl('http://[fe8::1]:8080/a', { allowPrivateLan: true }).ok, true);
 
-    // 8. TLS scheme 端到端贯穿 network-qr（getNetworkUrls 与 renderCoreQrConnectPage 全量输出 https://）
-    const tlsQr = createNetworkQrHelper({
-      port: 8890,
-      qr: { toSvg: () => '<svg/>' },
-      buildPairingUrl: (u, t) => `${u}#token=${t}`,
-      getScheme: () => 'https'
-    });
-    const tlsUrls = tlsQr.getNetworkUrls({ embedToken: '' });
-    for (const item of tlsUrls) {
-      assert.match(item.url, /^https:\/\//, `TLS 模式下配对地址必须使用 https://，实际 ${item.url}`);
+    // 8. TLS scheme 端到端贯穿 network-qr（含显式 http:// PUBLIC_HOST 升级为 https:// 与无全局状态竞态）
+    const prevPubHost = process.env.DESK_CORE_PUBLIC_HOST;
+    process.env.DESK_CORE_PUBLIC_HOST = 'http://192.168.1.99:8890';
+    try {
+      const tlsQr = createNetworkQrHelper({
+        port: 8890,
+        qr: { toSvg: () => '<svg/>' },
+        buildPairingUrl: (u, t) => `${u}#token=${t}`
+      });
+      const tlsUrls = tlsQr.getNetworkUrls({ embedToken: '', scheme: 'https' });
+      assert.ok(tlsUrls.some(u => u.url === 'https://192.168.1.99:8890/'), 'TLS 模式下显式 http:// PUBLIC_HOST 必须自动升级为 https://');
+      for (const item of tlsUrls) {
+        assert.match(item.url, /^https:\/\//, `TLS 模式下配对地址必须使用 https://，实际 ${item.url}`);
+      }
+      const tlsQrHtml = tlsQr.renderCoreQrConnectPage({ embedToken: '', authRequired: true, scheme: 'https' });
+      assert.match(tlsQrHtml, /https:\/\/127\.0\.0\.1:8890\/qr/);
+    } finally {
+      if (prevPubHost === undefined) delete process.env.DESK_CORE_PUBLIC_HOST;
+      else process.env.DESK_CORE_PUBLIC_HOST = prevPubHost;
     }
-    const tlsQrHtml = tlsQr.renderCoreQrConnectPage({ embedToken: '', authRequired: true });
-    assert.match(tlsQrHtml, /https:\/\/127\.0\.0\.1:8890\/qr/);
 
-    // 9. Doctor TLS 真实证书校验：不存在/损坏的证书路径必须判 FAIL（严禁假 PASS）
-    const badTlsReport = await runDoctorDiagnostics({
-      env: {
-        DESK_CORE_TLS_CERT: path.join(os.tmpdir(), 'nonexistent-desk-core-cert.pem'),
-        DESK_CORE_TLS_KEY: path.join(os.tmpdir(), 'nonexistent-desk-core-key.pem')
-      },
-      httpProbe: async () => ({ ok: false, status: 0, latencyMs: 1, error: 'ECONNREFUSED' })
-    });
-    const tlsCheck = badTlsReport.checks.find(c => c.name === '传输层安全 (TLS/隧道)');
-    assert.ok(tlsCheck && tlsCheck.status === 'FAIL', '无效 TLS 证书路径必须被 doctor 判为 FAIL');
-    const policyCheck = badTlsReport.checks.find(c => c.name === '出站安全默认策略一致性');
-    assert.ok(policyCheck && policyCheck.status === 'PASS', 'doctor 必须验证双引擎默认拒绝私网与 IPv4/IPv6 回环一致');
+    // 8b. isAllowedIP 十六进制 IPv4-mapped IPv6 对齐
+    assert.equal(isAllowedIP('::ffff:c0a8:010a'), true, '::ffff:c0a8:010a (192.168.1.10) 应放行');
+    assert.equal(isAllowedIP('::ffff:0808:0808'), false, '::ffff:0808:0808 (8.8.8.8) 必须拦截');
+
+    // 9. Doctor & resolveTlsOptions 真实证书核验：不存在 / 错配私钥 / 已过期 / REQUIRE_TLS 全量 FAIL，合法配对 PASS 且双实例零串扰
+    const now = Date.now();
+    const validPair = makeTestSelfSignedCert({ notBefore: new Date(now - 3600_000), notAfter: new Date(now + 86400_000) });
+    const otherPair = makeTestSelfSignedCert({ notBefore: new Date(now - 3600_000), notAfter: new Date(now + 86400_000) });
+    const expiredPair = makeTestSelfSignedCert({ notBefore: new Date(now - 172800_000), notAfter: new Date(now - 3600_000) });
+
+    assert.throws(() => validateTlsPair(validPair.certPem, otherPair.keyPem), /不匹配/);
+    assert.throws(() => validateTlsPair(expiredPair.certPem, expiredPair.keyPem), /已过期/);
+    assert.throws(() => resolveTlsOptions({ DESK_CORE_REQUIRE_TLS: '1' }), /DESK_CORE_REQUIRE_TLS/);
+
+    const tlsTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcore-tls-test-'));
+    try {
+      const fValidCert = path.join(tlsTmpDir, 'valid.crt');
+      const fValidKey = path.join(tlsTmpDir, 'valid.key');
+      const fOtherKey = path.join(tlsTmpDir, 'other.key');
+      const fExpiredCert = path.join(tlsTmpDir, 'expired.crt');
+      const fExpiredKey = path.join(tlsTmpDir, 'expired.key');
+      fs.writeFileSync(fValidCert, validPair.certPem);
+      fs.writeFileSync(fValidKey, validPair.keyPem);
+      fs.writeFileSync(fOtherKey, otherPair.keyPem);
+      fs.writeFileSync(fExpiredCert, expiredPair.certPem);
+      fs.writeFileSync(fExpiredKey, expiredPair.keyPem);
+
+      const mockOffline = async () => ({ ok: false, status: 0, latencyMs: 1, error: 'ECONNREFUSED' });
+      const rMissing = await runDoctorDiagnostics({ env: { DESK_CORE_TLS_CERT: path.join(tlsTmpDir, 'nope.crt'), DESK_CORE_TLS_KEY: fValidKey }, httpProbe: mockOffline });
+      assert.equal(rMissing.checks.find(c => c.name === '传输层安全 (TLS/隧道)').status, 'FAIL');
+      const rMismatch = await runDoctorDiagnostics({ env: { DESK_CORE_TLS_CERT: fValidCert, DESK_CORE_TLS_KEY: fOtherKey }, httpProbe: mockOffline });
+      assert.equal(rMismatch.checks.find(c => c.name === '传输层安全 (TLS/隧道)').status, 'FAIL', '证书与私钥错配必须判 FAIL');
+      const rExpired = await runDoctorDiagnostics({ env: { DESK_CORE_TLS_CERT: fExpiredCert, DESK_CORE_TLS_KEY: fExpiredKey }, httpProbe: mockOffline });
+      assert.equal(rExpired.checks.find(c => c.name === '传输层安全 (TLS/隧道)').status, 'FAIL', '已过期证书必须判 FAIL');
+      const rReqMissing = await runDoctorDiagnostics({ env: { DESK_CORE_REQUIRE_TLS: '1' }, httpProbe: mockOffline });
+      assert.equal(rReqMissing.checks.find(c => c.name === '传输层安全 (TLS/隧道)').status, 'FAIL', 'DESK_CORE_REQUIRE_TLS=1 未配证书必须判 FAIL');
+      const rValid = await runDoctorDiagnostics({ env: { DESK_CORE_TLS_CERT: fValidCert, DESK_CORE_TLS_KEY: fValidKey }, httpProbe: mockOffline });
+      assert.equal(rValid.checks.find(c => c.name === '传输层安全 (TLS/隧道)').status, 'PASS');
+      assert.equal(rValid.checks.find(c => c.name === '出站安全默认策略一致性').status, 'PASS');
+
+      // 并发起一个 HTTPS 实例与现有 HTTP 实例并存，确认 /api/network 各自返回独立协议零串扰
+      const httpsSrv = createDeskCoreServer({ tls: { cert: validPair.certPem, key: validPair.keyPem } });
+      await new Promise(r => httpsSrv.listen(0, '127.0.0.1', r));
+      try {
+        const httpsNet = await new Promise((resolve, reject) => {
+          const req = https.get({
+            hostname: '127.0.0.1',
+            port: httpsSrv.address().port,
+            path: '/api/network',
+            headers: { 'X-DeskCore-Token': 'hardening-v22-token' },
+            ca: validPair.certPem,
+            checkServerIdentity: () => undefined
+          }, (res) => {
+            const ch = [];
+            res.on('data', d => ch.push(d));
+            res.on('end', () => resolve(JSON.parse(Buffer.concat(ch).toString('utf8'))));
+          });
+          req.on('error', reject);
+        });
+        const httpNet = await (await fetch(`${base}/api/network`, { headers: { 'X-DeskCore-Token': 'hardening-v22-token' } })).json();
+        assert.equal(httpsNet.scheme, 'https', 'HTTPS 实例必须返回 scheme=https');
+        assert.equal(httpNet.scheme, 'http', '并发并存的 HTTP 实例必须保持 scheme=http 零串扰');
+      } finally {
+        if (typeof httpsSrv.closeAllConnections === 'function') httpsSrv.closeAllConnections();
+        await new Promise(r => httpsSrv.close(r));
+      }
+    } finally {
+      fs.rmSync(tlsTmpDir, { recursive: true, force: true });
+    }
   } finally {
     if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
     await new Promise(r => srv.close(r));
