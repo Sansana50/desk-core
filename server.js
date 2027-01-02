@@ -159,21 +159,20 @@ function isExtEnabled(key) {
   return exts[key] !== false;
 }
 
-// ==================== 通用超时 JSON 请求 ====================
+// ==================== 通用超时 JSON 请求（统一走连接级 DNS IP Pinning） ====================
 async function fetchJsonWithTimeout(url, timeoutMs = 8000, extraHeaders = {}) {
-  const c = new AbortController();
-  const t = setTimeout(() => c.abort(), timeoutMs);
-  try {
-    const r = await fetch(url, {
-      signal: c.signal,
-      redirect: 'error',
-      headers: { 'User-Agent': 'DeskCore/2.1', ...extraHeaders }
-    });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return await r.json();
-  } finally {
-    clearTimeout(t);
+  const r = await pinnedFetch(url, {
+    method: 'GET',
+    timeoutMs,
+    selfPort: PORT,
+    maxBytes: 4 * 1024 * 1024,
+    headers: { 'User-Agent': 'DeskCore/2.1', ...extraHeaders }
+  });
+  if (!r.ok) {
+    if (typeof r.destroy === 'function') r.destroy();
+    throw new Error('HTTP ' + r.status);
   }
+  return await r.json();
 }
 
 // ==================== 24h 自定义 JSON 数据小组件引擎（注入连接级 DNS IP Pinning） ====================

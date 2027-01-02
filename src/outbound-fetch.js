@@ -384,7 +384,11 @@ async function pinnedFetch(rawUrl, options = {}) {
           const contentLen = parseInt((res.headers && res.headers['content-length']) || '0', 10);
           const pass = new PassThrough();
           let streamed = 0;
-          if (maxBytes > 0 && Number.isFinite(contentLen) && contentLen > maxBytes) {
+          if (res.destroyed || res.errored || lifecycleError) {
+            const err = lifecycleError || res.errored || new Error('Response stream already closed');
+            pass.destroy(err);
+            destroyConn();
+          } else if (maxBytes > 0 && Number.isFinite(contentLen) && contentLen > maxBytes) {
             const err = new Error(`Response exceeds ${maxBytes} bytes limit`);
             pass.destroy(err);
             destroyConn();
@@ -429,6 +433,9 @@ async function pinnedFetch(rawUrl, options = {}) {
       const readAll = () => {
         if (consumed) return Promise.reject(new Error('Response body already consumed'));
         consumed = true;
+        if (res.destroyed || res.errored || lifecycleError) {
+          return Promise.reject(lifecycleError || res.errored || new Error('Response stream already closed'));
+        }
         return readStreamBounded(res, maxBytes, () => lifecycleError);
       };
 

@@ -126,6 +126,11 @@ test('outbound-fetch 连接级 DNS IP Pinning：仅解析一次、保留 Host �
     const slowResp = await pinnedFetch(`http://127.0.0.1:${port}/slow-body`, { timeoutMs: 160 });
     await assert.rejects(() => slowResp.text(), /timeout/i);
 
+    // 7b. 超时已销毁 res 后才延迟读取正文：必须立即 reject 绝不永挂
+    const lateReadResp = await pinnedFetch(`http://127.0.0.1:${port}/slow-body`, { timeoutMs: 120 });
+    await new Promise(r => setTimeout(r, 220));
+    await assert.rejects(() => lateReadResp.text(), /timeout|closed/i);
+
     // 8. 显式 destroy() 释放未消费响应连接
     const unusedResp = await pinnedFetch(`http://127.0.0.1:${port}/ok`);
     assert.equal(typeof unusedResp.destroy, 'function');
