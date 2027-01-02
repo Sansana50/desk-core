@@ -592,7 +592,7 @@ test('红队回归 v2.0.1：配置改址禁窃取、DESK_SENSOR_TOKEN 最小权�
     });
     assert.equal(ttsExfil.status, 400);
 
-    // 5c. DESK_SENSOR_TOKEN 仅允许 POST /api/sensor/report，访问 /api/status 必须 401
+    // 5c. DESK_SENSOR_TOKEN（环境变量与 data/sensor-token 文件均支持）仅允许 POST /api/sensor/report，访问 /api/status 必须 401
     const sensorOk = await fetch(`${base}/api/sensor/report`, {
       method: 'POST',
       headers: sensorHdr,
@@ -601,6 +601,19 @@ test('红队回归 v2.0.1：配置改址禁窃取、DESK_SENSOR_TOKEN 最小权�
     assert.equal(sensorOk.status, 200);
     const sensorDeniedStatus = await fetch(`${base}/api/status`, { headers: sensorHdr });
     assert.equal(sensorDeniedStatus.status, 401);
+
+    // 验证移除环境变量后从 data/sensor-token 持久化文件同样生效
+    delete process.env.DESK_SENSOR_TOKEN;
+    fs.writeFileSync(path.join(tmpDataDir, 'sensor-token'), 'file-backed-sensor-tok-201\n', 'utf8');
+    const fileSensorHdr = { 'Content-Type': 'application/json', 'X-DeskCore-Token': 'file-backed-sensor-tok-201', 'X-Forwarded-For': '192.168.1.78' };
+    const fileSensorOk = await fetch(`${base}/api/sensor/report`, {
+      method: 'POST',
+      headers: fileSensorHdr,
+      body: JSON.stringify({ device: 'esp32-desk', presence: true })
+    });
+    assert.equal(fileSensorOk.status, 200);
+    const fileSensorDenied = await fetch(`${base}/api/status`, { headers: fileSensorHdr });
+    assert.equal(fileSensorDenied.status, 401);
   } finally {
     if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
     await new Promise(r => srv.close(r));

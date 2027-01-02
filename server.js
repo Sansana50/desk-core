@@ -85,9 +85,28 @@ const LIFE_MEMORY_FILE = path.join(DATA_DIR, 'life-memory.json');
 const MUSE_FEED_FILE = path.join(DATA_DIR, 'muse-feed.json');
 const MI_HEALTH_FILE = path.join(DATA_DIR, 'mi-health.json');
 const AUDIT_LOG_FILE = path.join(DATA_DIR, 'audit-log.jsonl');
+const SENSOR_TOKEN_FILE = path.join(DATA_DIR, 'sensor-token');
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+let cachedSensorToken = '';
+let cachedSensorTokenAt = 0;
+function getSensorToken() {
+  const fromEnv = String(process.env.DESK_SENSOR_TOKEN || '').trim();
+  if (fromEnv) return fromEnv;
+  const now = Date.now();
+  if (now - cachedSensorTokenAt < 3000) return cachedSensorToken;
+  cachedSensorTokenAt = now;
+  try {
+    if (fs.existsSync(SENSOR_TOKEN_FILE)) {
+      cachedSensorToken = String(fs.readFileSync(SENSOR_TOKEN_FILE, 'utf8') || '').trim();
+      return cachedSensorToken;
+    }
+  } catch (_) {}
+  cachedSensorToken = '';
+  return '';
 }
 
 const isFreshInstall = !fs.existsSync(CONFIG_FILE);
@@ -1075,7 +1094,7 @@ function createDeskCoreServer() {
     // 声明式默认拒绝守卫：除显式白名单 CORE_PUBLIC_API_ROUTES 外，全部 /api/*（含所有敏感 GET 读接口）默认校验口令
     // 可选 DESK_SENSOR_TOKEN 仅限低权限外设上报 POST /api/sensor/report，无法读取 /api/status 或审批接口
     const routeKey = `${req.method} ${urlPath}`;
-    const sensorTok = String(process.env.DESK_SENSOR_TOKEN || '').trim();
+    const sensorTok = getSensorToken();
     const isScopedSensorReq = routeKey === 'POST /api/sensor/report' && !!sensorTok
       && isRequestAuthorized(req, parsedUrl, sensorTok, { remoteIp, allowLoopbackBypass: false, failClosed: false });
     if (urlPath.startsWith('/api/') && !CORE_PUBLIC_API_ROUTES.has(routeKey)) {
@@ -2461,6 +2480,9 @@ if (require.main === module) {
       if (fs.existsSync('/.dockerenv') && authSt.source !== 'env') {
         console.log(`  Docker Tip : Bridge mode NATs host requests; pass -e DESK_CORE_TOKEN=<secret> or run "docker exec desk-core cat /app/data/auth-token"`);
       }
+    }
+    if (getSensorToken()) {
+      console.log(`  Sensor Tok : Enabled (scoped strictly to POST /api/sensor/report)`);
     }
     if (appConfig.pcNode.enabled && appConfig.pcNode.baseUrl) {
       console.log(`  PC Node    : ${appConfig.pcNode.baseUrl} (WOL MAC: ${appConfig.pcNode.mac || '--'})`);
