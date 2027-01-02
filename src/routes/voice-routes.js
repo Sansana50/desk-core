@@ -107,7 +107,8 @@ function createVoiceRoutes(deps) {
       }
       const releaseSlot = ttsConcurrencyLimiter.acquire();
       if (!releaseSlot) {
-        sendJson(res, 429, { ok: false, busy: true, msg: '语音合成并发已达上限，请稍后重试' });
+        res.setHeader('Retry-After', '2');
+        sendJson(res, 429, { ok: false, busy: true, retryAfterSec: 2, msg: '语音合成并发已达上限，请稍后重试' });
         return true;
       }
       try {

@@ -110,12 +110,17 @@ jobs:
           done
           cat /tmp/health.json
           grep -q '"ok":true' /tmp/health.json
+          grep -q '"authRequired":true' /tmp/health.json
           grep -q '"authError":false' /tmp/health.json
-          grep -q '"sensorTokenEnabled":true' /tmp/health.json
-          # 1) 未带口令与明文 ?token= 查询串一律 401
+          # 未认证 /api/health 必须收敛内部字段；带认证后可见完整字段
+          ! grep -q '"sensorTokenEnabled"' /tmp/health.json
+          curl -fsS -H 'X-DeskCore-Token: ci-smoke-token-2026' http://127.0.0.1:18890/api/health | grep -q '"sensorTokenEnabled":true'
+          # 1) 未带口令与明文 ?token= 查询串一律 401；GET /api/notify 405；表单 POST 415
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18890/api/status)" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18890/api/status?token=ci-smoke-token-2026')" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-DeskSensor-Token: ci-sensor-only-2026' http://127.0.0.1:18890/api/status)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-DeskCore-Token: ci-smoke-token-2026' 'http://127.0.0.1:18890/api/notify?title=x')" = "405"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/x-www-form-urlencoded' -H 'X-DeskCore-Token: ci-smoke-token-2026' -d 'title=x' http://127.0.0.1:18890/api/notify)" = "415"
           # 2) 开启 ESP32 拓展后验证传感器口令仅认 Header、拒 ?token=
           curl -fsS -X POST -H 'Content-Type: application/json' -H 'X-DeskCore-Token: ci-smoke-token-2026' -d '{"esp32":true}' http://127.0.0.1:18890/api/extensions >/dev/null
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"device":"ci","presence":true}' 'http://127.0.0.1:18890/api/sensor/report?token=ci-sensor-only-2026')" = "401"

@@ -216,7 +216,8 @@ const reminders = createReminderStore({
   }
 });
 
-const netQr = createNetworkQrHelper({ port: PORT, qr, buildPairingUrl });
+let activeScheme = 'http';
+const netQr = createNetworkQrHelper({ port: PORT, qr, buildPairingUrl, getScheme: () => activeScheme });
 const statusBuilder = createStatusBuilder({
   CORE_VERSION,
   PORT,
@@ -316,6 +317,8 @@ const ROUTE_HANDLERS = createCoreRouteHandlers({
 
 // ==================== HTTP/HTTPS 服务器（统一安全边界与静态分发） ====================
 function createDeskCoreServer({ tls = null } = {}) {
+  const prevScheme = activeScheme;
+  activeScheme = tls ? 'https' : 'http';
   const handler = async (req, res) => {
     try {
       const remoteIp = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : '';
@@ -337,7 +340,7 @@ function createDeskCoreServer({ tls = null } = {}) {
 
       if (urlPath === '/api/health' && req.method === 'GET') {
         const now = Date.now();
-        const isAuthedHealth = !expectedTok || isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt);
+        const isAuthedHealth = (!expectedTok && !authSt.failClosed) || isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt);
         if (!isAuthedHealth) {
           return sendJson(res, 200, {
             ok: true,
@@ -371,9 +374,10 @@ function createDeskCoreServer({ tls = null } = {}) {
         return sendJson(res, 200, {
           ok: true,
           port: PORT,
+          scheme: activeScheme,
           authRequired: !!expectedTok || !!authSt.failClosed,
           tokenEmbedded: canEmbedTok,
-          primaryUrl: urls[0] ? urls[0].url : `http://127.0.0.1:${PORT}/`,
+          primaryUrl: urls[0] ? urls[0].url : `${activeScheme}://127.0.0.1:${PORT}/`,
           urls
         });
       }
@@ -467,7 +471,9 @@ function createDeskCoreServer({ tls = null } = {}) {
       else { try { res.end(); } catch (_) {} }
     }
   };
-  return tls ? https.createServer({ cert: tls.cert, key: tls.key }, handler) : http.createServer(handler);
+  const srv = tls ? https.createServer({ cert: tls.cert, key: tls.key }, handler) : http.createServer(handler);
+  srv.once('close', () => { activeScheme = prevScheme; });
+  return srv;
 }
 
 let activeServer = null;

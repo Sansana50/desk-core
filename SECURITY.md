@@ -22,7 +22,9 @@
   - 在多用户共享主机上，建议设置 `DESK_REQUIRE_LOOPBACK_TOKEN=1` 关闭本机回环免密豁免。
   - 专用外设口令（`data/sensor-token`，`X-DeskSensor-Token`）严格限定于 `POST /api/sensor/report`，无状态读取、配置修改或审批权限。
 - **Outbound SSRF & Supply Chain Integrity（出站与供应链完整性）**：
-  - `src/security.js` 与 `src/outbound-fetch.js` 默认均拒绝回环与私有局域网（`allowLocalhost=false, allowPrivateLan=false`），由调用方按场景显式授权，并在连接层执行 DNS 全量校验 + IP Pinning + 禁止 3xx 跳转 + 真网卡自递归拦截。
+  - `src/security.js` 与 `src/outbound-fetch.js` 默认均拒绝回环与私有局域网（`allowLocalhost=false, allowPrivateLan=false`），由调用方按场景显式分权并在连接层执行 DNS 全量校验 + IP Pinning + 禁止 3xx 跳转 + 真网卡自递归拦截：
+    - **严格公网（`allowPrivateLan=false`）**：天气/地理编码（`src/core-runtime.js`）、OpenCode Go 远程目录（`src/ai/providers.js`，且限定 `https://opencode.ai` 同域）；
+    - **显式授权私网（`allowPrivateLan=true`）**：用户配置的 PC 算力坞（`pc-dock.js` / `pc-wake.js`）、局域网本地 AI/TTS（`tts-router.js` / `providers.js`）、用户显式保存的 Webhook 宏与 JSON 数据小组件（`action-routes.js` / `widgets.js`，默认仍禁回环）。
   - 全部 GitHub Actions 锁定 40 位 Commit SHA 且 `persist-credentials: false`；全部 7 个第三方 Android Sherpa-ONNX 构建输入（含缓存命中路径）每次构建均强制执行完整 `sha256sum -c android-voice/third-party-digests.sha256`。
   - 正式 Tag Release APK 强制核验固定发布证书 SHA-256 指纹（`7ddf76b8774c1c689384480fe419363c7f6aa2a92c89db1c188b6a7411193a33`）并附带 `SHA256SUMS.txt`。
 - **Voiceprint Threat Model（声纹威胁模型）**：

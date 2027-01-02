@@ -216,7 +216,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
-| `/api/health` | `GET` | Health check, mode (`pc-docked` / `autonomous`), version, `configCorrupt` / `sensorTokenEnabled`, and UI heartbeat |
+| `/api/health` | `GET` | Health check: unauthenticated returns minimal 5 fields (`ok`, `isCore`, `version`, `authRequired`, `authError`); authenticated/loopback returns full telemetry (`mode`, `configCorrupt`, `sensorTokenEnabled`, `voiceClients`) |
 | `/api/status` | `GET` | Unified status (accurate edge memory/CPU, PC dock telemetry, weather, sensors, voice state) |
 | `/qr` / `/api/network` | `GET` | QR pairing page and LAN/Tailscale URLs (auto-embeds token for trusted origins) |
 | `/api/wol` | `POST` | Two-stage smart wake: first tries waking PC `Desk Hub` via Wake Guard (`:8898`), sending UDP WOL only when host is confirmed offline |
@@ -230,7 +230,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/auth/enable` | `POST` | One-click persisted random token activation for existing installations |
 | `/api/reminders` | `GET` / `POST` | List or create persistent scheduled reminders |
 | `/api/tts/synthesize` | `GET` / `POST` | Synthesizes 24 kHz `audio/mpeg` speech with in-memory LRU cache |
-| `/api/notify` | `GET` / `POST` | 24h notification intake with automatic OTP extraction |
+| `/api/notify` | `POST` | 24h notification intake with automatic OTP extraction (`application/json` only; `GET` returns `405`, non-JSON returns `415`) |
 | `/api/sensor/report` | `POST` | ESP32 / IoT sensor telemetry with presence wake |
 
 ## Contributing & License

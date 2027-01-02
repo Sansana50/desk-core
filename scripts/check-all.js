@@ -43,10 +43,18 @@ function collectJsFiles(dir, out = []) {
 function checkAllJsSyntax() {
   const files = collectJsFiles(ROOT).sort();
   if (!files.length) throw new Error('No .js files discovered for syntax check');
+  const publicDir = path.join(ROOT, 'public') + path.sep;
+  const maxPublicJsBytes = 65 * 1024;
   for (const file of files) {
     execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
+    if (file.startsWith(publicDir)) {
+      const sz = fs.statSync(file).size;
+      if (sz > maxPublicJsBytes) {
+        throw new Error(`Frontend JS bundle budget exceeded (${(sz / 1024).toFixed(1)}KB > 65KB): ${path.relative(ROOT, file)}`);
+      }
+    }
   }
-  console.log(`[check-all] Syntax OK: verified ${files.length} JavaScript files automatically.`);
+  console.log(`[check-all] Syntax & frontend size budget OK: verified ${files.length} JavaScript files automatically.`);
 }
 
 function checkIgnoreHygiene() {

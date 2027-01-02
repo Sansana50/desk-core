@@ -7,6 +7,8 @@
 // src/config.js (normalizePcNode: baseUrl / wakeServiceUrl) 真实契约。
 // =========================================================================
 
+const crypto = require('node:crypto');
+const fs = require('node:fs');
 const path = require('node:path');
 const { normalizePcNode, validateExternalHttpUrl } = require('../src/config');
 const { resolveAndPinEndpoint } = require('../src/outbound-fetch');
@@ -89,12 +91,43 @@ async function runDoctorDiagnostics({
 
   const endpoints = collectNetworkEndpoints(port);
 
-  // 传输层加密与出站安全默认策略一致性自检
-  const tlsEnabled = !!(String(env.DESK_CORE_TLS_CERT || '').trim() && String(env.DESK_CORE_TLS_KEY || '').trim());
+  // 传输层加密真实核验（证书/私钥必须真实存在且可由 X509Certificate/createPrivateKey 解析）与出站策略一致性自检
+  const certPath = String(env.DESK_CORE_TLS_CERT || '').trim();
+  const keyPath = String(env.DESK_CORE_TLS_KEY || '').trim();
   const bindHost = String(env.DESK_CORE_HOST || '0.0.0.0').trim() || '0.0.0.0';
   const hasTailscale = Array.isArray(endpoints.tailscale) && endpoints.tailscale.length > 0;
-  if (tlsEnabled) {
-    checks.push({ name: '传输层安全 (TLS/隧道)', status: 'PASS', detail: '已启用原生 HTTPS TLS（DESK_CORE_TLS_CERT / DESK_CORE_TLS_KEY）' });
+  let tlsValid = false;
+  let tlsCaPem = null;
+  if (certPath || keyPath) {
+    if (!certPath || !keyPath) {
+      checks.push({
+        name: '传输层安全 (TLS/隧道)',
+        status: 'FAIL',
+        detail: 'TLS 配置不完整：DESK_CORE_TLS_CERT 与 DESK_CORE_TLS_KEY 必须成对配置',
+        fix: '补全缺失的证书或私钥路径，或同时清空二者回退为 HTTP'
+      });
+    } else {
+      try {
+        const certPem = fs.readFileSync(certPath);
+        const keyPem = fs.readFileSync(keyPath);
+        const x509 = new crypto.X509Certificate(certPem);
+        crypto.createPrivateKey(keyPem);
+        tlsValid = true;
+        tlsCaPem = certPem;
+        checks.push({
+          name: '传输层安全 (TLS/隧道)',
+          status: 'PASS',
+          detail: `已启用原生 HTTPS TLS（证书有效至 ${x509.validTo}）`
+        });
+      } catch (tlsErr) {
+        checks.push({
+          name: '传输层安全 (TLS/隧道)',
+          status: 'FAIL',
+          detail: `TLS 证书或私钥无法读取/解析: ${tlsErr.message}`,
+          fix: '检查 DESK_CORE_TLS_CERT / DESK_CORE_TLS_KEY 路径权限与 PEM 格式'
+        });
+      }
+    }
   } else if (bindHost === '127.0.0.1' || bindHost === '::1') {
     checks.push({ name: '传输层安全 (TLS/隧道)', status: 'PASS', detail: `仅绑定本机回环 (${bindHost})，无局域网明文暴露` });
   } else if (hasTailscale) {
@@ -108,21 +141,27 @@ async function runDoctorDiagnostics({
     });
   }
 
-  const staticPrivDefault = validateExternalHttpUrl('http://192.168.1.50:8123/test');
-  const pinPrivDefault = await resolveAndPinEndpoint('http://192.168.1.50:8123/test');
-  const policyAligned = staticPrivDefault.ok === false && pinPrivDefault.ok === false;
+  const policyAligned =
+    validateExternalHttpUrl('http://192.168.1.50:8123/test').ok === false &&
+    validateExternalHttpUrl('http://127.0.0.1:8123/test').ok === false &&
+    validateExternalHttpUrl('http://[::1]:8123/test').ok === false &&
+    (await resolveAndPinEndpoint('http://192.168.1.50:8123/test')).ok === false &&
+    (await resolveAndPinEndpoint('http://127.0.0.1:8123/test')).ok === false &&
+    (await resolveAndPinEndpoint('http://[::1]:8123/test')).ok === false;
   checks.push({
     name: '出站安全默认策略一致性',
     status: policyAligned ? 'PASS' : 'FAIL',
     detail: policyAligned
-      ? 'validateExternalHttpUrl 与 outbound-fetch 均默认拒绝私有局域网与回环地址（Fail-Closed 对齐）'
-      : '检测到静态 URL 校验器与出站 Pinning 引擎的默认私网策略不一致',
-    fix: policyAligned ? undefined : '确保 src/security.js 与 src/outbound-fetch.js 默认 allowPrivateLan=false'
+      ? 'validateExternalHttpUrl 与 outbound-fetch 均默认拒绝私有局域网与 IPv4/IPv6 回环地址（Fail-Closed 对齐）'
+      : '检测到静态 URL 校验器与出站 Pinning 引擎的默认私网/回环策略不一致',
+    fix: policyAligned ? undefined : '确保 src/security.js 与 src/outbound-fetch.js 默认 allowLocalhost=false, allowPrivateLan=false'
   });
 
   const localProbe = await probeLocalServiceAndAuth({
     serviceLabel: 'Desk Core',
     port,
+    scheme: tlsValid ? 'https' : 'http',
+    ca: tlsCaPem,
     dataDir,
     tokenHeaderName: 'X-DeskCore-Token',
     resolvedToken: authDiag.resolvedToken,

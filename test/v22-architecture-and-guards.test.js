@@ -19,6 +19,8 @@ const {
 const { resolveAndPinEndpoint, pinnedFetch } = require('../src/outbound-fetch');
 const { createVoiceBus } = require('../src/voice-bus');
 const { createCoreRouteHandlers } = require('../src/routes');
+const { createNetworkQrHelper } = require('../src/network-qr');
+const { runDoctorDiagnostics } = require('../scripts/doctor');
 const { CORE_PUBLIC_API_ROUTES, createDeskCoreServer, resolveTlsOptions } = require('../server');
 
 test('v2.2.0 静态路由鉴权覆盖审计：除显式白名单外 100% /api/* 必过单点默认拒绝出口', () => {
@@ -341,6 +343,38 @@ test('v2.2.0 深度收口：默认禁私网一致、415 防表单 CSRF、禁 GET
       body: 'not-valid-json'
     });
     assert.equal(badJson.status, 400, '非法 JSON 请求体必须返回 400');
+
+    // 7. IPv6 链路本地 RFC 4291 边界：fe80::1 / febf::1 必拦；fe8::1 (0fe8::1) 不属链路本地
+    assert.equal(validateExternalHttpUrl('http://[fe80::1]:8080/a', { allowPrivateLan: true }).ok, false);
+    assert.equal(validateExternalHttpUrl('http://[febf::1]:8080/a', { allowPrivateLan: true }).ok, false);
+    assert.equal(validateExternalHttpUrl('http://[fe8::1]:8080/a', { allowPrivateLan: true }).ok, true);
+
+    // 8. TLS scheme 端到端贯穿 network-qr（getNetworkUrls 与 renderCoreQrConnectPage 全量输出 https://）
+    const tlsQr = createNetworkQrHelper({
+      port: 8890,
+      qr: { toSvg: () => '<svg/>' },
+      buildPairingUrl: (u, t) => `${u}#token=${t}`,
+      getScheme: () => 'https'
+    });
+    const tlsUrls = tlsQr.getNetworkUrls({ embedToken: '' });
+    for (const item of tlsUrls) {
+      assert.match(item.url, /^https:\/\//, `TLS 模式下配对地址必须使用 https://，实际 ${item.url}`);
+    }
+    const tlsQrHtml = tlsQr.renderCoreQrConnectPage({ embedToken: '', authRequired: true });
+    assert.match(tlsQrHtml, /https:\/\/127\.0\.0\.1:8890\/qr/);
+
+    // 9. Doctor TLS 真实证书校验：不存在/损坏的证书路径必须判 FAIL（严禁假 PASS）
+    const badTlsReport = await runDoctorDiagnostics({
+      env: {
+        DESK_CORE_TLS_CERT: path.join(os.tmpdir(), 'nonexistent-desk-core-cert.pem'),
+        DESK_CORE_TLS_KEY: path.join(os.tmpdir(), 'nonexistent-desk-core-key.pem')
+      },
+      httpProbe: async () => ({ ok: false, status: 0, latencyMs: 1, error: 'ECONNREFUSED' })
+    });
+    const tlsCheck = badTlsReport.checks.find(c => c.name === '传输层安全 (TLS/隧道)');
+    assert.ok(tlsCheck && tlsCheck.status === 'FAIL', '无效 TLS 证书路径必须被 doctor 判为 FAIL');
+    const policyCheck = badTlsReport.checks.find(c => c.name === '出站安全默认策略一致性');
+    assert.ok(policyCheck && policyCheck.status === 'PASS', 'doctor 必须验证双引擎默认拒绝私网与 IPv4/IPv6 回环一致');
   } finally {
     if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
     await new Promise(r => srv.close(r));
@@ -348,5 +382,36 @@ test('v2.2.0 深度收口：默认禁私网一致、415 防表单 CSRF、禁 GET
     else process.env.DESK_CORE_TOKEN = prevTok;
     if (prevReqLoop === undefined) delete process.env.DESK_REQUIRE_LOOPBACK_TOKEN;
     else process.env.DESK_REQUIRE_LOOPBACK_TOKEN = prevReqLoop;
+  }
+
+  // 10. Fail-Closed 且口令为空时 /api/health 严格仅返回 5 个最小字段（绝不泄露内部状态）
+  const fcDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcore-fc-health-'));
+  try {
+    fs.writeFileSync(path.join(fcDir, 'auth-token'), '   \n', 'utf8');
+    const randPort = 28000 + Math.floor(Math.random() * 10000);
+    const fcProc = require('node:child_process').spawn(process.execPath, [path.join(ROOT, 'server.js')], {
+      env: { ...process.env, DESK_CORE_PORT: String(randPort), DESK_CORE_HOST: '127.0.0.1', DESK_CORE_DATA_DIR: fcDir, DESK_CORE_TOKEN: '', DESK_HUB_TOKEN: '' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    try {
+      let healthJson = null;
+      for (let i = 0; i < 30; i++) {
+        try {
+          const r = await fetch(`http://127.0.0.1:${randPort}/api/health`);
+          if (r.ok) { healthJson = await r.json(); break; }
+        } catch (_) {}
+        await new Promise(r => setTimeout(r, 100));
+      }
+      assert.ok(healthJson, 'Fail-Closed 子进程必须响应 /api/health');
+      assert.equal(healthJson.authError, true);
+      assert.equal(healthJson.authRequired, true);
+      assert.equal(healthJson.voiceClients, undefined, 'Fail-Closed 空口令下 /api/health 不得泄露 voiceClients');
+      assert.equal(healthJson.sensorTokenEnabled, undefined, 'Fail-Closed 空口令下 /api/health 不得泄露 sensorTokenEnabled');
+      assert.equal(Object.keys(healthJson).length, 5, 'Fail-Closed /api/health 必须严格收敛为 5 个最小字段');
+    } finally {
+      fcProc.kill();
+    }
+  } finally {
+    fs.rmSync(fcDir, { recursive: true, force: true });
   }
 });

@@ -235,7 +235,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 
 | 接口 | 方法 | 说明 |
 | :--- | :--- | :--- |
-| `/api/health` | `GET` | 健康检查、模式（`pc-docked` / `autonomous`）、版本号、`configCorrupt` / `sensorTokenEnabled` 与浏览器活跃心跳 |
+| `/api/health` | `GET` | 健康检查：未认证返回最小存活 5 字段（`ok` / `isCore` / `version` / `authRequired` / `authError`），已认证/本机返回完整遥测（`mode` / `configCorrupt` / `sensorTokenEnabled` / `voiceClients` 等） |
 | `/api/status` | `GET` | 统一实时状态（边缘真实内存与负载、PC 挂载遥测、天气、传感器、语音状态） |
 | `/qr` / `/api/network` | `GET` | 扫码连接页与局域网/Tailscale 地址列表（本机与已认证端自动内嵌配对口令） |
 | `/api/wol` | `POST` | 两阶段智能唤醒：先尝试经 PC 唤醒守卫（`:8898`）拉起 `Desk Hub` 服务，确认主机确实离线才发 UDP WOL 魔术包 |
@@ -249,7 +249,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/auth/enable` | `POST` | 为存量配置一键生成并启用持久化随机访问口令 |
 | `/api/reminders` | `GET` / `POST` | 查询或创建持久化定时提醒 |
 | `/api/tts/synthesize` | `GET` / `POST` | 合成 24kHz `audio/mpeg` 神经语音（带内存 LRU 缓存） |
-| `/api/notify` | `GET` / `POST` | 24h 通知写入与验证码自动提取 |
+| `/api/notify` | `POST` | 24h 通知写入与验证码自动提取（仅接受 `application/json`，已禁用 `GET` 返回 `405`、非 JSON 返回 `415`） |
 | `/api/sensor/report` | `POST` | ESP32 / IoT 传感器上报与落座自动亮屏联动 |
 
 ## 参与贡献与 License
