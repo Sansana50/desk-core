@@ -92,9 +92,11 @@ async function synthesizeOpenAiCompatibleTts(text, {
   lookupFn = null
 } = {}) {
   const useCustomFetch = typeof fetchImpl === 'function';
-  const check = (useCustomFetch && !lookupFn)
-    ? isSafeTtsEndpointUrl(baseUrl, { selfPort })
-    : await verifyResolvedEndpointDns(baseUrl, { selfPort, lookupFn });
+  // 生产路径 (!useCustomFetch) 直接交由 pinnedFetch 单次 DNS 解析并连接级 Pinning，避免重复查 DNS；
+  // 仅当测试注入自定义 fetchImpl 且显式提供 lookupFn 时在前端执行一次 DNS 校验
+  const check = (useCustomFetch && lookupFn)
+    ? await verifyResolvedEndpointDns(baseUrl, { selfPort, lookupFn })
+    : isSafeTtsEndpointUrl(baseUrl, { selfPort });
   if (!check.ok) {
     throw new Error(`Invalid OpenAI TTS endpoint (${check.reason})`);
   }
@@ -118,7 +120,15 @@ async function synthesizeOpenAiCompatibleTts(text, {
     const resp = useCustomFetch
       ? await fetchImpl(endpoint, { method: 'POST', headers, redirect: 'error', body: reqBody, signal: ctrl.signal })
       : await pinnedFetch(endpoint, { method: 'POST', headers, body: reqBody, signal: ctrl.signal, timeoutMs: effTimeout, selfPort, maxBytes, lookupFn });
+    const closeResp = () => {
+      if (resp && typeof resp.destroy === 'function') {
+        try { resp.destroy(); } catch (_) {}
+      } else if (resp && resp.body && typeof resp.body.cancel === 'function') {
+        try { resp.body.cancel().catch(() => {}); } catch (_) {}
+      }
+    };
     if (resp.status >= 300 && resp.status < 400) {
+      closeResp();
       throw new Error(`OpenAI-compatible TTS redirect blocked (HTTP ${resp.status})`);
     }
     if (!resp.ok) {
@@ -127,10 +137,12 @@ async function synthesizeOpenAiCompatibleTts(text, {
         const errTxt = (await resp.text()).slice(0, 180);
         if (errTxt) errMsg += `: ${errTxt}`;
       } catch (_) {}
+      closeResp();
       throw new Error(`OpenAI-compatible TTS failed (${errMsg})`);
     }
     const rawCt = String((resp.headers && resp.headers.get && resp.headers.get('content-type')) || '').split(';')[0].trim().toLowerCase();
     if (!ALLOWED_AUDIO_CT_RE.test(rawCt)) {
+      closeResp();
       throw new Error(`OpenAI-compatible TTS returned disallowed Content-Type: ${rawCt || 'missing'}`);
     }
     const buf = await readResponseBytesBounded(resp, maxBytes);
@@ -155,7 +167,8 @@ async function synthesizeWithFallback(text, {
   rateOverride = '',
   pitchOverride = '',
   edgeSynthesizer,
-  fetchImpl = fetch,
+  fetchImpl = null,
+  lookupFn = null,
   selfPort = 0,
   maxBytes = DEFAULT_MAX_AUDIO_BYTES,
   timeoutMs = 8500
@@ -181,7 +194,8 @@ async function synthesizeWithFallback(text, {
     timeoutMs: Math.max(timeoutMs, 10000),
     selfPort,
     maxBytes,
-    fetchImpl
+    fetchImpl,
+    lookupFn
   };
 
   if (provider === 'openai' && hasOpenAi) {

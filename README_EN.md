@@ -186,7 +186,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 ## Security & Privacy Boundaries
 
 - **Network allowlist**: Only permits loopback, RFC1918 private LANs, and Tailscale (`100.64.0.0/10`). Do not expose directly to the public internet.
-- **Default-deny token auth, Fail-Closed & scoped sensor isolation**: Fresh installs automatically generate and persist a random 24-char token to `data/auth-token` (`0600`). Except `/api/health`, `/api/network`, and `/api/auth/enable`, **every `/api/*` endpoint enforces default-deny auth**; if `data/auth-token` becomes unreadable or corrupted, the server keeps its in-memory cached token or enters Fail-Closed `503` mode rather than silently falling back to unauthenticated access. In Docker bridge mode, always keep token auth enabled (never set `DESK_CORE_TOKEN=off`). To isolate ESP32 peripherals from browser/voice approvals, configure a dedicated `DESK_SENSOR_TOKEN` (scoped strictly to `POST /api/sensor/report`); devices sharing a single `DESK_CORE_TOKEN` share that trust domain. Loopback requests are exempt with CSRF/DNS-rebinding and proxy-header guards (`Host`, `Sec-Fetch-Site`, `Origin`, `Referer`, `X-Forwarded-For`). Authenticated `/qr` pages embed `#token=...` automatically and strip it after pairing.
+- **Default-deny token auth, Fail-Closed & scoped sensor isolation**: Fresh installs automatically generate and persist a random 24-char token to `data/auth-token` (`0600`). Except `/api/health`, `/api/network`, and `/api/auth/enable`, **every `/api/*` endpoint enforces default-deny auth**; if `data/auth-token` becomes unreadable or corrupted, the server keeps its in-memory cached token or enters Fail-Closed `503` mode rather than silently falling back to unauthenticated access. In Docker bridge mode, always keep token auth enabled (never set `DESK_CORE_TOKEN=off`). To isolate ESP32 peripherals from browser/voice approvals, configure a dedicated `DESK_SENSOR_TOKEN` env var or persist it in `data/sensor-token` (`0600`, scoped strictly to `POST /api/sensor/report`; set `off` to disable); devices sharing a single `DESK_CORE_TOKEN` share that trust domain. Loopback requests are exempt with CSRF/DNS-rebinding and proxy-header guards (`Host`, `Sec-Fetch-Site`, `Origin`, `Referer`, `X-Forwarded-For`). Authenticated `/qr` pages embed `#token=...` automatically and strip it after pairing.
 - **Voiceprint storage & threat model**:
   - Voiceprint feature profiles (`voiceprints.json`) remain strictly on-device in private app storage and are never uploaded; runtime configs, API keys, cached weather, and `public/local-theme.css` are gitignored.
   - **Important**: CAM++ speaker recognition is designed to filter background audio and distinguish household speakers for convenience. It is **not cryptographically resistant to replay or voice-cloning attacks** and should not replace network token authentication.
@@ -205,7 +205,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
-| `/api/health` | `GET` | Health check, mode (`pc-docked` / `autonomous`), version, and UI heartbeat |
+| `/api/health` | `GET` | Health check, mode (`pc-docked` / `autonomous`), version, `configCorrupt` / `sensorTokenEnabled`, and UI heartbeat |
 | `/api/status` | `GET` | Unified status (accurate edge memory/CPU, PC dock telemetry, weather, sensors, voice state) |
 | `/qr` / `/api/network` | `GET` | QR pairing page and LAN/Tailscale URLs (auto-embeds token for trusted origins) |
 | `/api/wol` | `POST` | Two-stage smart wake: first tries waking PC `Desk Hub` via Wake Guard (`:8898`), sending UDP WOL only when host is confirmed offline |
@@ -213,8 +213,8 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/extensions` | `GET` / `POST` | Toggle Voice, ESP32, Xiaomi Band Health, and Shared Life Memory modules |
 | `/api/assistant/command` | `POST` | Dual-track voice command handler with speaker policy & actions |
 | `/api/voice/stream` | `GET` | Real-time SSE stream (`voice`, `cancel`, `reminder`, `speak`, `ask`, `ui-cmd`, optional `?role=voice`) |
-| `/api/voice/speak` | `POST` | Push proactive TTS playback to connected `Desk Voice` clients (falls back to notification card if offline) |
-| `/api/voice/ask` | `GET` / `POST` | Speak a prompt and await the user's spoken reply (delivered via `/api/voice/ask/reply`) |
+| `/api/voice/speak` | `POST` | Push proactive TTS playback to connected `Desk Voice` clients or L1 browser dashboards (falls back to notification card if offline) |
+| `/api/voice/ask` | `GET` / `POST` | Push a spoken/browser approval prompt and await spoken or click reply (delivered via capability-scoped `/api/voice/ask/reply`) |
 | `/api/voice/cancel` | `POST` | Aborts speech playback, cancels pending asks, dismisses HUD, and restores ducked media |
 | `/api/auth/enable` | `POST` | One-click persisted random token activation for existing installations |
 | `/api/reminders` | `GET` / `POST` | List or create persistent scheduled reminders |

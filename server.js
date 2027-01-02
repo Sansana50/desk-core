@@ -1,5 +1,5 @@
 // =========================================================================
-// Desk Core v2.1.0 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + MCP 物理/浏览器审批总线
+// Desk Core v2.1.1 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + MCP 物理/浏览器审批总线
 // 轻量纯 Node.js 后端内核（零 npm 第三方依赖，支持 Docker / Termux / Linux / Windows / macOS）
 //
 // 模块分层：
@@ -29,6 +29,7 @@ const {
   DEFAULT_CORE_CONFIG,
   isLoopbackIP,
   isAllowedIP,
+  isTokenExplicitlyDisabled,
   createAuthTokenManager,
   isSafeLoopbackBypass,
   isLoopbackTokenRequired,
@@ -73,7 +74,7 @@ const { createVoiceRoutes } = require('./src/routes/voice-routes');
 const { createDataRoutes } = require('./src/routes/data-routes');
 const { createActionRoutes } = require('./src/routes/action-routes');
 
-const CORE_VERSION = '2.1.0';
+const CORE_VERSION = '2.1.1';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const PUBLIC_PREFIX = PUBLIC_DIR + path.sep;
@@ -98,13 +99,14 @@ let cachedSensorToken = '';
 let cachedSensorTokenAt = 0;
 function getSensorToken() {
   const fromEnv = String(process.env.DESK_SENSOR_TOKEN || '').trim();
-  if (fromEnv) return fromEnv;
+  if (fromEnv) return isTokenExplicitlyDisabled(fromEnv) ? '' : fromEnv;
   const now = Date.now();
   if (now - cachedSensorTokenAt < 3000) return cachedSensorToken;
   cachedSensorTokenAt = now;
   try {
     if (fs.existsSync(SENSOR_TOKEN_FILE)) {
-      cachedSensorToken = String(fs.readFileSync(SENSOR_TOKEN_FILE, 'utf8') || '').trim();
+      const raw = String(fs.readFileSync(SENSOR_TOKEN_FILE, 'utf8') || '').trim();
+      cachedSensorToken = isTokenExplicitlyDisabled(raw) ? '' : raw;
       return cachedSensorToken;
     }
   } catch (_) {}
@@ -144,7 +146,6 @@ const CORE_PUBLIC_API_ROUTES = new Set([
   'POST /api/auth/enable'
 ]);
 const MAX_SSE_CLIENTS = 32;
-const MAX_NON_VOICE_SSE_CLIENTS = 28; // 至少为 role=voice (Desk Voice APK) 保留 4 个专属槽位，防止被普通客户端饿死
 const MAX_VOICE_SSE_CLIENTS = 6; // 同时限制 voice 角色上限，防止已配对设备误带 role=voice 占满全池
 const MAX_VOICE_ASK_QUEUE = 5;
 const ttsRateLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 45 });
@@ -521,6 +522,7 @@ const pcDock = createPcDockController({
   getPcNodeConfig: () => appConfig.pcNode,
   getAiRouterConfig: () => appConfig.aiRouter,
   fetchJson: fetchJsonWithTimeout,
+  selfPort: PORT,
   onPcNotifications: (items) => {
     pcNotifications = items;
     if (isExtEnabled('lifeMemory')) lifeMemory.ingestNotifications(items);
@@ -1063,6 +1065,7 @@ const handleVoiceRoutes = createVoiceRoutes({
 });
 
 const handleDataRoutes = createDataRoutes({
+  PORT,
   CONFIG_FILE,
   getAppConfig: () => appConfig,
   saveConfig,

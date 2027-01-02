@@ -118,6 +118,8 @@ async function runDoctorDiagnostics({
         voiceClients: Number(localProbe.live.raw.voiceClients || 0),
         authStatus: localProbe.live.authStatus,
         failClosed: localProbe.live.failClosed,
+        configCorrupt: !!localProbe.live.raw.configCorrupt,
+        sensorTokenEnabled: !!localProbe.live.raw.sensorTokenEnabled,
         latencyMs: localProbe.live.latencyMs
       }
     : null;

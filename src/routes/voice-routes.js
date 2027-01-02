@@ -560,6 +560,7 @@ function createVoiceRoutes(deps) {
             try {
               return await smartWakePc({
                 pcNode: appConfig.pcNode,
+                selfPort: PORT,
                 getPcHeaders: () => pcDock.getPcHeaders(),
                 pollPcNodeOnce: () => pcDock.pollPcNodeOnce(),
                 markWaking: (ms) => pcDock.markWaking(ms),

@@ -4,6 +4,24 @@
 
 ---
 
+## [2.1.1] - 2027-01-03
+
+### 生产级出站全生命周期加固、配置原子提交与零盲区封口
+- **彻底封堵生产态 TTS / PC 联动 / 封面代理出站盲区**：
+  - 修复 `src/tts-router.js` 中 `synthesizeWithFallback` 默认参数误传 `fetch` 导致生产链路绕过 `pinnedFetch` 与 DNS 校验的问题（改为 `fetchImpl = null` 默认走连接级 IP Pinning）；
+  - `src/pc-wake.js`、`src/pc-dock.js`（`probePcAiService` / `proxyPcJson`）与 `/api/media/cover` 全面接入 `pinnedFetch`，媒体封面代理新增严格 `image/(png|jpeg|webp|gif)` 白名单、4MB 字节上限与 `X-Content-Type-Options: nosniff`；`assistant.js` 目录拉取补齐 `redirect: 'error'` 并对齐 `DeskCore/2.1` UA；
+  - `src/security.js`（双仓共享）补充拦截 AWS IPv6 IMDS (`fd00:ec2::254`)。
+- **`src/outbound-fetch.js` 全生命周期资源与超时加固**：
+  - 单一总截止计时器贯通 DNS 解析、响应头与完整正文/SSE 读取阶段（仅在 `end`/`close`/`error` 清理，慢速滴漏响应按时熔断）；
+  - 显式设置 `agent: false` 禁用全局连接池复用、对外暴露 `destroy()`，在 Webhook / TTS 异常分支 / 小组件错误分支 / PC 探测中主动销毁未消费响应，根治长驻平板套接字泄漏；
+  - 为 `r.body` Web Stream 补齐 `PassThrough` 字节计数上限与 `consumed` 锁，修复 `readSseTextStream` 异常退出 `reader.cancel()` 与空 SSE 误落入 `r.json()`；修正 IPv4-mapped IPv6 DNS 记录的 `family` 判定并保留多记录 `addresses` 供 Node Happy Eyeballs 复用。
+- **配置守卫零绕过与原子提交**：
+  - `src/routes/config-routes.js` 统一使用严格非空明文密钥判定（彻底封死纯空白字符串或非字符串绕过防密钥外泄守卫），将 `pcNode.wakeServiceUrl` 纳入防改址窃密守卫并对 `pcNode.computeUrl` 启用 URL 校验；
+  - `POST /api/core/config` 改为先全量校验再原子提交，消除校验失败时的内存半提交污染，并在开启 `lifeMemory`/`miHealth` 拓展时同步拉取 PC 数据；
+  - `getSensorToken()` 正确识别 `off/none/false/0` 关闭语义，`scripts/doctor.js` 在 `--json` 报告中暴露 `configCorrupt` 与 `sensorTokenEnabled`。
+
+---
+
 ## [2.1.0] - 2027-01-03
 
 ### 架构拆层与连接级 DNS IP Pinning 纵深防御

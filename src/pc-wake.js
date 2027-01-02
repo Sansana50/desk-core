@@ -12,6 +12,7 @@
 
 const net = require('net');
 const { execFile } = require('child_process');
+const { pinnedFetch } = require('./outbound-fetch');
 
 const DEFAULT_WAKE_GUARD_PORT = parseInt(process.env.DESK_PC_WAKE_GUARD_PORT || '8898', 10);
 
@@ -98,13 +99,19 @@ function probeIcmpPing(host, timeoutMs = 1100) {
   });
 }
 
-async function fetchStatusWithTimeout(url, opts, timeoutMs, fetchImpl = fetch) {
+async function fetchStatusWithTimeout(url, opts, timeoutMs, fetchImpl = null, selfPort = 0) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  if (typeof timer.unref === 'function') timer.unref();
   try {
-    const resp = await fetchImpl(url, { ...opts, signal: ctrl.signal });
+    const resp = typeof fetchImpl === 'function'
+      ? await fetchImpl(url, { ...opts, redirect: 'error', signal: ctrl.signal })
+      : await pinnedFetch(url, { ...opts, timeoutMs, selfPort, maxBytes: 256 * 1024, signal: ctrl.signal });
     let data = null;
     try { data = await resp.json(); } catch (_) {}
+    if (typeof resp.destroy === 'function') {
+      try { resp.destroy(); } catch (_) {}
+    }
     return { ok: resp.ok, status: resp.status, data, networkError: null };
   } catch (err) {
     const causeCode = (err && err.cause && err.cause.code) || (err && err.code) || '';
@@ -126,11 +133,12 @@ async function smartWakePc({
   broadcast,
   forceWol = false,
   wakeGuardPort = DEFAULT_WAKE_GUARD_PORT,
+  selfPort = 0,
   getPcHeaders = () => ({}),
   pollPcNodeOnce = async () => {},
   markWaking = () => {},
   sendWakeOnLan,
-  fetchImpl = fetch,
+  fetchImpl = null,
   tcpProbe = probeTcpPort,
   icmpProbe = probeIcmpPing
 }) {
@@ -178,7 +186,8 @@ async function smartWakePc({
       baseUrl + '/api/health',
       { method: 'GET', headers },
       1100,
-      fetchImpl
+      fetchImpl,
+      selfPort
     );
     if (hubCheck.ok && hubCheck.data && hubCheck.data.ok) {
       await pollPcNodeOnce();
@@ -205,7 +214,8 @@ async function smartWakePc({
         body: '{}'
       },
       6500,
-      fetchImpl
+      fetchImpl,
+      selfPort
     );
     if (wakeRes.ok && wakeRes.data && wakeRes.data.ok) {
       await pollPcNodeOnce();

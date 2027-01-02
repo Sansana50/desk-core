@@ -4,8 +4,13 @@
 
 'use strict';
 
+const { pinnedFetch } = require('../outbound-fetch');
+
+const ALLOWED_COVER_CT_RE = /^image\/(png|jpeg|jpg|webp|gif)$/i;
+
 function createDataRoutes(deps) {
   const {
+    PORT = 0,
     CONFIG_FILE,
     getAppConfig,
     saveConfig,
@@ -162,25 +167,37 @@ function createDataRoutes(deps) {
       return true;
     }
 
-    // 媒体封面透明代理
+    // 媒体封面透明代理（连接级 DNS Pinning + 4MB 上限 + 严格 image/* 白名单 + nosniff）
     if (urlPath === '/api/media/cover' && req.method === 'GET') {
       if (!pcState.online || !appConfig.pcNode.baseUrl) {
         res.writeHead(404);
         res.end();
         return true;
       }
-      const c = new AbortController();
-      const t = setTimeout(() => c.abort(), 3000);
       try {
-        const r = await fetch(appConfig.pcNode.baseUrl + '/api/media/cover' + (parsedUrl.search || ''), {
-          signal: c.signal,
-          redirect: 'error',
+        const r = await pinnedFetch(appConfig.pcNode.baseUrl + '/api/media/cover' + (parsedUrl.search || ''), {
+          timeoutMs: 3000,
+          selfPort: PORT,
+          maxBytes: 4 * 1024 * 1024,
           headers: pcDock.getPcHeaders()
         });
-        if (!r.ok) { res.writeHead(404); res.end(); return true; }
+        if (!r.ok) {
+          if (typeof r.destroy === 'function') r.destroy();
+          res.writeHead(404);
+          res.end();
+          return true;
+        }
+        const rawCt = String((r.headers && r.headers.get && r.headers.get('content-type')) || '').split(';')[0].trim().toLowerCase();
+        if (!ALLOWED_COVER_CT_RE.test(rawCt)) {
+          if (typeof r.destroy === 'function') r.destroy();
+          res.writeHead(404);
+          res.end();
+          return true;
+        }
         const buf = Buffer.from(await r.arrayBuffer());
         res.writeHead(200, {
-          'Content-Type': r.headers.get('content-type') || 'image/png',
+          'Content-Type': rawCt,
+          'X-Content-Type-Options': 'nosniff',
           'Cache-Control': 'public, max-age=3600',
           'Content-Length': buf.length
         });
@@ -188,8 +205,6 @@ function createDataRoutes(deps) {
       } catch (_) {
         res.writeHead(404);
         res.end();
-      } finally {
-        clearTimeout(t);
       }
       return true;
     }

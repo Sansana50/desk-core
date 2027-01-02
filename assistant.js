@@ -96,7 +96,8 @@ async function fetchOpenCodeGoModels(force = false, apiKey = '') {
     try {
       const r1 = await fetch(OPENCODE_CONSOLE_MODELS_URL, {
         signal: c1.signal,
-        headers: { 'User-Agent': 'DeskCore/1.4', 'Authorization': 'Bearer ' + cleanKey }
+        redirect: 'error',
+        headers: { 'User-Agent': 'DeskCore/2.1', 'Authorization': 'Bearer ' + cleanKey }
       });
       if (r1.ok) {
         const j1 = await r1.json();
@@ -107,6 +108,8 @@ async function fetchOpenCodeGoModels(force = false, apiKey = '') {
           goCatalogCache = { fetchedAt: now, keyTag, models: parsed };
           return { ok: true, cached: false, scoped: true, models: parsed };
         }
+      } else if (r1.body && typeof r1.body.cancel === 'function') {
+        r1.body.cancel().catch(() => {});
       }
     } catch (_) {
     } finally {
@@ -119,9 +122,13 @@ async function fetchOpenCodeGoModels(force = false, apiKey = '') {
   try {
     const r = await fetch(OPENCODE_GO_CATALOG_URL, {
       signal: c.signal,
-      headers: { 'User-Agent': 'DeskCore/1.4' }
+      redirect: 'error',
+      headers: { 'User-Agent': 'DeskCore/2.1' }
     });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
+    if (!r.ok) {
+      if (r.body && typeof r.body.cancel === 'function') r.body.cancel().catch(() => {});
+      throw new Error('HTTP ' + r.status);
+    }
     const json = await r.json();
     const rawList = Array.isArray(json && json.data) ? json.data : [];
     const parsed = parseGoModelEntries(rawList);
@@ -266,8 +273,10 @@ function createStreamTtsPrewarmer(onSentenceReady) {
   return { inspectPartial, finalize, getPrewarmedCount: () => prewarmedCount };
 }
 
+const MAX_SSE_TEXT_CHARS = 128 * 1024;
+
 /**
- * 通用零依赖 SSE 流式响应消费器（跨 chunk UTF-8 安全解码）
+ * 通用零依赖 SSE 流式响应消费器（跨 chunk UTF-8 安全解码 + 有界字符上限 + 确定性取消释放）
  */
 async function readSseTextStream(response, extractDeltaFn, prewarmer) {
   if (!response.body || typeof response.body.getReader !== 'function') {
@@ -278,6 +287,7 @@ async function readSseTextStream(response, extractDeltaFn, prewarmer) {
   let lineBuf = '';
   let fullText = '';
   let currentEvent = '';
+  let reachedCap = false;
 
   function processLine(rawLine) {
     const line = rawLine.trim();
@@ -296,26 +306,45 @@ async function readSseTextStream(response, extractDeltaFn, prewarmer) {
       const obj = JSON.parse(dataStr);
       const delta = extractDeltaFn(obj, currentEvent);
       if (delta) {
-        fullText += delta;
+        if (fullText.length + delta.length > MAX_SSE_TEXT_CHARS) {
+          fullText += delta.slice(0, Math.max(0, MAX_SSE_TEXT_CHARS - fullText.length));
+          reachedCap = true;
+        } else {
+          fullText += delta;
+        }
         if (prewarmer) prewarmer.inspectPartial(fullText);
       }
     } catch (_) {}
   }
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    lineBuf += decoder.decode(value, { stream: true });
-    let nlIdx;
-    while ((nlIdx = lineBuf.indexOf('\n')) >= 0) {
-      const line = lineBuf.slice(0, nlIdx);
-      lineBuf = lineBuf.slice(nlIdx + 1);
-      processLine(line);
+  try {
+    while (!reachedCap) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      lineBuf += decoder.decode(value, { stream: true });
+      let nlIdx;
+      while ((nlIdx = lineBuf.indexOf('\n')) >= 0) {
+        const line = lineBuf.slice(0, nlIdx);
+        lineBuf = lineBuf.slice(nlIdx + 1);
+        processLine(line);
+        if (reachedCap) break;
+      }
     }
-  }
-  lineBuf += decoder.decode();
-  if (lineBuf.trim()) {
-    for (const rem of lineBuf.split('\n')) processLine(rem);
+    if (!reachedCap) {
+      lineBuf += decoder.decode();
+      if (lineBuf.trim()) {
+        for (const rem of lineBuf.split('\n')) {
+          processLine(rem);
+          if (reachedCap) break;
+        }
+      }
+    }
+  } finally {
+    try { await reader.cancel(); } catch (_) {}
+    try { reader.releaseLock(); } catch (_) {}
+    if (typeof response.destroy === 'function') {
+      try { response.destroy(); } catch (_) {}
+    }
   }
   if (prewarmer && fullText) prewarmer.finalize(fullText);
   return fullText.trim();
@@ -369,7 +398,7 @@ function buildOpenCodeHeaders() {
 async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}, extraBody = {}, onSentenceReady = null) {
   const endpoint = baseUrl.replace(/\/+$/, '') + (/\/chat\/completions$/i.test(baseUrl) ? '' : '/chat/completions');
   const wantStream = typeof onSentenceReady === 'function';
-  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.4', ...extraHeaders };
+  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/2.1', ...extraHeaders };
   if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
 
   const histMsgs = Array.isArray(promptObj.history)
@@ -416,6 +445,7 @@ async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, ext
         return (delta && typeof delta.content === 'string') ? delta.content : '';
       }, prewarmer);
       if (streamedText) return { text: streamedText, route: routeTag, prewarmed: prewarmer.getPrewarmedCount() };
+      throw new Error('模型流式返回内容为空');
     }
     const data = await r.json();
     const msg = data && data.choices && data.choices[0] && data.choices[0].message;
@@ -434,7 +464,7 @@ async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag
   const wantStream = typeof onSentenceReady === 'function';
   const headers = {
     'Content-Type': 'application/json',
-    'User-Agent': 'DeskCore/1.4',
+    'User-Agent': 'DeskCore/2.1',
     'anthropic-version': '2023-06-01',
     ...extraHeaders
   };
@@ -480,6 +510,7 @@ async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag
         return '';
       }, prewarmer);
       if (streamedText) return { text: streamedText, route: routeTag, prewarmed: prewarmer.getPrewarmedCount() };
+      throw new Error('模型流式返回内容为空');
     }
     const data = await r.json();
     const blocks = Array.isArray(data && data.content) ? data.content : [];
@@ -495,7 +526,7 @@ async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag
 async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}, onSentenceReady = null) {
   const endpoint = baseUrl.replace(/\/+$/, '') + (/\/responses$/i.test(baseUrl) ? '' : '/responses');
   const wantStream = typeof onSentenceReady === 'function';
-  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/1.4', ...extraHeaders };
+  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/2.1', ...extraHeaders };
   if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
 
   const histMsgs = Array.isArray(promptObj.history) ? promptObj.history : [];
@@ -536,6 +567,7 @@ async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, 
         return '';
       }, prewarmer);
       if (streamedText) return { text: streamedText, route: routeTag, prewarmed: prewarmer.getPrewarmedCount() };
+      throw new Error('模型流式返回内容为空');
     }
     const data = await r.json();
     let text = typeof data.output_text === 'string' ? data.output_text.trim() : '';

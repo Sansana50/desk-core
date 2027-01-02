@@ -4,10 +4,13 @@
 
 'use strict';
 
+const { pinnedFetch } = require('./outbound-fetch');
+
 function createPcDockController({
   getPcNodeConfig,
   getAiRouterConfig,
   fetchJson,
+  selfPort = 0,
   onPcNotifications,
   onPcMemoryMeta,
   onPcOnline,
@@ -31,7 +34,7 @@ function createPcDockController({
 
   function getPcHeaders() {
     const nodeCfg = getPcNodeConfig() || {};
-    const h = { 'User-Agent': 'DeskCore/1.0' };
+    const h = { 'User-Agent': 'DeskCore/2.1' };
     if (nodeCfg.token) {
       h['X-DeskHub-Token'] = nodeCfg.token;
     }
@@ -48,16 +51,13 @@ function createPcDockController({
     const now = nowFn();
     if (now - pcState.lastAiProbeAt < 15000) return;
     pcState.lastAiProbeAt = now;
-    const c = new AbortController();
-    const t = setTimeout(() => c.abort(), 1200);
     try {
       const target = /\/(api|health)/i.test(url) ? url : (url + '/api/tags');
-      const r = await fetch(target, { signal: c.signal });
+      const r = await pinnedFetch(target, { timeoutMs: 1200, selfPort, maxBytes: 128 * 1024 });
       pcState.aiServiceOnline = r.ok;
+      if (typeof r.destroy === 'function') r.destroy();
     } catch (_) {
       pcState.aiServiceOnline = false;
-    } finally {
-      clearTimeout(t);
     }
   }
 
@@ -158,25 +158,23 @@ function createPcDockController({
     if (!pcState.online || !nodeCfg.baseUrl) {
       return { ok: false, offline: true, msg: '主力主机当前离线，请先点击「⚡ 一键开机」唤醒' };
     }
-    const c = new AbortController();
-    const t = setTimeout(() => c.abort(), timeoutMs);
     try {
       const opts = {
         method,
-        signal: c.signal,
+        timeoutMs,
+        selfPort,
+        maxBytes: 4 * 1024 * 1024,
         headers: { ...getPcHeaders() }
       };
       if (bodyObj !== null && method !== 'GET') {
         opts.headers['Content-Type'] = 'application/json';
         opts.body = JSON.stringify(bodyObj);
       }
-      const r = await fetch(nodeCfg.baseUrl + endpoint, opts);
+      const r = await pinnedFetch(nodeCfg.baseUrl + endpoint, opts);
       const data = await r.json().catch(() => ({ ok: r.ok }));
       return { status: r.status, ...data };
     } catch (err) {
       return { ok: false, msg: '连接主机节点失败：' + (err && err.message) };
-    } finally {
-      clearTimeout(t);
     }
   }
 

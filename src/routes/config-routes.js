@@ -9,6 +9,13 @@ function normalizeBaseUrlStr(raw) {
   return String(raw || '').trim().replace(/\/+$/, '');
 }
 
+/**
+ * 严格判定请求体中是否提供了真实非空明文密钥（拦截纯空白字符串与非字符串类型绕过）
+ */
+function isExplicitSecret(val) {
+  return typeof val === 'string' && val.trim().length > 0 && val.trim() !== '******';
+}
+
 function createConfigRoutes(deps) {
   const {
     PORT,
@@ -152,9 +159,17 @@ function createConfigRoutes(deps) {
       const body = await readBody(req, res, { maxBytes: 128 * 1024 });
       if (!body) return true;
 
+      // 暂存全部待提交片段，确保任一字段校验失败时内存 appConfig 零半提交污染
+      let nextPcNode = null;
+      let nextAiRouter = null;
+      let nextTts = null;
+      let nextVoice = null;
+      let nextSensorAutomation = null;
+      let nextExtensions = null;
+
       if (body.pcNode) {
         const mergedPc = { ...appConfig.pcNode, ...body.pcNode };
-        const hasExplicitPcTok = !!(body.pcNode.token && body.pcNode.token !== '******');
+        const hasExplicitPcTok = isExplicitSecret(body.pcNode.token);
         const gPc = guardBaseUrlSecretChange({
           field: 'pcNode.baseUrl',
           nextUrl: mergedPc.baseUrl,
@@ -165,6 +180,26 @@ function createConfigRoutes(deps) {
           label: '主力机地址'
         });
         if (!gPc.ok) { sendJson(res, gPc.status, gPc.payload); return true; }
+
+        const gWake = guardBaseUrlSecretChange({
+          field: 'pcNode.wakeServiceUrl',
+          nextUrl: mergedPc.wakeServiceUrl,
+          prevUrl: appConfig.pcNode.wakeServiceUrl,
+          hasExplicitSecret: hasExplicitPcTok,
+          wantsClearSecret: !!body.pcNode.clearToken,
+          hasSavedSecret: !!appConfig.pcNode.token,
+          label: '唤醒守卫地址'
+        });
+        if (!gWake.ok) { sendJson(res, gWake.status, gWake.payload); return true; }
+
+        if (mergedPc.computeUrl) {
+          const chkCompute = isSafeTtsEndpointUrl(mergedPc.computeUrl, { selfPort: PORT });
+          if (!chkCompute.ok) {
+            sendJson(res, 400, { ok: false, reason: 'invalid_base_url', msg: '主机算力地址校验失败：' + chkCompute.msg });
+            return true;
+          }
+        }
+
         if (body.pcNode.clearToken) {
           mergedPc.token = '';
         } else if (!hasExplicitPcTok) {
@@ -173,13 +208,13 @@ function createConfigRoutes(deps) {
         if (body.pcNode.baseUrl !== undefined && body.pcNode.enabled === undefined) {
           mergedPc.enabled = !!gPc.nextNorm;
         }
-        appConfig.pcNode = normalizePcNode(mergedPc);
+        nextPcNode = normalizePcNode(mergedPc);
       }
 
       if (body.aiRouter) {
         const mergedAi = { ...appConfig.aiRouter, ...body.aiRouter };
-        const hasExplicitGoKey = !!(body.aiRouter.opencodeGoApiKey && body.aiRouter.opencodeGoApiKey !== '******');
-        const hasExplicitCloudKey = !!(body.aiRouter.cloudApiKey && body.aiRouter.cloudApiKey !== '******');
+        const hasExplicitGoKey = isExplicitSecret(body.aiRouter.opencodeGoApiKey);
+        const hasExplicitCloudKey = isExplicitSecret(body.aiRouter.cloudApiKey);
 
         const gGo = guardBaseUrlSecretChange({
           field: 'aiRouter.opencodeGoBaseUrl',
@@ -220,12 +255,12 @@ function createConfigRoutes(deps) {
         } else if (!hasExplicitCloudKey) {
           mergedAi.cloudApiKey = appConfig.aiRouter.cloudApiKey;
         }
-        appConfig.aiRouter = normalizeAiRouter(mergedAi);
+        nextAiRouter = normalizeAiRouter(mergedAi);
       }
 
       if (body.tts) {
         const nextTtsBase = body.tts.openaiBaseUrl !== undefined ? body.tts.openaiBaseUrl : appConfig.tts.openaiBaseUrl;
-        const hasExplicitTtsKey = !!(body.tts.openaiApiKey && body.tts.openaiApiKey !== '******');
+        const hasExplicitTtsKey = isExplicitSecret(body.tts.openaiApiKey);
         const gTts = guardBaseUrlSecretChange({
           field: 'tts.openaiBaseUrl',
           nextUrl: nextTtsBase,
@@ -236,30 +271,43 @@ function createConfigRoutes(deps) {
           label: 'OpenAI TTS Base URL'
         });
         if (!gTts.ok) { sendJson(res, gTts.status, gTts.payload); return true; }
-        appConfig.tts = normalizeTtsConfig(body.tts, appConfig.tts);
+        nextTts = normalizeTtsConfig(body.tts, appConfig.tts);
       }
 
       if (body.voice) {
-        appConfig.voice = normalizeVoicePrefs({
+        nextVoice = normalizeVoicePrefs({
           ...appConfig.voice,
           ...body.voice,
           knownEnrolledCount: appConfig.voice.knownEnrolledCount
         });
       }
       if (body.sensorAutomation) {
-        appConfig.sensorAutomation = normalizeSensorAutomation({ ...appConfig.sensorAutomation, ...body.sensorAutomation });
+        nextSensorAutomation = normalizeSensorAutomation({ ...appConfig.sensorAutomation, ...body.sensorAutomation });
       }
+      const prevVoice = isExtEnabled('voice');
       if (body.extensions) {
-        const prevVoice = isExtEnabled('voice');
-        appConfig.extensions = normalizeExtensions({ ...appConfig.extensions, ...body.extensions });
+        nextExtensions = normalizeExtensions({ ...appConfig.extensions, ...body.extensions });
+      }
+
+      // 全部校验通过后再原子提交至内存与磁盘
+      if (nextPcNode) appConfig.pcNode = nextPcNode;
+      if (nextAiRouter) appConfig.aiRouter = nextAiRouter;
+      if (nextTts) appConfig.tts = nextTts;
+      if (nextVoice) appConfig.voice = nextVoice;
+      if (nextSensorAutomation) appConfig.sensorAutomation = nextSensorAutomation;
+      if (nextExtensions) appConfig.extensions = nextExtensions;
+
+      saveConfig(CONFIG_FILE, appConfig);
+      if (nextExtensions) {
         if (prevVoice && !appConfig.extensions.voice) {
           broadcastVoiceCancel('ext-disabled');
         }
         if (!appConfig.extensions.esp32) {
           clearLeaveStandbyTimer();
         }
+        if (appConfig.extensions.lifeMemory && pcState.online) syncLifeMemoryWithPc().catch(() => {});
+        if (appConfig.extensions.miHealth && pcState.online) syncMiHealthWithPc().catch(() => {});
       }
-      saveConfig(CONFIG_FILE, appConfig);
       pcDock.pollPcNodeOnce();
       sendJson(res, 200, { ok: true, extensions: appConfig.extensions, msg: '配置已保存并立即生效' });
       return true;
@@ -357,7 +405,7 @@ function createConfigRoutes(deps) {
       if (!body) return true;
       const incomingTts = body.tts || body;
       const nextTtsBase = incomingTts.openaiBaseUrl !== undefined ? incomingTts.openaiBaseUrl : appConfig.tts.openaiBaseUrl;
-      const hasExplicitTtsKey = !!(incomingTts.openaiApiKey && incomingTts.openaiApiKey !== '******');
+      const hasExplicitTtsKey = isExplicitSecret(incomingTts.openaiApiKey);
       const gTts = guardBaseUrlSecretChange({
         field: 'tts.openaiBaseUrl',
         nextUrl: nextTtsBase,
@@ -379,8 +427,8 @@ function createConfigRoutes(deps) {
       const body = await readBody(req, res);
       if (!body) return true;
       const rawIn = (body.aiRouter && typeof body.aiRouter === 'object') ? body.aiRouter : (body || {});
-      const hasExplicitGoKey = !!(rawIn.opencodeGoApiKey && rawIn.opencodeGoApiKey !== '******');
-      const hasExplicitCloudKey = !!(rawIn.cloudApiKey && rawIn.cloudApiKey !== '******');
+      const hasExplicitGoKey = isExplicitSecret(rawIn.opencodeGoApiKey);
+      const hasExplicitCloudKey = isExplicitSecret(rawIn.cloudApiKey);
       const mergedAi = normalizeAiRouter({
         ...appConfig.aiRouter,
         ...rawIn

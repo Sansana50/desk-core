@@ -41,7 +41,10 @@ function createActionRoutes(deps) {
       }
     }
     const r = await pinnedFetch(urlCheck.url, opts);
-    return { ok: r.ok, msg: r.ok ? `Webhook 触发成功 (HTTP ${r.status})` : `Webhook 返回 HTTP ${r.status}` };
+    const ok = r.ok;
+    const status = r.status;
+    if (typeof r.destroy === 'function') r.destroy();
+    return { ok, msg: ok ? `Webhook 触发成功 (HTTP ${status})` : `Webhook 返回 HTTP ${status}` };
   }
 
   async function handleActionRoutes(ctx) {
@@ -58,6 +61,7 @@ function createActionRoutes(deps) {
           mac: body.mac,
           broadcast: body.broadcast,
           forceWol: body.forceWol === true,
+          selfPort: PORT,
           getPcHeaders: () => pcDock.getPcHeaders(),
           pollPcNodeOnce: () => pcDock.pollPcNodeOnce(),
           markWaking: (ms) => pcDock.markWaking(ms),
@@ -87,6 +91,7 @@ function createActionRoutes(deps) {
           const r = await smartWakePc({
             pcNode: appConfig.pcNode,
             forceWol: body.forceWol === true,
+            selfPort: PORT,
             getPcHeaders: () => pcDock.getPcHeaders(),
             pollPcNodeOnce: () => pcDock.pollPcNodeOnce(),
             markWaking: (ms) => pcDock.markWaking(ms),

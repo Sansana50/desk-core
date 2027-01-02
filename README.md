@@ -202,7 +202,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 ## 安全与隐私边界
 
 - **局域网白名单**：服务端仅放行回环地址、RFC1918 私有局域网与 Tailscale（`100.64.0.0/10`），请勿暴露到公网。
-- **访问口令、最小权限隔离与默认拒绝策略**：全新安装时自动生成 24 位随机口令并持久化至 `data/auth-token`（`0600`），存量老配置升级不静默断连，可在设置页点击「🔑 一键启用」或通过环境变量 `DESK_CORE_TOKEN` 指定（显式设为 `off` 可关闭，Docker 桥接模式严禁关闭）。除 `/api/health`、`/api/network` 与 `/api/auth/enable` 外，**全部 `/api/*` 读写接口均受默认拒绝守卫保护**；若口令文件异常不可读或被误删，服务沿用内存缓存或自动进入 Fail-Closed 熔断。若希望将 ESP32 外设与浏览器/语音审批隔离在不同信任域，可设置 `DESK_SENSOR_TOKEN`（仅放行 `POST /api/sensor/report`，无法读取 `/api/status` 或提交审批）；若共用单一 `DESK_CORE_TOKEN`，则所有持该口令的设备处于同一共享口令信任域。本机回环默认免填并带有四重防跨站盲打守卫（`Host`、`Sec-Fetch-Site`、`Origin`、`Referer` 及反代理头校验）；局域网扫码页与终端二维码自动以 `#token=...` 内嵌配对口令并清洗地址栏。
+- **访问口令、最小权限隔离与默认拒绝策略**：全新安装时自动生成 24 位随机口令并持久化至 `data/auth-token`（`0600`），存量老配置升级不静默断连，可在设置页点击「🔑 一键启用」或通过环境变量 `DESK_CORE_TOKEN` 指定（显式设为 `off` 可关闭，Docker 桥接模式严禁关闭）。除 `/api/health`、`/api/network` 与 `/api/auth/enable` 外，**全部 `/api/*` 读写接口均受默认拒绝守卫保护**；若口令文件异常不可读或被误删，服务沿用内存缓存或自动进入 Fail-Closed 熔断。若希望将 ESP32 外设与浏览器/语音审批隔离在不同信任域，可设置 `DESK_SENSOR_TOKEN` 或写入 `data/sensor-token`（`0600`）（仅放行 `POST /api/sensor/report`，设为 `off` 可关闭）；若共用单一 `DESK_CORE_TOKEN`，则所有持该口令的设备处于同一共享口令信任域。本机回环默认免填并带有四重防跨站盲打守卫（`Host`、`Sec-Fetch-Site`、`Origin`、`Referer` 及反代理头校验）；局域网扫码页与终端二维码自动以 `#token=...` 内嵌配对口令并清洗地址栏。
 - **声纹存储与安全边界**：
   - 所有声纹特征档案（`voiceprints.json`）仅保存在平板本机应用私有目录，绝不上传云端；运行配置、API Key、缓存天气与 `public/local-theme.css` 均已加入 `.gitignore`。
   - **重要说明**：CAM++ 声纹识别用于区分家庭成员、过滤外放音频与防止旁人误触发，**不具备防录音回放或防语音合成攻击的密码学安全能力**。请将其视为便利层，而非替代网络口令或设备信任的硬安全凭证。
@@ -221,7 +221,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 
 | 接口 | 方法 | 说明 |
 | :--- | :--- | :--- |
-| `/api/health` | `GET` | 健康检查、模式（`pc-docked` / `autonomous`）、版本号与浏览器活跃心跳 |
+| `/api/health` | `GET` | 健康检查、模式（`pc-docked` / `autonomous`）、版本号、`configCorrupt` / `sensorTokenEnabled` 与浏览器活跃心跳 |
 | `/api/status` | `GET` | 统一实时状态（边缘真实内存与负载、PC 挂载遥测、天气、传感器、语音状态） |
 | `/qr` / `/api/network` | `GET` | 扫码连接页与局域网/Tailscale 地址列表（本机与已认证端自动内嵌配对口令） |
 | `/api/wol` | `POST` | 两阶段智能唤醒：先尝试经 PC 唤醒守卫（`:8898`）拉起 `Desk Hub` 服务，确认主机确实离线才发 UDP WOL 魔术包 |
@@ -229,8 +229,8 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 | `/api/extensions` | `GET` / `POST` | 启停语音助手、ESP32 传感器、小米手环健康、共享记忆拓展模块 |
 | `/api/assistant/command` | `POST` | 双轨语音指令入口（声纹分级 + 本地快车道 + AI 动作） |
 | `/api/voice/stream` | `GET` | SSE 实时事件流（`voice` / `cancel` / `reminder` / `speak` / `ask` / `ui-cmd`，支持 `?role=voice`） |
-| `/api/voice/speak` | `POST` | 主动下发语音播报至在线 `Desk Voice` 伴侣（离线自动降级为通知卡片） |
-| `/api/voice/ask` | `GET` / `POST` | 下发语音提问并等待用户口头回复（`Desk Voice` 通过 `/api/voice/ask/reply` 回传转写与声纹） |
+| `/api/voice/speak` | `POST` | 主动下发语音播报至在线 `Desk Voice` 伴侣或 L1 浏览器终端（全离线自动降级为通知卡片） |
+| `/api/voice/ask` | `GET` / `POST` | 下发语音/浏览器审批提问并等待用户口头或按钮回复（经 `/api/voice/ask/reply` 验签回传） |
 | `/api/voice/cancel` | `POST` | 广播打断事件，立即中止播报、取消待答提问、收起浮窗并恢复暂避的媒体 |
 | `/api/auth/enable` | `POST` | 为存量配置一键生成并启用持久化随机访问口令 |
 | `/api/reminders` | `GET` / `POST` | 查询或创建持久化定时提醒 |

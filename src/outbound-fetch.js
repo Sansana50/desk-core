@@ -18,7 +18,7 @@ const http = require('http');
 const https = require('https');
 const dns = require('dns');
 const net = require('net');
-const { Readable } = require('stream');
+const { Readable, PassThrough } = require('stream');
 const { normalizeUrlHostname, isBlockedMetadataOrLinkLocalHost } = require('./security');
 
 function isLoopbackAddress(rawHost) {
@@ -71,7 +71,7 @@ async function resolveAndPinEndpoint(rawUrl, {
 
   const ipVer = net.isIP(st.host);
   if (ipVer === 4 || ipVer === 6) {
-    return { ...st, address: st.host, family: ipVer };
+    return { ...st, address: st.host, family: ipVer, addresses: [{ address: st.host, family: ipVer }] };
   }
 
   const doLookup = typeof lookupFn === 'function'
@@ -94,12 +94,14 @@ async function resolveAndPinEndpoint(rawUrl, {
     return { ok: false, reason: 'dns_empty', msg: `域名 ${st.host} 未返回可用 IP 记录` };
   }
 
-  let pinned = null;
+  const pinnedRecords = [];
+  const seen = new Set();
   for (const rec of list) {
     const rawAddr = typeof rec === 'string' ? rec : (rec && rec.address);
     const addr = normalizeUrlHostname(rawAddr);
     if (!addr) continue;
-    const fam = (rec && (rec.family === 4 || rec.family === 6)) ? rec.family : net.isIP(addr);
+    // 必须基于归一化后的 addr 重新判定地址族（避免 ::ffff:x.x.x.x 解码为 IPv4 后仍沿用 family:6 导致 EINVAL）
+    const fam = net.isIP(addr);
     if (fam !== 4 && fam !== 6) continue;
     if (isBlockedMetadataOrLinkLocalHost(addr)) {
       return {
@@ -123,15 +125,22 @@ async function resolveAndPinEndpoint(rawUrl, {
         msg: `安全限制：域名 ${st.host} 解析到本机回环并指向自身端口`
       };
     }
-    if (!pinned) {
-      pinned = { address: addr, family: fam };
+    const dedupKey = `${addr}|${fam}`;
+    if (!seen.has(dedupKey)) {
+      seen.add(dedupKey);
+      pinnedRecords.push({ address: addr, family: fam });
     }
   }
 
-  if (!pinned) {
+  if (!pinnedRecords.length) {
     return { ok: false, reason: 'dns_no_valid_ip', msg: `域名 ${st.host} 无合法 IPv4/IPv6 记录` };
   }
-  return { ...st, address: pinned.address, family: pinned.family };
+  return {
+    ...st,
+    address: pinnedRecords[0].address,
+    family: pinnedRecords[0].family,
+    addresses: pinnedRecords
+  };
 }
 
 function createHeadersAdapter(rawHeaders) {
@@ -151,7 +160,7 @@ function createHeadersAdapter(rawHeaders) {
   };
 }
 
-function readStreamBounded(incoming, maxBytes) {
+function readStreamBounded(incoming, maxBytes, getAbortError = null) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -180,12 +189,60 @@ function readStreamBounded(incoming, maxBytes) {
       resolve(Buffer.concat(chunks, total));
     });
     incoming.on('error', fail);
-    incoming.on('aborted', () => fail(new Error('Response stream aborted')));
+    incoming.on('aborted', () => fail((typeof getAbortError === 'function' && getAbortError()) || incoming.errored || new Error('Response stream aborted')));
+    incoming.on('close', () => {
+      if (!settled) fail((typeof getAbortError === 'function' && getAbortError()) || incoming.errored || new Error('Response stream closed prematurely'));
+    });
+  });
+}
+
+function raceWithDeadlineAndAbort(promise, deadlineMs, signal) {
+  if (signal && signal.aborted) {
+    const abErr = new Error('The operation was aborted');
+    abErr.name = 'AbortError';
+    return Promise.reject(abErr);
+  }
+  if (!deadlineMs && !signal) return promise;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let t = null;
+    const cleanup = () => {
+      if (t) { clearTimeout(t); t = null; }
+      if (signal && typeof signal.removeEventListener === 'function') {
+        try { signal.removeEventListener('abort', onAbort); } catch (_) {}
+      }
+    };
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      const abErr = new Error('The operation was aborted');
+      abErr.name = 'AbortError';
+      reject(abErr);
+    };
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (deadlineMs > 0) {
+      t = setTimeout(() => {
+        if (done) return;
+        done = true;
+        cleanup();
+        const err = new Error(`Outbound DNS lookup timeout after ${deadlineMs}ms`);
+        err.code = 'ETIMEDOUT';
+        reject(err);
+      }, deadlineMs);
+      if (typeof t.unref === 'function') t.unref();
+    }
+    promise.then(
+      (val) => { if (!done) { done = true; cleanup(); resolve(val); } },
+      (err) => { if (!done) { done = true; cleanup(); reject(err); } }
+    );
   });
 }
 
 /**
- * 连接级 DNS IP Pinning 出站请求（Fetch 兼容响应接口，支持流式 SSE body.getReader() 与有界读取）
+ * 连接级 DNS IP Pinning 出站请求（Fetch 兼容响应接口，全生命周期超时覆盖 DNS+响应头+流式正文，支持有界 body.getReader() 与显式 destroy()）
  */
 async function pinnedFetch(rawUrl, options = {}) {
   const {
@@ -200,11 +257,24 @@ async function pinnedFetch(rawUrl, options = {}) {
     lookupFn = null
   } = options || {};
 
-  const pin = await resolveAndPinEndpoint(rawUrl, { selfPort, allowLocalhost, lookupFn });
+  const effTimeout = timeoutMs > 0 ? Math.max(100, Math.min(60000, Number(timeoutMs) || 15000)) : 0;
+  const deadlineAt = effTimeout > 0 ? (Date.now() + effTimeout) : 0;
+
+  const pin = await raceWithDeadlineAndAbort(
+    resolveAndPinEndpoint(rawUrl, { selfPort, allowLocalhost, lookupFn }),
+    effTimeout,
+    signal
+  );
   if (!pin.ok) {
     const err = new Error(pin.msg || `Blocked outbound endpoint (${pin.reason})`);
     err.code = pin.reason;
     throw err;
+  }
+
+  if (deadlineAt > 0 && Date.now() >= deadlineAt) {
+    const tErr = new Error(`Outbound request timeout after ${effTimeout}ms`);
+    tErr.code = 'ETIMEDOUT';
+    throw tErr;
   }
 
   const parsed = pin.parsed;
@@ -227,12 +297,15 @@ async function pinnedFetch(rawUrl, options = {}) {
     if (!hasLenHdr) reqHeaders['Content-Length'] = String(bodyBuf.length);
   }
 
-  // 自定义 lookup：无论 Node 20+ 传入 all:true 还是常规签名，均严格返回已校验的 pinned IP（彻底消除 DNS Rebinding TOCTOU）
+  // 自定义 lookup：无论 Node 20+ 传入 all:true 还是常规签名，均严格返回已校验通过的 pinned 记录集（彻底消除 DNS Rebinding TOCTOU）
+  const pinnedList = Array.isArray(pin.addresses) && pin.addresses.length
+    ? pin.addresses
+    : [{ address: pin.address, family: pin.family }];
   const pinnedLookup = (_hostname, lookupOpts, cb) => {
     const callback = typeof lookupOpts === 'function' ? lookupOpts : cb;
     const optsObj = typeof lookupOpts === 'object' && lookupOpts ? lookupOpts : {};
     if (optsObj.all) {
-      return process.nextTick(() => callback(null, [{ address: pin.address, family: pin.family }]));
+      return process.nextTick(() => callback(null, pinnedList.map(r => ({ address: r.address, family: r.family }))));
     }
     return process.nextTick(() => callback(null, pin.address, pin.family));
   };
@@ -246,6 +319,15 @@ async function pinnedFetch(rawUrl, options = {}) {
 
     let settled = false;
     let timer = null;
+    let activeRes = null;
+    let lifecycleError = null;
+
+    const cleanupLifecycle = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (signal && typeof signal.removeEventListener === 'function') {
+        try { signal.removeEventListener('abort', onAbort); } catch (_) {}
+      }
+    };
 
     const reqOpts = {
       protocol: parsed.protocol,
@@ -254,6 +336,8 @@ async function pinnedFetch(rawUrl, options = {}) {
       path: (parsed.pathname || '/') + (parsed.search || ''),
       method: String(method || 'GET').toUpperCase(),
       headers: reqHeaders,
+      // 显式禁用 globalAgent 连接池复用，保证每次建连均严格执行 pinnedLookup 且销毁后零空闲套接字残留
+      agent: false,
       lookup: pinnedLookup
     };
     if (isHttps && net.isIP(pin.host) === 0) {
@@ -261,11 +345,13 @@ async function pinnedFetch(rawUrl, options = {}) {
     }
 
     const req = transport.request(reqOpts, (res) => {
-      if (timer) { clearTimeout(timer); timer = null; }
+      activeRes = res;
       const status = Number(res.statusCode || 0);
       // 严格阻断一切 3xx 重定向，杜绝经由合法域名跳转至内网/元数据
       if (status >= 300 && status < 400) {
+        cleanupLifecycle();
         try { res.destroy(); } catch (_) {}
+        try { req.destroy(); } catch (_) {}
         if (!settled) {
           settled = true;
           const rErr = new Error(`Blocked HTTP redirect (${status}) on outbound request`);
@@ -275,22 +361,75 @@ async function pinnedFetch(rawUrl, options = {}) {
         return;
       }
 
+      // 仅当响应体彻底结束、关闭或出错时才清理全生命周期超时与 Abort 监听
+      res.once('end', cleanupLifecycle);
+      res.once('close', cleanupLifecycle);
+      res.once('error', cleanupLifecycle);
+
       if (settled) return;
       settled = true;
 
       let webBody = null;
+      let consumed = false;
+
+      const destroyConn = () => {
+        cleanupLifecycle();
+        try { res.destroy(); } catch (_) {}
+        try { req.destroy(); } catch (_) {}
+      };
+
       const getWebBody = () => {
         if (!webBody && typeof Readable.toWeb === 'function') {
-          webBody = Readable.toWeb(res);
+          consumed = true;
+          const contentLen = parseInt((res.headers && res.headers['content-length']) || '0', 10);
+          const pass = new PassThrough();
+          let streamed = 0;
+          if (maxBytes > 0 && Number.isFinite(contentLen) && contentLen > maxBytes) {
+            const err = new Error(`Response exceeds ${maxBytes} bytes limit`);
+            pass.destroy(err);
+            destroyConn();
+          } else {
+            res.on('data', (chunk) => {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              streamed += buf.length;
+              if (maxBytes > 0 && streamed > maxBytes) {
+                const err = new Error(`Response exceeds ${maxBytes} bytes limit`);
+                pass.destroy(err);
+                destroyConn();
+                return;
+              }
+              if (!pass.write(buf)) res.pause();
+            });
+            pass.on('drain', () => {
+              if (!res.destroyed) res.resume();
+            });
+            res.once('end', () => {
+              if (!pass.destroyed) pass.end();
+            });
+            res.once('error', (e) => {
+              if (!pass.destroyed) pass.destroy(e);
+            });
+            res.once('aborted', () => {
+              if (!pass.destroyed) pass.destroy(lifecycleError || res.errored || new Error('Response stream aborted'));
+            });
+            res.once('close', () => {
+              if (!res.complete && !pass.writableEnded && !pass.destroyed) {
+                pass.destroy(lifecycleError || res.errored || new Error('Response stream closed prematurely'));
+              }
+            });
+            pass.once('close', () => {
+              if (!res.destroyed && !res.complete) destroyConn();
+            });
+          }
+          webBody = Readable.toWeb(pass);
         }
         return webBody;
       };
 
-      let consumed = false;
       const readAll = () => {
         if (consumed) return Promise.reject(new Error('Response body already consumed'));
         consumed = true;
-        return readStreamBounded(res, maxBytes);
+        return readStreamBounded(res, maxBytes, () => lifecycleError);
       };
 
       resolve({
@@ -298,6 +437,7 @@ async function pinnedFetch(rawUrl, options = {}) {
         status,
         headers: createHeadersAdapter(res.headers),
         pinnedAddress: pin.address,
+        destroy: destroyConn,
         get body() { return getWebBody(); },
         async arrayBuffer() {
           const buf = await readAll();
@@ -315,32 +455,41 @@ async function pinnedFetch(rawUrl, options = {}) {
     });
 
     const onAbort = () => {
-      if (timer) { clearTimeout(timer); timer = null; }
-      try { req.destroy(); } catch (_) {}
+      cleanupLifecycle();
+      const abErr = new Error('The operation was aborted');
+      abErr.name = 'AbortError';
+      lifecycleError = abErr;
+      if (activeRes && !activeRes.destroyed) {
+        try { activeRes.destroy(abErr); } catch (_) {}
+      }
+      try { req.destroy(abErr); } catch (_) {}
       if (!settled) {
         settled = true;
-        const abErr = new Error('The operation was aborted');
-        abErr.name = 'AbortError';
         reject(abErr);
       }
     };
 
     if (signal && typeof signal.addEventListener === 'function') {
       signal.addEventListener('abort', onAbort, { once: true });
-      req.once('close', () => {
-        try { signal.removeEventListener('abort', onAbort); } catch (_) {}
-      });
     }
 
-    if (timeoutMs > 0) {
+    if (deadlineAt > 0) {
+      const remMs = Math.max(50, deadlineAt - Date.now());
       timer = setTimeout(() => {
-        try { req.destroy(new Error(`Outbound request timeout after ${timeoutMs}ms`)); } catch (_) {}
-      }, Math.max(500, Math.min(60000, Number(timeoutMs) || 15000)));
+        timer = null;
+        const tErr = new Error(`Outbound request timeout after ${effTimeout}ms`);
+        tErr.code = 'ETIMEDOUT';
+        lifecycleError = tErr;
+        if (activeRes && !activeRes.destroyed) {
+          try { activeRes.destroy(tErr); } catch (_) {}
+        }
+        try { req.destroy(tErr); } catch (_) {}
+      }, remMs);
       if (typeof timer.unref === 'function') timer.unref();
     }
 
     req.on('error', (err) => {
-      if (timer) { clearTimeout(timer); timer = null; }
+      cleanupLifecycle();
       if (!settled) {
         settled = true;
         reject(err);
