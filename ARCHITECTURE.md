@@ -50,12 +50,12 @@
 
 - **`desk-core` 内的 4 条线**：
   1. `server.js`（`<550` 行纯装配外壳与集中默认拒绝鉴权）+ `src/routes/{config,voice,data,action}-routes.js` + `src/{notifications,sensor-manager,network-qr,status-builder}.js` + `src/outbound-fetch.js`（默认禁回环/私网的按需分权 DNS Pinning 出站引擎）+ `src/voice-bus.js` / `src/tts-router.js` / `assistant.js` + `src/ai/{providers,actions,memory}.js`：24/7 零 npm 依赖边缘 Node 后端；
-  2. `public/`：零构建模块化前端（`public/js/{i18n,sse-client,settings-and-controls,demo-mode}.js` + `public/app.js` + `public/core-addon.js`，全链路 Header 鉴权零 `?token=` 查询串，14 个共享文件同步给 `desk-hub`）；
+  2. `public/`：零构建模块化前端（`public/js/{i18n,sse-client,settings-and-controls,demo-mode}.js` + `public/app.js` + `public/core-addon.js`，全链路 Header 鉴权零 `?token=` 查询串，15 个共享文件同步给 `desk-hub`）；
   3. `android-voice/`：Kotlin 端侧离线语音伴侣 APK（`VoiceWakeService.kt` 等）；
   4. `hardware/esp32-desk-sensor/` & `mcp/`：ESP32-S3 物理外设固件（默认低权限 `X-DeskSensor-Token`）与 MCP stdio 桥接。
 - **`desk-hub` 内的定位**：
   - 宿主机采集与控制核心：`server.js`、`wake-guard.js`、`host-agent.ps1`、`src/platform.js`、`src/health-bridge.js`；
   - Windows 运维入口：根目录仅保留 6 个 `.bat`（`tray.bat`/`start.bat`/`stop-desk-hub.bat`/`allow-firewall.bat`/`install-startup.bat`/`uninstall-startup.bat`），内部 `.ps1`/`.vbs` 统一收拢于 `scripts/win/`。
 - **单源同步铁律（最重要）**：
-  - 14 个共享文件（见 `shared-ui.manifest.json`：`qr.js`、`public/js/{i18n,sse-client,settings-and-controls,demo-mode}.js`、`public/{app.js,style.css,highlight-card.css}`、`src/{security,doctor-kit,config-schema,otp,weather,widgets}.js`）**永远只在 `desk-core` 修改**，改完在 `desk-core` 执行 `npm run sync-ui`，再分别跑 `npm run check && npm test`（全仓自动枚举语法校验 + 敏感文件防跟踪 + 共享清单闭环）。
+  - 15 个共享文件（见 `shared-ui.manifest.json`：`qr.js`、`public/js/{i18n,sse-client,settings-and-controls,demo-mode}.js`、`public/{app.js,style.css,highlight-card.css}`、`src/{security,outbound-fetch,doctor-kit,config-schema,otp,weather,widgets}.js`）**永远只在 `desk-core` 修改**，改完在 `desk-core` 执行 `npm run sync-ui`，再分别跑 `npm run check && npm test`（全仓自动枚举语法校验 + 敏感文件防跟踪 + 共享清单闭环）。
   - 日常 90% 的功能与界面工作只看 `desk-core`；仅调整 Windows 宿主机采集、托盘或唤醒守卫时才修改 `desk-hub`。

@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
@@ -23,72 +25,31 @@ jobs:
           java-version: "17"
           cache: gradle
 
-      - name: Cache Sherpa-ONNX 2.0.4 AAR & offline voice/speaker models
+      - name: Cache Sherpa-ONNX 2.0.4 AAR & models (keyed by pinned SHA-256 manifest)
         id: cache-models
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             android-voice/app/libs/sherpa-onnx-2.0.4.aar
             android-voice/app/src/main/assets/models
-          key: desk-voice-models-v2.0.4-zh-en-bpe-campplus
+          key: desk-voice-models-${{ hashFiles('android-voice/third-party-digests.sha256') }}
 
-      - name: Download Sherpa-ONNX models on cache miss
-        if: steps.cache-models.outputs.cache-hit != 'true'
+      - name: Download & SHA-256 verify all 7 Sherpa-ONNX inputs
         working-directory: android-voice
         shell: bash
         run: |
           set -euo pipefail
-          TMP_DIR="$(mktemp -d)"
-          MOD_DIR="$TMP_DIR/extracted"
-          mkdir -p "$MOD_DIR" app/libs \
-            app/src/main/assets/models/{kws,kws_en,vad,speaker,asr,tts}
-
-          curl -fSL -o "$TMP_DIR/sherpa-onnx-2.0.4.aar" \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar"
-          curl -fSL -o "$TMP_DIR/kws-zh-en-3M.tar.bz2" \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2"
-          curl -fSL -o "$TMP_DIR/kws-gigaspeech-3.3M.tar.bz2" \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
-          curl -fSL -o "$TMP_DIR/silero_vad.int8.onnx" \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.int8.onnx"
-          curl -fSL -o "$TMP_DIR/campplus.onnx" \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
-          curl -fSL -o "$TMP_DIR/paraformer-zh-small.tar.bz2" \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2"
-          curl -fSL -o "$TMP_DIR/vits-zh-aishell3.tar.bz2" \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-icefall-zh-aishell3.tar.bz2"
-
-          tar -xjf "$TMP_DIR/kws-zh-en-3M.tar.bz2" -C "$MOD_DIR"
-          tar -xjf "$TMP_DIR/kws-gigaspeech-3.3M.tar.bz2" -C "$MOD_DIR"
-          tar -xjf "$TMP_DIR/paraformer-zh-small.tar.bz2" -C "$MOD_DIR"
-          tar -xjf "$TMP_DIR/vits-zh-aishell3.tar.bz2" -C "$MOD_DIR"
-
-          cp "$TMP_DIR/sherpa-onnx-2.0.4.aar" app/libs/sherpa-onnx-2.0.4.aar
-          KWS="$MOD_DIR/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
-          cp "$KWS/encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx" app/src/main/assets/models/kws/encoder.onnx
-          cp "$KWS/decoder-epoch-13-avg-2-chunk-16-left-64.onnx" app/src/main/assets/models/kws/decoder.onnx
-          cp "$KWS/joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx" app/src/main/assets/models/kws/joiner.onnx
-          cp "$KWS/tokens.txt" app/src/main/assets/models/kws/tokens.txt
-          cp "$KWS/en.phone" app/src/main/assets/models/kws/en.phone
-
-          KWS_EN="$MOD_DIR/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
-          cp "$KWS_EN/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" app/src/main/assets/models/kws_en/encoder.onnx
-          cp "$KWS_EN/decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" app/src/main/assets/models/kws_en/decoder.onnx
-          cp "$KWS_EN/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx" app/src/main/assets/models/kws_en/joiner.onnx
-          cp "$KWS_EN/tokens.txt" app/src/main/assets/models/kws_en/tokens.txt
-
-          cp "$TMP_DIR/silero_vad.int8.onnx" app/src/main/assets/models/vad/silero_vad.int8.onnx
-          cp "$TMP_DIR/campplus.onnx" app/src/main/assets/models/speaker/campplus.onnx
-
-          ASR="$MOD_DIR/sherpa-onnx-paraformer-zh-small-2024-03-09"
-          cp "$ASR/model.int8.onnx" app/src/main/assets/models/asr/model.int8.onnx
-          cp "$ASR/tokens.txt" app/src/main/assets/models/asr/tokens.txt
-
-          TTS="$MOD_DIR/vits-icefall-zh-aishell3"
-          for f in model.onnx lexicon.txt tokens.txt date.fst number.fst phone.fst new_heteronym.fst; do
-            cp "$TTS/$f" "app/src/main/assets/models/tts/$f"
-          done
-          rm -rf "$TMP_DIR"
+          if [ "${{ steps.cache-models.outputs.cache-hit }}" != "true" ]; then
+            bash ./fetch-models.sh
+          fi
+          # 即使命中缓存也强制复验原生可执行 AAR 与关键 ONNX 模型摘要
+          EXP_AAR=$(grep 'sherpa-onnx-2.0.4.aar$' third-party-digests.sha256 | awk '{print $1}')
+          EXP_VAD=$(grep 'silero_vad.int8.onnx$' third-party-digests.sha256 | awk '{print $1}')
+          EXP_SPK=$(grep 'campplus.onnx$' third-party-digests.sha256 | awk '{print $1}')
+          printf '%s  %s\n%s  %s\n%s  %s\n' \
+            "$EXP_AAR" "app/libs/sherpa-onnx-2.0.4.aar" \
+            "$EXP_VAD" "app/src/main/assets/models/vad/silero_vad.int8.onnx" \
+            "$EXP_SPK" "app/src/main/assets/models/speaker/campplus.onnx" | sha256sum -c -
 
       - name: Prepare persistent Release Keystore (if configured in Secrets)
         id: release_signing
@@ -100,8 +61,11 @@ jobs:
           KEY_ALIAS: ${{ secrets.DESK_VOICE_KEY_ALIAS }}
           KEY_PW: ${{ secrets.DESK_VOICE_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          umask 077
           if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PW" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PW" ]; then
             printf '%s' "$KEYSTORE_B64" | base64 -d > release.keystore
+            chmod 600 release.keystore
             echo "enabled=true" >> "$GITHUB_OUTPUT"
             echo "Release keystore decoded for persistent cross-release upgrades."
           else
@@ -110,7 +74,7 @@ jobs:
               exit 1
             fi
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::DESK_VOICE_KEYSTORE_* secrets are not configured; APK will use an ephemeral debug keystore and cannot upgrade in-place across CI builds."
+            echo "::warning::DESK_VOICE_KEYSTORE_* secrets are not configured; APK will use an ephemeral debug keystore."
           fi
 
       - name: Assemble Release APK
@@ -130,27 +94,30 @@ jobs:
         working-directory: android-voice
         run: rm -f release.keystore
 
-      - name: Verify APK v2/v3 signing certificate SHA-256 & emit checksums
+      - name: Verify APK v2/v3 signing certificate SHA-256 (Fail-Closed on tags) & emit checksums
         shell: bash
         env:
-          EXPECTED_CERT_SHA256: ${{ secrets.DESK_VOICE_EXPECTED_CERT_SHA256 }}
+          EXPECTED_CERT_SHA256: ${{ secrets.DESK_VOICE_EXPECTED_CERT_SHA256 || '7ddf76b8774c1c689384480fe419363c7f6aa2a92c89db1c188b6a7411193a33' }}
         run: |
           set -euo pipefail
           APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)
           test -n "$APKSIGNER"
-          "$APKSIGNER" verify --print-certs DeskVoice-arm64-release.apk | tee /tmp/apk-certs.txt
-          ACTUAL_CERT=$(grep -m1 "SHA-256 digest:" /tmp/apk-certs.txt | awk '{print tolower($NF)}')
+          "$APKSIGNER" verify --min-sdk-version 26 --print-certs DeskVoice-arm64-release.apk | tee /tmp/apk-certs.txt
+          SIGNER_COUNT=$(grep -c "certificate SHA-256 digest:" /tmp/apk-certs.txt || true)
+          test "$SIGNER_COUNT" = "1"
+          ACTUAL_CERT=$(grep -m1 "Signer #1 certificate SHA-256 digest:" /tmp/apk-certs.txt | awk '{print tolower($NF)}')
           test -n "$ACTUAL_CERT"
-          echo "Signer Cert SHA-256: $ACTUAL_CERT"
-          if [ -n "${EXPECTED_CERT_SHA256:-}" ]; then
-            EXP_NORM=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          echo "Signer #1 Cert SHA-256: $ACTUAL_CERT"
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]] || [ "${{ steps.release_signing.outputs.enabled }}" = "true" ]; then
+            EXP_NORM=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':\r\n[:space:]' | tr '[:upper:]' '[:lower:]')
+            test -n "$EXP_NORM"
             if [ "$ACTUAL_CERT" != "$EXP_NORM" ]; then
               echo "::error::APK signing certificate mismatch! expected=$EXP_NORM actual=$ACTUAL_CERT"
               exit 1
             fi
           fi
           sha256sum DeskVoice-arm64-release.apk > SHA256SUMS.txt
-          echo "# Signer Cert SHA-256: $ACTUAL_CERT" >> SHA256SUMS.txt
+          echo "# Signer #1 Cert SHA-256: $ACTUAL_CERT" >> SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload APK & Checksums Artifact

@@ -12,6 +12,7 @@ const ROOT = path.resolve(__dirname, '..');
 const {
   timingSafeTokenMatch,
   isRequestAuthorized,
+  createRateLimiter,
   getLocalInterfaceIpSet,
   validateExternalHttpUrl
 } = require('../src/security');
@@ -43,13 +44,29 @@ test('v2.2.0 静态路由鉴权覆盖审计：除显式白名单外 100% /api/* 
     );
   }
 
-  // 确认模块化瘦身红线：防巨石回潮
+  // 确认模块化瘦身红线并与 CONTRIBUTING.md 声明完全一致（防文档漂移与巨石回潮）
+  const contribDoc = fs.readFileSync(path.join(ROOT, 'CONTRIBUTING.md'), 'utf8');
+  const budgetMatch = contribDoc.match(/server\.js.*<(\d+)/);
+  assert.ok(budgetMatch, 'CONTRIBUTING.md 必须明示 server.js 行数上限');
+  const docServerLimit = parseInt(budgetMatch[1], 10);
   const serverLines = serverSrc.split(/\r?\n/).length;
   const assistantLines = fs.readFileSync(path.join(ROOT, 'assistant.js'), 'utf8').split(/\r?\n/).length;
   const appJsBytes = fs.statSync(path.join(ROOT, 'public', 'app.js')).size;
-  assert.ok(serverLines < 760, `server.js 应保持轻量装配外壳 (<760 行)，当前 ${serverLines} 行`);
+  assert.ok(serverLines < docServerLimit, `server.js 必须严格小于 CONTRIBUTING.md 承诺的 <${docServerLimit} 行，当前 ${serverLines} 行`);
   assert.ok(assistantLines < 350, `assistant.js 应保持轻量编排器 (<350 行)，当前 ${assistantLines} 行`);
   assert.ok(appJsBytes < 75 * 1024, `public/app.js 应保持模块化 (<75KB)，当前 ${(appJsBytes / 1024).toFixed(1)}KB`);
+
+  // 校验第三方 Android 构建输入 SHA-256 清单与前端安全红线
+  const digests = fs.readFileSync(path.join(ROOT, 'android-voice', 'third-party-digests.sha256'), 'utf8')
+    .split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+  assert.equal(digests.length, 7, 'android-voice/third-party-digests.sha256 必须钉扎全部 7 个外部构建输入');
+  for (const line of digests) {
+    assert.match(line, /^[0-9a-f]{64}\s+\S+$/, `非法 SHA-256 行: ${line}`);
+  }
+  const appSrc = fs.readFileSync(path.join(ROOT, 'public', 'app.js'), 'utf8');
+  assert.match(appSrc, /detGpuMeta.*escHtml\(g\.tempC\)/, 'NVIDIA GPU 详情分支必须对全部字段执行 escHtml 转义');
+  const settingsSrc = fs.readFileSync(path.join(ROOT, 'public', 'js', 'settings-and-controls.js'), 'utf8');
+  assert.match(settingsSrc, /noopener,noreferrer/, '前端 window.open 必须携带 noopener,noreferrer');
 });
 
 test('v2.2.0 鉴权原语 Fail-Closed + X-DeskSensor-Token 严格限定作用域 + 真网卡自递归拦截', async () => {
@@ -58,11 +75,29 @@ test('v2.2.0 鉴权原语 Fail-Closed + X-DeskSensor-Token 严格限定作用域
   assert.equal(timingSafeTokenMatch('abc', ''), false);
   assert.equal(timingSafeTokenMatch('secret-1', 'secret-1'), true);
 
-  // 2. X-DeskSensor-Token 仅当 acceptSensorHeader=true 时生效
+  // 2. isRequestAuthorized 原语默认 Fail-Closed（空口令与 ?token= 默认均拒绝）；X-DeskSensor-Token 仅当 acceptSensorHeader=true 时生效
   const u = new URL('http://127.0.0.1:8890/api/status');
+  const uQuery = new URL('http://127.0.0.1:8890/api/sensor/report?token=sensor-only-secret');
   const reqSensorHdr = { headers: { 'x-desksensor-token': 'sensor-only-secret' } };
+  assert.equal(isRequestAuthorized({ headers: {} }, u, ''), false, '空期望口令默认必须 Fail-Closed 拒绝');
+  assert.equal(isRequestAuthorized({ headers: {} }, u, '', { allowUnauthenticated: true }), true);
+  assert.equal(isRequestAuthorized({ headers: {} }, uQuery, 'sensor-only-secret', { allowLoopbackBypass: false, acceptSensorHeader: true }), false, '传感器路径严禁接受 ?token= 查询串');
   assert.equal(isRequestAuthorized(reqSensorHdr, u, 'sensor-only-secret', { allowLoopbackBypass: false }), false);
   assert.equal(isRequestAuthorized(reqSensorHdr, u, 'sensor-only-secret', { allowLoopbackBypass: false, acceptSensorHeader: true }), true);
+
+  // 2b. createRateLimiter 真 LRU：活跃客户端在洪水超过 maxKeys 后不得被优先驱逐
+  let fakeNow = 100000;
+  const rl = createRateLimiter({ windowMs: 60000, max: 5, maxKeys: 4, sweepIntervalMs: 5000, nowFn: () => fakeNow });
+  assert.equal(rl.check('192.168.1.10').allowed, true);
+  assert.equal(rl.check('192.168.1.10').remaining, 3);
+  // 注入新 key 填满桶，期间活跃客户端再次命中以刷新 LRU 位置
+  rl.check('10.0.0.1');
+  rl.check('10.0.0.2');
+  assert.equal(rl.check('192.168.1.10').remaining, 2);
+  rl.check('10.0.0.3');
+  rl.check('10.0.0.4');
+  // 活跃客户端 192.168.1.10 的计数必须仍在（未被 FIFO 淘汰重置为 4）
+  assert.equal(rl.check('192.168.1.10').remaining, 1, '真 LRU 必须保留近期活跃客户端计数，优先淘汰最早不活跃键');
 
   // 3. 真网卡自递归拦截：无论路径是什么、无论是否允许私网/回环，指向本机网卡 + selfPort 一律拦截
   const localIps = Array.from(getLocalInterfaceIpSet(true)).filter(ip => ip !== 'localhost');

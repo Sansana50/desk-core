@@ -198,6 +198,9 @@ function createActionRoutes(deps) {
         return true;
       }
       const pr = await pcDock.proxyPcJson('/api/custom-action', 'POST', { id });
+      if (pr && pr.openUrl && !/^https?:\/\//i.test(String(pr.openUrl).trim())) {
+        delete pr.openUrl;
+      }
       sendJson(res, pr.ok ? 200 : 400, pr);
       return true;
     }

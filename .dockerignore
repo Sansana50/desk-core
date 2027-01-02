@@ -7,4 +7,11 @@ test
 data
 *.log
 *.md
+*.jks
+*.keystore
+*.local.txt
+*.pem
+*.key
+keystore.properties
+local.properties
 !mcp/README.md

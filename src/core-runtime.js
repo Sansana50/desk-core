@@ -1,0 +1,243 @@
+// =========================================================================
+// Desk Core · 出站装配、PC 数据同步、后台调度与启动引导 (src/core-runtime.js)
+// =========================================================================
+
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const STATIC_MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon'
+};
+
+function createCoreRuntime({
+  CORE_VERSION,
+  PORT,
+  PUBLIC_DIR,
+  PUBLIC_PREFIX,
+  pinnedFetch,
+  createWidgetFetcher,
+  getAppConfig,
+  isExtEnabled
+}) {
+  // 公网请求（天气/地理编码）：严格禁回环、禁私网
+  async function fetchPublicJsonWithTimeout(url, timeoutMs = 8000, extraHeaders = {}) {
+    const r = await pinnedFetch(url, {
+      method: 'GET',
+      timeoutMs,
+      selfPort: PORT,
+      allowLocalhost: false,
+      allowPrivateLan: false,
+      maxBytes: 2 * 1024 * 1024,
+      headers: { 'User-Agent': 'DeskCore/2.2', ...extraHeaders }
+    });
+    if (!r.ok) {
+      if (typeof r.destroy === 'function') r.destroy();
+      throw new Error('HTTP ' + r.status);
+    }
+    return await r.json();
+  }
+
+  // PC 算力坞轮询请求：显式授权局域网/回环并受连接级 DNS Pinning + 真网卡自递归保护
+  async function fetchPcJsonWithTimeout(url, timeoutMs = 8000, extraHeaders = {}) {
+    const r = await pinnedFetch(url, {
+      method: 'GET',
+      timeoutMs,
+      selfPort: PORT,
+      allowLocalhost: true,
+      allowPrivateLan: true,
+      maxBytes: 4 * 1024 * 1024,
+      headers: { 'User-Agent': 'DeskCore/2.2', ...extraHeaders }
+    });
+    if (!r.ok) {
+      if (typeof r.destroy === 'function') r.destroy();
+      throw new Error('HTTP ' + r.status);
+    }
+    return await r.json();
+  }
+
+  const allowWidgetLoopback = process.env.DESK_ALLOW_WEBHOOK_LOOPBACK === '1';
+  const widgetFetcher = createWidgetFetcher({
+    selfPort: PORT,
+    allowLocalhost: allowWidgetLoopback,
+    allowPrivateLan: true,
+    fetchFn: (url, opts) => pinnedFetch(url, {
+      ...opts,
+      timeoutMs: 5000,
+      selfPort: PORT,
+      allowLocalhost: allowWidgetLoopback,
+      allowPrivateLan: true,
+      maxBytes: 256 * 1024
+    })
+  });
+  let cachedWidgets = [];
+
+  async function refreshWidgets(force = false) {
+    const appConfig = getAppConfig();
+    const list = (appConfig.ui && Array.isArray(appConfig.ui.customWidgets)) ? appConfig.ui.customWidgets : [];
+    if (!list.length) {
+      cachedWidgets = [];
+      return [];
+    }
+    cachedWidgets = await widgetFetcher.evaluateWidgets(list, force);
+    return cachedWidgets;
+  }
+
+  function createPcSync({ pcDock, pcState, lifeMemory, miHealth }) {
+    let syncingLifeMemory = false;
+
+    async function syncMiHealthWithPc() {
+      if (!isExtEnabled('miHealth')) return { ok: false, disabled: true, miHealth: { ...miHealth.getSnapshot(), disabled: true } };
+      if (!pcState.online) return { ok: false, offline: true, miHealth: miHealth.getSnapshot() };
+      const res = await pcDock.proxyPcJson('/api/mi-health/sync', 'POST', {}, 4500);
+      if (res && res.ok) {
+        miHealth.applyPcSnapshot(res);
+        return { ok: true, miHealth: miHealth.getSnapshot() };
+      }
+      return { ok: false, msg: (res && res.msg) || '拉取健康数据失败', miHealth: miHealth.getSnapshot() };
+    }
+
+    async function syncLifeMemoryWithPc() {
+      if (!isExtEnabled('lifeMemory')) return { ok: false, disabled: true, msg: '共享生活记忆拓展已关闭' };
+      if (syncingLifeMemory || !pcState.online) return { ok: false, offline: !pcState.online };
+      syncingLifeMemory = true;
+      try {
+        await lifeMemory.flushPendingToPc(async (item) => {
+          return await pcDock.proxyPcJson('/api/memory/append', 'POST', { file: item.file, text: item.text }, 3500);
+        });
+        const snap = await pcDock.proxyPcJson('/api/memory', 'GET', null, 3500);
+        if (snap && snap.ok) {
+          lifeMemory.applyPcSnapshot(snap);
+          return { ok: true, summary: lifeMemory.getSummary() };
+        }
+        return { ok: false, msg: (snap && snap.msg) || '拉取共享记忆失败' };
+      } finally {
+        syncingLifeMemory = false;
+      }
+    }
+
+    async function appendSharedLifeMemo(rawText, file = 'memo.md') {
+      const localRes = lifeMemory.appendMemoLocalAndQueue(rawText, file);
+      if (!localRes.ok) return localRes;
+      if (pcState.online) {
+        const fl = await lifeMemory.flushPendingToPc(async (item) => {
+          return await pcDock.proxyPcJson('/api/memory/append', 'POST', { file: item.file, text: item.text }, 3500);
+        });
+        if (fl.flushed > 0) {
+          syncLifeMemoryWithPc().catch(() => {});
+          return { ok: true, synced: true, msg: '已写入平板记忆并同步到电脑 DeskMemory', reply: `好的，已记入共享记忆并同步给电脑 Muse：${localRes.entry.text}。` };
+        }
+      }
+      return { ok: true, synced: false, msg: '已写入平板本地记忆（电脑开机后自动同步给 Muse）', reply: `好的，已先记在平板记忆里，等电脑上线会自动同步给 Muse：${localRes.entry.text}。` };
+    }
+
+    return { syncMiHealthWithPc, syncLifeMemoryWithPc, appendSharedLifeMemo };
+  }
+
+  function startBackgroundLoops({ statusBuilder, reminders, pcDock }) {
+    const timers = [];
+    statusBuilder.sampleEdgeTelemetry();
+    timers.push(setInterval(() => statusBuilder.sampleEdgeTelemetry(), 5000));
+    timers.push(setInterval(() => reminders.checkDue(), 1000));
+    refreshWidgets(false).catch(() => {});
+    timers.push(setInterval(() => { refreshWidgets(false).catch(() => {}); }, 30000));
+    statusBuilder.sampleWeather(false).then(ok => {
+      if (!ok) {
+        const t = setTimeout(() => statusBuilder.sampleWeather(false), 15000);
+        if (typeof t.unref === 'function') t.unref();
+      }
+    });
+    timers.push(setInterval(() => statusBuilder.sampleWeather(false), 15 * 60 * 1000));
+    for (const t of timers) {
+      if (typeof t.unref === 'function') t.unref();
+    }
+    pcDock.pollPcNodeOnce().then(() => pcDock.schedulePcPoll());
+    return timers;
+  }
+
+  function printStartupBanner({ authTokenManager, initialAuthState, getSensorToken, netQr, buildPairingUrl, qr }) {
+    const appConfig = getAppConfig();
+    const authSt = authTokenManager.resolveState();
+    const tok = authSt.token;
+    const urls = netQr.getNetworkUrls({ embedToken: tok });
+    const primary = urls[0] ? urls[0].url : `http://127.0.0.1:${PORT}/`;
+    const qrTarget = tok ? buildPairingUrl(primary, tok) : primary;
+    console.log('');
+    console.log(`  ╔══════════════════════════════════════════════════════════╗`);
+    console.log(`  ║  Desk Core v${CORE_VERSION} · Standalone Edge Hub + PC Compute Dock  ║`);
+    console.log(`  ╚══════════════════════════════════════════════════════════╝`);
+    console.log(`  Local Edge : http://127.0.0.1:${PORT}/`);
+    console.log(`  QR Connect : http://127.0.0.1:${PORT}/qr`);
+    for (const u of urls) {
+      console.log(`  ${(u.type === 'tailscale' ? 'Tailscale' : 'LAN').padEnd(10, ' ')} : ${u.url} (${u.iface})`);
+    }
+    if (tok) {
+      const srcNote = authSt.source === 'env' ? 'env' : (initialAuthState.generated ? 'auto-generated -> data/auth-token' : 'data/auth-token');
+      console.log(`  Auth Token : Enabled (${srcNote}; localhost exempt, LAN QR auto-pairs)`);
+      if (fs.existsSync('/.dockerenv') && authSt.source !== 'env') {
+        console.log(`  Docker Tip : Bridge mode NATs host requests; pass -e DESK_CORE_TOKEN=<secret> or run "docker exec desk-core cat /app/data/auth-token"`);
+      }
+    }
+    if (getSensorToken()) {
+      console.log(`  Sensor Tok : Enabled (X-DeskSensor-Token scoped strictly to POST /api/sensor/report)`);
+    }
+    if (appConfig.pcNode.enabled && appConfig.pcNode.baseUrl) {
+      console.log(`  PC Node    : ${appConfig.pcNode.baseUrl} (WOL MAC: ${appConfig.pcNode.mac || '--'})`);
+    } else {
+      console.log(`  PC Node    : Disabled (L1 autonomous; configure in Web UI if needed)`);
+    }
+    if (urls.length) {
+      try {
+        console.log(`  Scan QR (${primary}):\n`);
+        console.log(qr.toTerminalString(qrTarget, 1));
+      } catch (_) {}
+    }
+    console.log('');
+  }
+
+  function serveStaticPublicFile(res, urlPath) {
+    let decodedPath;
+    try { decodedPath = decodeURIComponent(urlPath); } catch (_) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Bad Request');
+      return;
+    }
+    if (decodedPath.includes('\0')) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Bad Request');
+      return;
+    }
+    const rel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+    const full = path.resolve(PUBLIC_DIR, rel);
+    if (!full.startsWith(PUBLIC_PREFIX) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+      return;
+    }
+    const ext = path.extname(full).toLowerCase();
+    res.writeHead(200, { 'Content-Type': STATIC_MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+    fs.createReadStream(full).pipe(res);
+  }
+
+  return {
+    fetchPublicJsonWithTimeout,
+    fetchPcJsonWithTimeout,
+    refreshWidgets,
+    getCachedWidgets: () => cachedWidgets,
+    createPcSync,
+    startBackgroundLoops,
+    printStartupBanner,
+    serveStaticPublicFile
+  };
+}
+
+module.exports = { createCoreRuntime };

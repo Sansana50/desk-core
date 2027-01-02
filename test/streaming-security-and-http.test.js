@@ -223,8 +223,15 @@ test('Desk Core HTTP Server 集成测试：全路由口令保护与 ESP32 毫米
       headers: { 'Content-Type': 'application/json', 'X-DeskHub-Token': 'core-test-secret' },
       body: JSON.stringify({ esp32: true, voice: true })
     });
+    // 服务端默认禁用 ?token= Query 认证，防止日志/历史泄漏；必须通过请求头认证建立 SSE
+    const queryRejectResp = await fetch(`${base}/api/voice/stream?role=ui&token=core-test-secret`);
+    assert.equal(queryRejectResp.status, 401, 'SSE 查询串 ?token= 必须被服务端拒绝 (401)');
+
     const abortCtrl = new AbortController();
-    const sseResp = await fetch(`${base}/api/voice/stream?role=ui&token=core-test-secret`, { signal: abortCtrl.signal });
+    const sseResp = await fetch(`${base}/api/voice/stream?role=ui`, {
+      headers: { 'X-DeskCore-Token': 'core-test-secret' },
+      signal: abortCtrl.signal
+    });
     assert.equal(sseResp.status, 200);
     const reader = sseResp.body.getReader();
     const decoder = new TextDecoder();
@@ -701,8 +708,11 @@ test('端到端安全闭环：口令轮换立即踢断存量 SSE、旧口令 401
     const req = http.get({
       hostname: '127.0.0.1',
       port,
-      path: `/api/voice/stream?role=${role}&token=${encodeURIComponent(tok)}`,
-      headers: { Host: `127.0.0.1:${port}` }
+      path: `/api/voice/stream?role=${role}`,
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        'X-DeskCore-Token': tok
+      }
     }, (res) => {
       if (res.statusCode !== 200) {
         req.destroy();

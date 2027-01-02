@@ -33,6 +33,7 @@ const SHARED_FILES = [
   'public/style.css',
   'public/highlight-card.css',
   'src/security.js',
+  'src/outbound-fetch.js',
   'src/doctor-kit.js',
   'src/config-schema.js',
   'src/otp.js',
@@ -172,7 +173,7 @@ function runCheck() {
   }
 
   // 2. 始终强制校验 desk-core 的 DOM 契约闭合
-  const coreHtmlIds = verifyDomContract(CORE_ROOT, [...SHARED_FRONTEND_SCRIPTS, 'public/core-addon.js'], CORE_OPTIONAL_CROSS_SHELL_IDS);
+  const coreHtmlIds = verifyDomContract(CORE_ROOT, [...SHARED_FRONTEND_SCRIPTS, 'public/js/core-voice-approval.js', 'public/core-addon.js'], CORE_OPTIONAL_CROSS_SHELL_IDS);
 
   // 3. 若相邻 ../desk-hub 存在，联动校验跨仓零漂移、desk-hub DOM 契约以及跨壳白名单对端存在性
   if (fs.existsSync(HUB_ROOT)) {
@@ -217,7 +218,7 @@ function runSync({ manifestOnly = false } = {}) {
     process.exit(1);
   }
 
-  verifyDomContract(CORE_ROOT, [...SHARED_FRONTEND_SCRIPTS, 'public/core-addon.js'], CORE_OPTIONAL_CROSS_SHELL_IDS);
+  verifyDomContract(CORE_ROOT, [...SHARED_FRONTEND_SCRIPTS, 'public/js/core-voice-approval.js', 'public/core-addon.js'], CORE_OPTIONAL_CROSS_SHELL_IDS);
   const manifest = computeManifest(CORE_ROOT);
   const manifestJson = JSON.stringify(manifest, null, 2) + '\n';
 

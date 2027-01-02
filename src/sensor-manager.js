@@ -175,6 +175,18 @@ function createSensorManager({
     return null;
   }
 
+  const MAX_SENSOR_DEVICES = 32;
+
+  function pruneSensorMap() {
+    const keys = Object.keys(sensorMap);
+    if (keys.length <= MAX_SENSOR_DEVICES) return;
+    keys.sort((a, b) => Number((sensorMap[a] && sensorMap[a].updatedAt) || 0) - Number((sensorMap[b] && sensorMap[b].updatedAt) || 0));
+    const excess = keys.length - MAX_SENSOR_DEVICES;
+    for (let i = 0; i < excess; i++) {
+      delete sensorMap[keys[i]];
+    }
+  }
+
   function reportSensor(payload) {
     const p = payload && typeof payload === 'object' ? payload : {};
     const device = String(p.device || p.id || 'esp32-desk').trim().slice(0, 32) || 'esp32-desk';
@@ -199,6 +211,7 @@ function createSensorManager({
       updatedAt: Date.now()
     };
     sensorMap[device] = entry;
+    pruneSensorMap();
     // 纯旋钮控制事件跳过同步写盘，降低 Flash 写入与按键延迟
     if (!isPureKnobEvent) saveSensors();
     handlePresenceTransition(prevPresence, entry.presence, device);

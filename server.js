@@ -1,19 +1,11 @@
 // =========================================================================
-// Desk Core v2.2.0 — 24 小时独立边缘中枢壳 + PC 无线算力坞 + MCP 物理/浏览器审批总线
-// 轻量纯 Node.js 后端装配外壳（零 npm 第三方依赖，支持 Docker / Termux / Linux / Windows / macOS）
-//
-// 模块分层：
-//   - src/security.js       : 私网/Tailscale 白名单、Fail-Closed 鉴权、真网卡自递归与原子 JSON I/O
-//   - src/outbound-fetch.js : 连接级 DNS IP Pinning（默认禁回环/禁私网，按调用方显式分权）
-//   - src/routes/*.js       : 业务域 HTTP 路由（config / voice / data / action）
-//   - src/notifications.js  : 本地 24h 通知中心、OTP 提取、PC 通知合并与便签持久化
-//   - src/sensor-manager.js : ESP32-S3 毫米波雷达在场联动与 EC11 物理旋钮审批状态机
-//   - src/network-qr.js     : 局域网/Tailscale 地址发现与安全扫码连接页
-//   - src/status-builder.js : 本地天气采样、边缘硬件遥测与 /api/status 统一装配
-//   - src/voice-bus.js      : 单点 MCP 提问状态机、分角色能力令牌与 16 槽 ui-cmd 环形队列
-//   - src/tts-router.js     : Edge + OpenAI 兼容多源容灾 TTS 路由
-//   - src/pc-dock.js / src/pc-wake.js : PC 算力坞心跳代理与两阶段智能开机
-//   - src/ai/*.js           : 多协议模型传输层 (providers)、声纹权限网关 (actions) 与短时记忆 (memory)
+// Desk Core v2.2.0 — 24 小时独立边缘中枢轻量装配外壳 (<520 行，零 npm 第三方依赖)
+// 分层架构：
+//   - src/security.js       : Fail-Closed 鉴权原语（默认拒空口令/拒 Query Token）、LRU 限流、真网卡自递归
+//   - src/outbound-fetch.js : 连接级 DNS IP Pinning（默认禁回环/私网，按调用方显式分权，双仓共享）
+//   - src/core-runtime.js   : 出站装配、PC 数据同步、后台定时循环与启动引导
+//   - src/routes/index.js   : config / voice / data / action 四域路由总装配
+//   - src/{notifications,sensor-manager,network-qr,status-builder,voice-bus,tts-router,pc-dock,pc-wake}.js
 // =========================================================================
 
 'use strict';
@@ -74,10 +66,12 @@ const { createNotificationManager } = require('./src/notifications');
 const { createSensorManager } = require('./src/sensor-manager');
 const { createNetworkQrHelper } = require('./src/network-qr');
 const { createStatusBuilder } = require('./src/status-builder');
+const { createCoreRuntime } = require('./src/core-runtime');
 const { createCoreRouteHandlers } = require('./src/routes');
 
 const CORE_VERSION = '2.2.0';
 const PORT = parseInt(process.env.DESK_CORE_PORT || '8890', 10);
+const BIND_HOST = String(process.env.DESK_CORE_HOST || '0.0.0.0').trim() || '0.0.0.0';
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const PUBLIC_PREFIX = PUBLIC_DIR + path.sep;
 const DATA_DIR = path.resolve(process.env.DESK_CORE_DATA_DIR || path.join(__dirname, 'data'));
@@ -93,11 +87,9 @@ const MI_HEALTH_FILE = path.join(DATA_DIR, 'mi-health.json');
 const AUDIT_LOG_FILE = path.join(DATA_DIR, 'audit-log.jsonl');
 const SENSOR_TOKEN_FILE = path.join(DATA_DIR, 'sensor-token');
 
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
+if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
-// ==================== 鉴权与低权限外设口令 ====================
+// ==================== 鉴权、低权限外设口令与 Fail-Closed 门禁 ====================
 let cachedSensorToken = '';
 let cachedSensorTokenAt = 0;
 function getSensorToken() {
@@ -124,13 +116,12 @@ const authTokenManager = createAuthTokenManager({
   envKeys: ['DESK_CORE_TOKEN', 'DESK_HUB_TOKEN']
 });
 const initialAuthState = authTokenManager.init({ isFreshInstall });
+const getAuthState = () => authTokenManager.resolveState();
+const getAuthToken = () => getAuthState().token;
 
-function getAuthState() {
-  return authTokenManager.resolveState();
-}
-
-function getAuthToken() {
-  return getAuthState().token;
+function isOpenAuthState(authState, expectedTok) {
+  if (!authState || authState.failClosed || expectedTok) return false;
+  return !!(authState.disabled || authState.source === 'legacy-open');
 }
 
 function isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authState) {
@@ -138,98 +129,43 @@ function isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authState
   return isRequestAuthorized(req, parsedUrl, expectedTok, {
     remoteIp,
     allowLoopbackBypass,
+    allowQueryToken: false,
+    allowUnauthenticated: isOpenAuthState(authState, expectedTok),
     failClosed: !!(authState && authState.failClosed)
   });
 }
 
-// 声明式最小公开 API 白名单（其余全部 /api/* 默认拒绝并要求通过统一鉴权守卫）
+// 声明式最小公开 API 白名单（其余全部 /api/* 默认拒绝并过单点鉴权出口）
 const CORE_PUBLIC_API_ROUTES = new Set([
   'GET /api/health',
   'GET /api/network',
   'POST /api/auth/enable'
 ]);
-const MAX_SSE_CLIENTS = 32;
-const MAX_VOICE_SSE_CLIENTS = 6;
-const MAX_VOICE_ASK_QUEUE = 5;
 const ttsRateLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 45 });
 const ttsConcurrencyLimiter = createConcurrencyLimiter(2);
 
 let appConfig = loadConfig(CONFIG_FILE);
 const initialConfigLoadStatus = getLastConfigLoadStatus();
+const isExtEnabled = (key) => normalizeExtensions(appConfig.extensions)[key] !== false;
 
-function isExtEnabled(key) {
-  const exts = normalizeExtensions(appConfig.extensions);
-  return exts[key] !== false;
-}
-
-// ==================== 分权出站 JSON 请求（公网严格禁私网 / PC 联动显式授权局域网） ====================
-async function fetchPublicJsonWithTimeout(url, timeoutMs = 8000, extraHeaders = {}) {
-  const r = await pinnedFetch(url, {
-    method: 'GET',
-    timeoutMs,
-    selfPort: PORT,
-    allowLocalhost: false,
-    allowPrivateLan: false,
-    maxBytes: 2 * 1024 * 1024,
-    headers: { 'User-Agent': 'DeskCore/2.2', ...extraHeaders }
-  });
-  if (!r.ok) {
-    if (typeof r.destroy === 'function') r.destroy();
-    throw new Error('HTTP ' + r.status);
-  }
-  return await r.json();
-}
-
-async function fetchPcJsonWithTimeout(url, timeoutMs = 8000, extraHeaders = {}) {
-  const r = await pinnedFetch(url, {
-    method: 'GET',
-    timeoutMs,
-    selfPort: PORT,
-    allowLocalhost: true,
-    allowPrivateLan: true,
-    maxBytes: 4 * 1024 * 1024,
-    headers: { 'User-Agent': 'DeskCore/2.2', ...extraHeaders }
-  });
-  if (!r.ok) {
-    if (typeof r.destroy === 'function') r.destroy();
-    throw new Error('HTTP ' + r.status);
-  }
-  return await r.json();
-}
-
-// ==================== 自定义 JSON 数据小组件引擎（连接级 DNS Pinning + 默认禁回环） ====================
-const allowWidgetLoopback = process.env.DESK_ALLOW_WEBHOOK_LOOPBACK === '1';
-const widgetFetcher = createWidgetFetcher({
-  selfPort: PORT,
-  allowLocalhost: allowWidgetLoopback,
-  allowPrivateLan: true,
-  fetchFn: (url, opts) => pinnedFetch(url, {
-    ...opts,
-    timeoutMs: 5000,
-    selfPort: PORT,
-    allowLocalhost: allowWidgetLoopback,
-    allowPrivateLan: true,
-    maxBytes: 256 * 1024
-  })
+// ==================== 核心子系统与业务路由装配 ====================
+const runtime = createCoreRuntime({
+  CORE_VERSION,
+  PORT,
+  PUBLIC_DIR,
+  PUBLIC_PREFIX,
+  pinnedFetch,
+  createWidgetFetcher,
+  getAppConfig: () => appConfig,
+  isExtEnabled
 });
-let cachedWidgets = [];
 
-async function refreshWidgets(force = false) {
-  const list = (appConfig.ui && Array.isArray(appConfig.ui.customWidgets)) ? appConfig.ui.customWidgets : [];
-  if (!list.length) {
-    cachedWidgets = [];
-    return [];
-  }
-  cachedWidgets = await widgetFetcher.evaluateWidgets(list, force);
-  return cachedWidgets;
-}
-
-// ==================== 核心业务子系统装配 ====================
 const lifeMemory = createLifeMemoryStore({ filePath: LIFE_MEMORY_FILE, museFeedPath: MUSE_FEED_FILE });
 const miHealth = createMiHealthStore({ filePath: MI_HEALTH_FILE });
 
 let pcDock;
 let pcState;
+let pcSync;
 
 const notifyMgr = createNotificationManager({
   notifyFile: NOTIFY_FILE,
@@ -240,73 +176,28 @@ const notifyMgr = createNotificationManager({
   clearPcNotifications: () => pcDock.proxyPcJson('/api/notifications/clear', 'POST', {})
 });
 
-async function syncMiHealthWithPc() {
-  if (!isExtEnabled('miHealth')) return { ok: false, disabled: true, miHealth: { ...miHealth.getSnapshot(), disabled: true } };
-  if (!pcState.online) return { ok: false, offline: true, miHealth: miHealth.getSnapshot() };
-  const res = await pcDock.proxyPcJson('/api/mi-health/sync', 'POST', {}, 4500);
-  if (res && res.ok) {
-    miHealth.applyPcSnapshot(res);
-    return { ok: true, miHealth: miHealth.getSnapshot() };
-  }
-  return { ok: false, msg: (res && res.msg) || '拉取健康数据失败', miHealth: miHealth.getSnapshot() };
-}
-
-let syncingLifeMemory = false;
-async function syncLifeMemoryWithPc() {
-  if (!isExtEnabled('lifeMemory')) return { ok: false, disabled: true, msg: '共享生活记忆拓展已关闭' };
-  if (syncingLifeMemory || !pcState.online) return { ok: false, offline: !pcState.online };
-  syncingLifeMemory = true;
-  try {
-    await lifeMemory.flushPendingToPc(async (item) => {
-      return await pcDock.proxyPcJson('/api/memory/append', 'POST', { file: item.file, text: item.text }, 3500);
-    });
-    const snap = await pcDock.proxyPcJson('/api/memory', 'GET', null, 3500);
-    if (snap && snap.ok) {
-      lifeMemory.applyPcSnapshot(snap);
-      return { ok: true, summary: lifeMemory.getSummary() };
-    }
-    return { ok: false, msg: (snap && snap.msg) || '拉取共享记忆失败' };
-  } finally {
-    syncingLifeMemory = false;
-  }
-}
-
-async function appendSharedLifeMemo(rawText, file = 'memo.md') {
-  const localRes = lifeMemory.appendMemoLocalAndQueue(rawText, file);
-  if (!localRes.ok) return localRes;
-  if (pcState.online) {
-    const fl = await lifeMemory.flushPendingToPc(async (item) => {
-      return await pcDock.proxyPcJson('/api/memory/append', 'POST', { file: item.file, text: item.text }, 3500);
-    });
-    if (fl.flushed > 0) {
-      syncLifeMemoryWithPc().catch(() => {});
-      return { ok: true, synced: true, msg: '已写入平板记忆并同步到电脑 DeskMemory', reply: `好的，已记入共享记忆并同步给电脑 Muse：${localRes.entry.text}。` };
-    }
-  }
-  return { ok: true, synced: false, msg: '已写入平板本地记忆（电脑开机后自动同步给 Muse）', reply: `好的，已先记在平板记忆里，等电脑上线会自动同步给 Muse：${localRes.entry.text}。` };
-}
-
 pcDock = createPcDockController({
   getPcNodeConfig: () => appConfig.pcNode,
   getAiRouterConfig: () => appConfig.aiRouter,
-  fetchJson: fetchPcJsonWithTimeout,
+  fetchJson: runtime.fetchPcJsonWithTimeout,
   selfPort: PORT,
   onPcNotifications: (items) => {
     notifyMgr.setPcNotifications(items);
     if (isExtEnabled('lifeMemory')) lifeMemory.ingestNotifications(items);
   },
   onPcOnline: () => {
-    if (isExtEnabled('lifeMemory')) syncLifeMemoryWithPc();
-    refreshWidgets(false).catch(() => {});
+    if (isExtEnabled('lifeMemory') && pcSync) pcSync.syncLifeMemoryWithPc();
+    runtime.refreshWidgets(false).catch(() => {});
   },
   onPcMemoryMeta: () => {
-    if (isExtEnabled('lifeMemory')) syncLifeMemoryWithPc();
+    if (isExtEnabled('lifeMemory') && pcSync) pcSync.syncLifeMemoryWithPc();
   },
   onPcStatus: (data) => {
     if (isExtEnabled('miHealth') && data && data.miHealth) miHealth.applyPcSnapshot(data.miHealth);
   }
 });
 pcState = pcDock.state;
+pcSync = runtime.createPcSync({ pcDock, pcState, lifeMemory, miHealth });
 
 const voiceDuck = createVoiceDuckController({
   isEnabled: () => normalizeVoicePrefs(appConfig.voice).autoDuckPcMedia,
@@ -319,9 +210,9 @@ const voiceDuck = createVoiceDuckController({
 
 const auditLog = createAuditLogStore({ filePath: AUDIT_LOG_FILE, maxEntries: 200 });
 const voiceBus = createVoiceBus({
-  maxSseClients: MAX_SSE_CLIENTS,
-  maxVoiceSseClients: MAX_VOICE_SSE_CLIENTS,
-  maxVoiceAskQueue: MAX_VOICE_ASK_QUEUE,
+  maxSseClients: 32,
+  maxVoiceSseClients: 6,
+  maxVoiceAskQueue: 5,
   getComputeRouteInfo: () => pcDock.getComputeRouteInfo(),
   addLocalNotification: (item) => notifyMgr.addLocalNotification(item),
   onVoiceCancelEndDuck: (reason) => voiceDuck.end(reason),
@@ -346,11 +237,7 @@ const reminders = createReminderStore({
   filePath: REMINDERS_FILE,
   onDue: (rem) => {
     const hm = new Date(rem.triggerAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-    notifyMgr.addLocalNotification({
-      source: 'AI · 定时提醒',
-      title: `⏰ 提醒到点 (${hm})`,
-      body: rem.text
-    });
+    notifyMgr.addLocalNotification({ source: 'AI · 定时提醒', title: `⏰ 提醒到点 (${hm})`, body: rem.text });
     if (isExtEnabled('voice')) {
       voiceBus.broadcastReminderSse(rem);
       voiceBus.updateVoiceState({
@@ -382,8 +269,8 @@ const statusBuilder = createStatusBuilder({
   readEdgeMemory,
   mapWmoWeather,
   resolveAutoLocation,
-  fetchPublicJson: fetchPublicJsonWithTimeout,
-  getCachedWidgets: () => cachedWidgets,
+  fetchPublicJson: runtime.fetchPublicJsonWithTimeout,
+  getCachedWidgets: runtime.getCachedWidgets,
   getMergedNotifications: () => notifyMgr.getMergedNotifications(),
   getSensorsSummary: () => sensorMgr.getSensorsSummary(),
   getNetworkUrls: (opts) => netQr.getNetworkUrls(opts),
@@ -401,19 +288,12 @@ let localClipboardCache = '';
 
 function sendJson(res, code, data) {
   const buf = Buffer.from(JSON.stringify(data), 'utf8');
-  res.writeHead(code, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'Content-Length': buf.length
-  });
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': buf.length });
   res.end(buf);
 }
 
-function readBody(req, res, opts) {
-  return readBodyOrReject(req, res, { sendJson, ...opts });
-}
+const readBody = (req, res, opts) => readBodyOrReject(req, res, { sendJson, ...opts });
 
-// ==================== 分域路由模块装配 (src/routes/index.js) ====================
 const ROUTE_HANDLERS = createCoreRouteHandlers({
   PORT,
   CONFIG_FILE,
@@ -458,30 +338,18 @@ const ROUTE_HANDLERS = createCoreRouteHandlers({
   sensorMgr,
   statusBuilder,
   geocodeCity,
-  fetchPublicJsonWithTimeout,
-  syncLifeMemoryWithPc,
-  appendSharedLifeMemo,
-  syncMiHealthWithPc,
-  refreshWidgets,
+  fetchPublicJsonWithTimeout: runtime.fetchPublicJsonWithTimeout,
+  syncLifeMemoryWithPc: pcSync.syncLifeMemoryWithPc,
+  appendSharedLifeMemo: pcSync.appendSharedLifeMemo,
+  syncMiHealthWithPc: pcSync.syncMiHealthWithPc,
+  refreshWidgets: runtime.refreshWidgets,
   getLocalClipboard: () => localClipboardCache,
   setLocalClipboard: (v) => { localClipboardCache = String(v || ''); },
   readBody,
   sendJson
 });
 
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.ico': 'image/x-icon'
-};
-
-// ==================== HTTP 服务器（统一安全边界与分发入口） ====================
+// ==================== HTTP 服务器（统一安全边界与静态分发） ====================
 function createDeskCoreServer() {
   return http.createServer(async (req, res) => {
     try {
@@ -493,9 +361,7 @@ function createDeskCoreServer() {
       }
 
       let parsedUrl;
-      try {
-        parsedUrl = new URL(req.url || '/', 'http://localhost');
-      } catch (_) {
+      try { parsedUrl = new URL(req.url || '/', 'http://localhost'); } catch (_) {
         res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Bad Request');
         return;
@@ -560,9 +426,7 @@ function createDeskCoreServer() {
         }
         const enabled = authTokenManager.enableGeneratedToken({ rotate: wantsRotate });
         if (!enabled.ok) return sendJson(res, 400, { ok: false, msg: enabled.msg });
-        const kickedSseClients = (wantsRotate || (!hasActiveToken && !enabled.alreadyEnabled))
-          ? voiceBus.closeAllSseClients()
-          : 0;
+        const kickedSseClients = (wantsRotate || (!hasActiveToken && !enabled.alreadyEnabled)) ? voiceBus.closeAllSseClients() : 0;
         return sendJson(res, 200, {
           ok: true,
           token: enabled.token,
@@ -570,9 +434,7 @@ function createDeskCoreServer() {
           alreadyEnabled: !!enabled.alreadyEnabled,
           rotated: wantsRotate,
           kickedSseClients,
-          msg: wantsRotate
-            ? '已轮换全局访问口令（局域网设备需重新扫码配对）'
-            : '已生成并启用随机访问口令（本机免填，局域网设备请扫码配对）'
+          msg: wantsRotate ? '已轮换全局访问口令（局域网设备需重新扫码配对）' : '已生成并启用随机访问口令（本机免填，局域网设备请扫码配对）'
         });
       }
 
@@ -584,24 +446,21 @@ function createDeskCoreServer() {
         return;
       }
 
-      // 声明式默认拒绝守卫：除显式白名单 CORE_PUBLIC_API_ROUTES 外，全部 /api/* 统一过单点鉴权出口
+      // 声明式默认拒绝守卫：除显式白名单 CORE_PUBLIC_API_ROUTES 外，全部 /api/* 统一过单点鉴权出口（默认拒 ?token=）
       const routeKey = `${req.method} ${urlPath}`;
       const sensorTok = getSensorToken();
       const isScopedSensorReq = routeKey === 'POST /api/sensor/report' && !!sensorTok
         && isRequestAuthorized(req, parsedUrl, sensorTok, {
           remoteIp,
           allowLoopbackBypass: false,
+          allowQueryToken: false,
+          allowUnauthenticated: false,
           failClosed: false,
           acceptSensorHeader: true
         });
       if (urlPath.startsWith('/api/') && !CORE_PUBLIC_API_ROUTES.has(routeKey)) {
         if (authSt.failClosed) {
-          return sendJson(res, 503, {
-            ok: false,
-            authError: true,
-            failClosed: true,
-            msg: '访问口令文件异常不可读，服务已进入 Fail-Closed 保护模式，请检查 data/auth-token'
-          });
+          return sendJson(res, 503, { ok: false, authError: true, failClosed: true, msg: '访问口令文件异常不可读，服务已进入 Fail-Closed 保护模式，请检查 data/auth-token' });
         }
         if (!isScopedSensorReq && !isReqAuthorizedForCore(req, parsedUrl, remoteIp, expectedTok, authSt)) {
           return sendJson(res, 401, { ok: false, authError: true, msg: '访问口令无效，请配置 DESK_CORE_TOKEN' });
@@ -617,8 +476,7 @@ function createDeskCoreServer() {
       }
 
       if (urlPath === '/api/widgets' && req.method === 'GET') {
-        const force = parsedUrl.searchParams.get('refresh') === '1';
-        const items = await refreshWidgets(force);
+        const items = await runtime.refreshWidgets(parsedUrl.searchParams.get('refresh') === '1');
         return sendJson(res, 200, { ok: true, items });
       }
 
@@ -627,33 +485,7 @@ function createDeskCoreServer() {
         if (await handleRoute(routeCtx)) return;
       }
 
-      // 静态文件服务（防畸形编码崩溃与同前缀兄弟目录穿越）
-      let decodedPath;
-      try {
-        decodedPath = decodeURIComponent(urlPath);
-      } catch (_) {
-        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Bad Request');
-        return;
-      }
-      if (decodedPath.includes('\0')) {
-        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Bad Request');
-        return;
-      }
-      const rel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
-      const full = path.resolve(PUBLIC_DIR, rel);
-      if (!full.startsWith(PUBLIC_PREFIX) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
-        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Not Found');
-        return;
-      }
-      const ext = path.extname(full).toLowerCase();
-      res.writeHead(200, {
-        'Content-Type': MIME[ext] || 'application/octet-stream',
-        'Cache-Control': 'no-store'
-      });
-      fs.createReadStream(full).pipe(res);
+      runtime.serveStaticPublicFile(res, urlPath);
     } catch (err) {
       console.error('[DeskCore] Unhandled request error:', err && err.message);
       if (!res.headersSent) sendJson(res, 500, { ok: false, msg: '中枢内部请求处理错误' });
@@ -663,31 +495,12 @@ function createDeskCoreServer() {
 }
 
 const server = createDeskCoreServer();
-const backgroundTimers = [];
-
-function startBackgroundLoops() {
-  statusBuilder.sampleEdgeTelemetry();
-  backgroundTimers.push(setInterval(() => statusBuilder.sampleEdgeTelemetry(), 5000));
-  backgroundTimers.push(setInterval(() => reminders.checkDue(), 1000));
-  refreshWidgets(false).catch(() => {});
-  backgroundTimers.push(setInterval(() => { refreshWidgets(false).catch(() => {}); }, 30000));
-  statusBuilder.sampleWeather(false).then(ok => {
-    if (!ok) {
-      const t = setTimeout(() => statusBuilder.sampleWeather(false), 15000);
-      if (typeof t.unref === 'function') t.unref();
-    }
-  });
-  backgroundTimers.push(setInterval(() => statusBuilder.sampleWeather(false), 15 * 60 * 1000));
-  for (const t of backgroundTimers) {
-    if (typeof t.unref === 'function') t.unref();
-  }
-  pcDock.pollPcNodeOnce().then(() => pcDock.schedulePcPoll());
-}
+let backgroundTimers = [];
 
 function gracefulShutdown(sig) {
   console.log(`[DeskCore] Received ${sig}, shutting down gracefully...`);
   for (const t of backgroundTimers) clearInterval(t);
-  backgroundTimers.length = 0;
+  backgroundTimers = [];
   voiceBus.closeAllSseClients();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2500).unref();
@@ -696,44 +509,9 @@ function gracefulShutdown(sig) {
 if (require.main === module) {
   process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
   process.once('SIGINT', () => gracefulShutdown('SIGINT'));
-  startBackgroundLoops();
-  server.listen(PORT, '0.0.0.0', () => {
-    const authSt = authTokenManager.resolveState();
-    const tok = authSt.token;
-    const urls = netQr.getNetworkUrls({ embedToken: tok });
-    const primary = urls[0] ? urls[0].url : `http://127.0.0.1:${PORT}/`;
-    const qrTarget = tok ? buildPairingUrl(primary, tok) : primary;
-    console.log('');
-    console.log(`  ╔══════════════════════════════════════════════════════════╗`);
-    console.log(`  ║  Desk Core v${CORE_VERSION} · Standalone Edge Hub + PC Compute Dock  ║`);
-    console.log(`  ╚══════════════════════════════════════════════════════════╝`);
-    console.log(`  Local Edge : http://127.0.0.1:${PORT}/`);
-    console.log(`  QR Connect : http://127.0.0.1:${PORT}/qr`);
-    for (const u of urls) {
-      console.log(`  ${(u.type === 'tailscale' ? 'Tailscale' : 'LAN').padEnd(10, ' ')} : ${u.url} (${u.iface})`);
-    }
-    if (tok) {
-      const srcNote = authSt.source === 'env' ? 'env' : (initialAuthState.generated ? 'auto-generated -> data/auth-token' : 'data/auth-token');
-      console.log(`  Auth Token : Enabled (${srcNote}; localhost exempt, LAN QR auto-pairs)`);
-      if (fs.existsSync('/.dockerenv') && authSt.source !== 'env') {
-        console.log(`  Docker Tip : Bridge mode NATs host requests; pass -e DESK_CORE_TOKEN=<secret> or run "docker exec desk-core cat /app/data/auth-token"`);
-      }
-    }
-    if (getSensorToken()) {
-      console.log(`  Sensor Tok : Enabled (scoped strictly to POST /api/sensor/report)`);
-    }
-    if (appConfig.pcNode.enabled && appConfig.pcNode.baseUrl) {
-      console.log(`  PC Node    : ${appConfig.pcNode.baseUrl} (WOL MAC: ${appConfig.pcNode.mac || '--'})`);
-    } else {
-      console.log(`  PC Node    : Disabled (L1 autonomous; configure in Web UI if needed)`);
-    }
-    if (urls.length) {
-      try {
-        console.log(`  Scan QR (${primary}):\n`);
-        console.log(qr.toTerminalString(qrTarget, 1));
-      } catch (_) {}
-    }
-    console.log('');
+  backgroundTimers = runtime.startBackgroundLoops({ statusBuilder, reminders, pcDock });
+  server.listen(PORT, BIND_HOST, () => {
+    runtime.printStartupBanner({ authTokenManager, initialAuthState, getSensorToken, netQr, buildPairingUrl, qr });
   });
 }
 

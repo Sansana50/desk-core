@@ -126,7 +126,7 @@ async function testAiConnection(aiCfg) {
       res = await callOpenCodeGo(promptObj, aiCfg, null);
     } else if (provider === 'cloud' || provider === 'cloud-only') {
       if (!aiCfg.cloudApiBase || !aiCfg.cloudApiKey) throw new Error('请先填写云端 Base URL 与 API Key');
-      res = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'));
+      res = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'), {}, {}, null, { allowLocalhost: true, allowPrivateLan: true });
     } else {
       res = await callOpenCodeCli(promptObj, aiCfg);
     }
@@ -249,7 +249,7 @@ async function handleVoiceCommand(rawText, ctx) {
   if (aiCfg.preferPcCompute !== false && pcInfo.pcOnline && pcInfo.pcAiServiceOnline && pcInfo.computeUrl && aiCfg.pcAiModel) {
     try {
       const base = pcInfo.computeUrl.replace(/\/+$/, '') + '/v1';
-      aiRes = await callOpenAiCompat(promptObj, base, '', aiCfg.pcAiModel, 'pc-gpu:' + aiCfg.pcAiModel, {}, {}, onSentenceReady);
+      aiRes = await callOpenAiCompat(promptObj, base, '', aiCfg.pcAiModel, 'pc-gpu:' + aiCfg.pcAiModel, {}, {}, onSentenceReady, { allowLocalhost: true, allowPrivateLan: true });
     } catch (e) {
       errors.push('PC-GPU: ' + e.message);
     }
@@ -262,7 +262,7 @@ async function handleVoiceCommand(rawText, ctx) {
     try { aiRes = await callOpenCodeGo(promptObj, aiCfg, onSentenceReady); } catch (e) { errors.push('OpenCode-Go: ' + e.message); }
   }
   if (!aiRes && (aiCfg.provider === 'cloud' || aiCfg.provider === 'cloud-only') && hasCloudKey) {
-    try { aiRes = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'), {}, {}, onSentenceReady); } catch (e) { errors.push('Cloud: ' + e.message); }
+    try { aiRes = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'), {}, {}, onSentenceReady, { allowLocalhost: true, allowPrivateLan: true }); } catch (e) { errors.push('Cloud: ' + e.message); }
   }
   if (!aiRes && aiCfg.provider !== 'cloud-only' && aiCfg.provider !== 'opencode-go' && hasGoKey) {
     try { aiRes = await callOpenCodeGo(promptObj, aiCfg, onSentenceReady); } catch (e) { errors.push('OpenCode-Go: ' + e.message); }
@@ -271,7 +271,7 @@ async function handleVoiceCommand(rawText, ctx) {
     try { aiRes = await callOpenCodeCli(promptObj, aiCfg); } catch (e) { errors.push('OpenCode: ' + e.message); }
   }
   if (!aiRes && aiCfg.provider !== 'cloud' && aiCfg.provider !== 'cloud-only' && hasCloudKey) {
-    try { aiRes = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'), {}, {}, onSentenceReady); } catch (e) { errors.push('Cloud: ' + e.message); }
+    try { aiRes = await callOpenAiCompat(promptObj, aiCfg.cloudApiBase, aiCfg.cloudApiKey, aiCfg.cloudModel, 'cloud:' + (aiCfg.cloudModel || 'api'), {}, {}, onSentenceReady, { allowLocalhost: true, allowPrivateLan: true }); } catch (e) { errors.push('Cloud: ' + e.message); }
   }
 
   if (!aiRes) {

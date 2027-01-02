@@ -45,7 +45,7 @@ npm start
 
 ## 3. 双仓共享文件同步规范（`desk-core` → `desk-hub`）
 
-`desk-core` 是 14 个共享模块（`public/js/*.js`、`public/app.js`、`public/style.css`、`src/security.js` 等）的唯一真相源：
+`desk-core` 是 15 个共享模块（`public/js/*.js`、`public/app.js`、`public/style.css`、`src/security.js`、`src/outbound-fetch.js` 等）的唯一真相源：
 - 修改任何共享文件时，请**只在 `desk-core` 修改**；
 - 若本地同级目录存在 `../desk-hub`，运行 `npm run sync-ui` 一键同步并更新双仓 `shared-ui.manifest.json`；
 - 若仅单独克隆了 `desk-core`，运行 `node scripts/sync-shared-ui.js --manifest` 刷新本仓清单；

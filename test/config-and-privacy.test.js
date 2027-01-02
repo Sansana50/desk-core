@@ -35,13 +35,15 @@ test('isAllowedIP 仅放行本机、私网和 Tailscale 网段', () => {
   assert.equal(isAllowedIP(''), false);
 });
 
-test('isRequestAuthorized 支持 Header Bearer 与 Query Token 校验', () => {
+test('isRequestAuthorized 严格 Fail-Closed 原语：支持 Header Bearer、默认拒绝空口令与 ?token=', () => {
   const urlWithTok = new URL('http://localhost/api/config?token=my-secret');
   const urlPlain = new URL('http://localhost/api/config');
-  assert.equal(isRequestAuthorized({ headers: {} }, urlPlain, ''), true);
+  assert.equal(isRequestAuthorized({ headers: {} }, urlPlain, ''), false);
+  assert.equal(isRequestAuthorized({ headers: {} }, urlPlain, '', { allowUnauthenticated: true }), true);
   assert.equal(isRequestAuthorized({ headers: { authorization: 'Bearer my-secret' } }, urlPlain, 'my-secret'), true);
   assert.equal(isRequestAuthorized({ headers: { 'x-deskhub-token': 'my-secret' } }, urlPlain, 'my-secret'), true);
-  assert.equal(isRequestAuthorized({ headers: {} }, urlWithTok, 'my-secret'), true);
+  assert.equal(isRequestAuthorized({ headers: {} }, urlWithTok, 'my-secret'), false);
+  assert.equal(isRequestAuthorized({ headers: {} }, urlWithTok, 'my-secret', { allowQueryToken: true }), true);
   assert.equal(isRequestAuthorized({ headers: {} }, urlPlain, 'my-secret'), false);
   assert.equal(buildPairingUrl('http://192.168.1.20:8890/', 'tok#1'), 'http://192.168.1.20:8890/#token=tok%231');
 });

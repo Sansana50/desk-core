@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.1.0-0ea5e9?style=flat-square" alt="Version v2.1.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.2.0-0ea5e9?style=flat-square" alt="Version v2.2.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
-  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v2.1.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v2.2.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D20-10b981?style=flat-square" alt="Node.js >= 20" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
@@ -202,7 +202,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 ## 安全与隐私边界
 
 - **局域网白名单**：服务端仅放行回环地址、RFC1918 私有局域网与 Tailscale（`100.64.0.0/10`），请勿暴露到公网。
-- **访问口令、最小权限隔离与默认拒绝策略**：全新安装时自动生成 24 位随机口令并持久化至 `data/auth-token`（`0600`），存量老配置升级不静默断连，可在设置页点击「🔑 一键启用」或通过环境变量 `DESK_CORE_TOKEN` 指定（显式设为 `off` 可关闭，Docker 桥接模式严禁关闭）。除 `/api/health`、`/api/network` 与 `/api/auth/enable` 外，**全部 `/api/*` 读写接口均受单点默认拒绝守卫保护**（并由静态测试审计覆盖率）；若口令文件异常不可读或被误删，服务沿用内存缓存或自动进入 Fail-Closed 熔断。ESP32 / ESPHome 外设固件与文档默认采用低权限 `DESK_SENSOR_TOKEN` / `data/sensor-token` + `X-DeskSensor-Token`（仅放行 `POST /api/sensor/report`，与状态读取及审批完全隔离）。前端所有请求与 SSE 长连接（`public/js/sse-client.js`）均通过 HTTP Header 鉴权，零 `?token=` 查询串泄露；扫码配对使用 `#token=` 并立即清洗地址栏。本机回环默认免填并带有防跨站盲打与反代理头守卫，全部出站请求经 `src/outbound-fetch.js` 连接级 DNS IP Pinning 与真网卡自递归拦截。
+- **访问口令、最小权限隔离与默认拒绝策略**：全新安装时自动生成 24 位随机口令并持久化至 `data/auth-token`（`0600`），存量老配置升级不静默断连，可在设置页点击「🔑 一键启用」或通过环境变量 `DESK_CORE_TOKEN` 指定（显式设为 `off` 可关闭，Docker 桥接模式严禁关闭）。除 `/api/health`、`/api/network` 与 `/api/auth/enable` 外，**全部 `/api/*` 读写接口均受单点默认拒绝守卫保护**（鉴权原语严格 Fail-Closed、服务端默认拒绝 `?token=` 查询串，并由静态测试审计覆盖率）；若口令文件异常不可读或被误删，服务沿用内存缓存或自动进入 Fail-Closed 熔断。ESP32 / ESPHome 外设固件与文档默认采用低权限 `DESK_SENSOR_TOKEN` / `data/sensor-token` + `X-DeskSensor-Token`（仅放行 `POST /api/sensor/report`，**注意：传感器链路为局域网明文 HTTP，仅限受信任/隔离家庭内网 Wi-Fi，严禁跨公网暴露**）。前端所有请求与 SSE 长连接（`public/js/sse-client.js`）均通过 HTTP Header 鉴权，零 `?token=` 查询串泄露；扫码配对使用 `#token=` 并立即清洗地址栏。全部出站请求经 `src/outbound-fetch.js` 连接级 DNS IP Pinning（默认禁回环/私网，按调用方显式分权）与真网卡自递归拦截；Android 构建输入（AAR 与全部 6 个 Sherpa-ONNX 模型）均在 `android-voice/third-party-digests.sha256` 锁定 SHA-256 摘要。
 - **声纹存储与安全边界**：
   - 所有声纹特征档案（`voiceprints.json`）仅保存在平板本机应用私有目录，绝不上传云端；运行配置、API Key、缓存天气与 `public/local-theme.css` 均已加入 `.gitignore`。
   - **重要说明**：CAM++ 声纹识别用于区分家庭成员、过滤外放音频与防止旁人误触发，**不具备防录音回放或防语音合成攻击的密码学安全能力**。请将其视为便利层，而非替代网络口令或设备信任的硬安全凭证。

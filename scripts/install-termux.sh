@@ -39,6 +39,11 @@ else
   command -v node >/dev/null 2>&1 || { echo "[ERROR] 请先安装 Node.js >= 20"; exit 1; }
   command -v git >/dev/null 2>&1 || { echo "[ERROR] 请先安装 git"; exit 1; }
 fi
+NODE_MAJOR=$(node -p "parseInt(process.versions.node.split('.')[0], 10)" 2>/dev/null || echo 0)
+if [ "$NODE_MAJOR" -lt 20 ]; then
+  echo "[ERROR] 需要 Node.js >= 20，当前版本: $(node -v 2>/dev/null || echo unknown)"
+  exit 1
+fi
 
 # 2. 拉取或平滑升级仓库
 if [ -d "$APP_DIR/.git" ]; then
@@ -61,13 +66,18 @@ if [ -d "$HOME/.termux" ] || command -v pkg >/dev/null 2>&1; then
   chmod 755 "$BOOT_DIR/start-desk-core.sh"
 fi
 
-# 4. 启动或热重启 Desk Core 24h 中枢
+# 4. 启动或热重启 Desk Core 24h 中枢（幂等停旧启新，避免 EADDRINUSE）
 echo "[4/5] 启动 Desk Core 后台中枢 ..."
 if command -v pkg >/dev/null 2>&1 && [ -x "$APP_DIR/start-termux.sh" ]; then
   sh "$APP_DIR/start-termux.sh"
 else
   mkdir -p "$APP_DIR/data"
+  if [ -f "$APP_DIR/stop-termux.sh" ]; then
+    sh "$APP_DIR/stop-termux.sh" >/dev/null 2>&1 || true
+    sleep 1
+  fi
   nohup node "$APP_DIR/server.js" > "$APP_DIR/data/core.log" 2>&1 < /dev/null &
+  echo $! > "$APP_DIR/data/desk-core.pid"
   echo "Desk Core started (PID=$!) -> http://127.0.0.1:8890/"
 fi
 

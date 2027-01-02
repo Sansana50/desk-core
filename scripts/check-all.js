@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // =========================================================================
-// Desk Core · 全仓自动枚举语法检查、共享清单校验与敏感文件防跟踪门禁 (scripts/check-all.js)
-// 零第三方依赖：新增任意 .js 模块自动纳入语法检查，杜绝手工列表遗漏；
-// 同时校验 git ls-files 零敏感密钥/运行态文件入库，并执行 sync-shared-ui --check。
+// Desk Core · 全仓自动枚举语法检查、共享清单校验与严格敏感文件防跟踪门禁 (scripts/check-all.js)
+// 零第三方依赖：新增任意 .js 模块自动纳入语法检查；CI / CHECK_ALL_STRICT=1 模式下严格 Fail-Closed。
 // =========================================================================
 
 'use strict';
@@ -13,6 +12,7 @@ const { execFileSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'data', 'android-voice', 'build', 'dist']);
+const IS_STRICT = process.env.CI === 'true' || process.env.CHECK_ALL_STRICT === '1';
 
 const FORBIDDEN_TRACKED_PATTERNS = [
   /^data\//i,
@@ -32,32 +32,57 @@ function collectJsFiles(dir, out = []) {
   for (const ent of entries) {
     if (SKIP_DIRS.has(ent.name)) continue;
     const full = path.join(dir, ent.name);
-    if (ent.isDirectory()) {
-      collectJsFiles(full, out);
-    } else if (ent.isFile() && ent.name.endsWith('.js')) {
-      out.push(full);
-    }
+    if (ent.isDirectory()) collectJsFiles(full, out);
+    else if (ent.isFile() && ent.name.endsWith('.js')) out.push(full);
   }
   return out;
 }
 
 function checkAllJsSyntax() {
   const files = collectJsFiles(ROOT).sort();
-  if (!files.length) {
-    throw new Error('No .js files discovered for syntax check');
-  }
+  if (!files.length) throw new Error('No .js files discovered for syntax check');
   for (const file of files) {
     execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
   }
   console.log(`[check-all] Syntax OK: verified ${files.length} JavaScript files automatically.`);
 }
 
+function checkIgnoreHygiene() {
+  const giPath = path.join(ROOT, '.gitignore');
+  if (fs.existsSync(giPath)) {
+    const gi = fs.readFileSync(giPath, 'utf8');
+    for (const reqPat of ['data/', 'keystore.properties']) {
+      if (!gi.includes(reqPat)) {
+        throw new Error(`.gitignore 缺少必要防泄漏规则: ${reqPat}`);
+      }
+    }
+  }
+  const diPath = path.join(ROOT, '.dockerignore');
+  if (fs.existsSync(diPath)) {
+    const di = fs.readFileSync(diPath, 'utf8');
+    for (const reqPat of ['data', '*.jks', '*.keystore', '*.local.txt']) {
+      if (!di.includes(reqPat)) {
+        throw new Error(`.dockerignore 缺少必要防泄漏规则: ${reqPat}`);
+      }
+    }
+  }
+}
+
 function checkNoTrackedSecrets() {
-  if (!fs.existsSync(path.join(ROOT, '.git'))) return;
+  const hasGitDir = fs.existsSync(path.join(ROOT, '.git'));
+  if (!hasGitDir) {
+    if (IS_STRICT) {
+      throw new Error('Strict mode (CI/CHECK_ALL_STRICT) requires .git metadata to verify zero tracked secrets');
+    }
+    return;
+  }
   let tracked = '';
   try {
     tracked = execFileSync('git', ['ls-files'], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  } catch (_) {
+  } catch (err) {
+    if (IS_STRICT) {
+      throw new Error(`git ls-files failed in strict mode: ${(err && err.message) || err}`);
+    }
     return;
   }
   const violations = [];
@@ -86,6 +111,7 @@ function checkSharedUi() {
 
 try {
   checkAllJsSyntax();
+  checkIgnoreHygiene();
   checkNoTrackedSecrets();
   checkSharedUi();
 } catch (err) {

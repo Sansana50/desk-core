@@ -283,7 +283,25 @@ function buildOpenCodeHeaders() {
   };
 }
 
-async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}, extraBody = {}, onSentenceReady = null) {
+function resolveNetPolicy(netOpts) {
+  const o = netOpts && typeof netOpts === 'object' ? netOpts : {};
+  return {
+    selfPort: Number(o.selfPort) > 0 ? Number(o.selfPort) : (parseInt(process.env.DESK_CORE_PORT || '8890', 10) || 8890),
+    allowLocalhost: o.allowLocalhost === true,
+    allowPrivateLan: o.allowPrivateLan === true
+  };
+}
+
+function isTrustedOpenCodeCatalogUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    return u.protocol === 'https:' && (u.hostname === 'opencode.ai' || u.hostname.endsWith('.opencode.ai'));
+  } catch (_) {
+    return false;
+  }
+}
+
+async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}, extraBody = {}, onSentenceReady = null, netOpts = {}) {
   const endpoint = baseUrl.replace(/\/+$/, '') + (/\/chat\/completions$/i.test(baseUrl) ? '' : '/chat/completions');
   const wantStream = typeof onSentenceReady === 'function';
   const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/2.2', ...extraHeaders };
@@ -308,13 +326,11 @@ async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, ext
     reqBody.temperature = 0.6;
   }
 
-  const selfPort = parseInt(process.env.DESK_CORE_PORT || '8890', 10) || 8890;
+  const netPolicy = resolveNetPolicy(netOpts);
   const r = await pinnedFetch(endpoint, {
     method: 'POST',
     timeoutMs: 25000,
-    selfPort,
-    allowLocalhost: true,
-    allowPrivateLan: true,
+    ...netPolicy,
     maxBytes: 2 * 1024 * 1024,
     headers,
     body: JSON.stringify(reqBody)
@@ -345,7 +361,7 @@ async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, ext
   return { text: finalTxt, route: routeTag };
 }
 
-async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}, onSentenceReady = null) {
+async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}, onSentenceReady = null, netOpts = {}) {
   const endpoint = baseUrl.replace(/\/+$/, '') + (/\/messages$/i.test(baseUrl) ? '' : '/messages');
   const wantStream = typeof onSentenceReady === 'function';
   const headers = {
@@ -363,13 +379,11 @@ async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag
     ? promptObj.history.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }))
     : [];
 
-  const selfPort = parseInt(process.env.DESK_CORE_PORT || '8890', 10) || 8890;
+  const netPolicy = resolveNetPolicy(netOpts);
   const r = await pinnedFetch(endpoint, {
     method: 'POST',
     timeoutMs: 25000,
-    selfPort,
-    allowLocalhost: true,
-    allowPrivateLan: true,
+    ...netPolicy,
     maxBytes: 2 * 1024 * 1024,
     headers,
     body: JSON.stringify({
@@ -407,7 +421,7 @@ async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag
   return { text, route: routeTag };
 }
 
-async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}, onSentenceReady = null) {
+async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, extraHeaders = {}, onSentenceReady = null, netOpts = {}) {
   const endpoint = baseUrl.replace(/\/+$/, '') + (/\/responses$/i.test(baseUrl) ? '' : '/responses');
   const wantStream = typeof onSentenceReady === 'function';
   const headers = { 'Content-Type': 'application/json', 'User-Agent': 'DeskCore/2.2', ...extraHeaders };
@@ -418,13 +432,11 @@ async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, 
     ? [...histMsgs.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })), { role: 'user', content: promptObj.user }]
     : promptObj.user;
 
-  const selfPort = parseInt(process.env.DESK_CORE_PORT || '8890', 10) || 8890;
+  const netPolicy = resolveNetPolicy(netOpts);
   const r = await pinnedFetch(endpoint, {
     method: 'POST',
     timeoutMs: 25000,
-    selfPort,
-    allowLocalhost: true,
-    allowPrivateLan: true,
+    ...netPolicy,
     maxBytes: 2 * 1024 * 1024,
     headers,
     body: JSON.stringify({
@@ -481,17 +493,23 @@ async function callOpenCodeGo(promptObj, aiCfg, onSentenceReady = null) {
   const catalog = await fetchOpenCodeGoModels(false, apiKey);
   const meta = (catalog.models || []).find(m => m.id === model);
   const proto = meta ? meta.recommendedApi : (/^(claude|qwen)/i.test(model) ? 'messages' : (/^(gpt|grok|muse|subq)/i.test(model) ? 'responses' : 'chat-completions'));
-  const baseUrl = customBase || (meta && meta.baseUrl) || (proto === 'messages' ? OPENCODE_GO_DEFAULT_ANTHROPIC_BASE : OPENCODE_GO_DEFAULT_OPENAI_BASE);
+  const defaultBase = proto === 'messages' ? OPENCODE_GO_DEFAULT_ANTHROPIC_BASE : OPENCODE_GO_DEFAULT_OPENAI_BASE;
+  // 远端目录返回的 meta.baseUrl 仅在命中官方 https://opencode.ai 域白名单时采纳，且严禁私网/回环
+  const catalogBase = (meta && meta.baseUrl && isTrustedOpenCodeCatalogUrl(meta.baseUrl)) ? meta.baseUrl : defaultBase;
+  const baseUrl = customBase || catalogBase;
+  const netOpts = customBase
+    ? { allowLocalhost: true, allowPrivateLan: true }
+    : { allowLocalhost: false, allowPrivateLan: false };
   const routeTag = 'opencode-go:' + model;
   const ocHeaders = buildOpenCodeHeaders();
 
   if (proto === 'messages') {
-    return await callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag, ocHeaders, onSentenceReady);
+    return await callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag, ocHeaders, onSentenceReady, netOpts);
   }
   if (proto === 'responses') {
-    return await callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, ocHeaders, onSentenceReady);
+    return await callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, ocHeaders, onSentenceReady, netOpts);
   }
-  return await callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, ocHeaders, {}, onSentenceReady);
+  return await callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, ocHeaders, {}, onSentenceReady, netOpts);
 }
 
 module.exports = {

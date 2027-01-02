@@ -288,7 +288,7 @@ void sendReportBlocking(const SensorReportMsg &msg) {
       Serial.printf("[DeskSensor] POST %d OK -> %s\n", code, json);
     } else if (code == 401 || code == 403) {
       setBoardLed(40, 0, 0);
-      Serial.printf("[DeskSensor][AUTH] HTTP %d rejected: check DESK_CORE_TOKEN\n", code);
+      Serial.printf("[DeskSensor][AUTH] HTTP %d rejected: check DESK_SENSOR_TOKEN\n", code);
     } else if (code == 503) {
       Serial.println("[DeskSensor][EXT] HTTP 503: ESP32 extension disabled on Desk Core");
     } else {
