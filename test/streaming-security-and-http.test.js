@@ -651,9 +651,17 @@ test('readJsonBody 提前断连 (aborted/close) 与读取超时兜底，不留�
   const { readJsonBody } = require('../src/security');
 
   // 1. 慢速挂起请求必须按 timeoutMs 返回 __timeout 并清理监听器
+  // （纯内存 EventEmitter 无真实 socket 句柄，readJsonBodyResult 内部 timer 会 unref()，
+  //   在 Node 20/22 下需挂一个短命保活定时器避免 event loop 提前结束测试）
   const slowReq = new EventEmitter();
   const t0 = Date.now();
-  const timedOut = await readJsonBody(slowReq, 4096, 60);
+  const keepAlive = setTimeout(() => {}, 500);
+  let timedOut;
+  try {
+    timedOut = await readJsonBody(slowReq, 4096, 60);
+  } finally {
+    clearTimeout(keepAlive);
+  }
   assert.equal(timedOut.__timeout, true);
   assert.ok(Date.now() - t0 < 500);
   assert.equal(slowReq.listenerCount('data'), 0, '超时后必须清理 data 监听器');
