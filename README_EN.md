@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.0.1-0ea5e9?style=flat-square" alt="Version v2.0.1" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.1.0-0ea5e9?style=flat-square" alt="Version v2.1.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
-  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v2.0.1%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v2.1.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D20-10b981?style=flat-square" alt="Node.js >= 20" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
@@ -197,7 +197,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 
 1. **Interoperability over duplication**: Allow `Desk Voice` to act as a standalone voice endpoint (Webhook / MQTT) usable alongside dashboards such as `PhoneBox` or Home Assistant.
 2. **Lower Android install friction**: Consolidate the web shell and lightweight edge runtime into a single APK to reduce reliance on Termux.
-3. **Modular route layout & per-device approval sessions**: Split `server.js` into domain route modules and explore per-device session tokens beyond shared LAN tokens.
+3. **Per-device approval sessions**: Build on `DESK_CORE_TOKEN` + `DESK_SENSOR_TOKEN` scoping with short-lived per-device session tokens for multi-device households.
 
 ---
 

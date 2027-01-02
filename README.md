@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.0.1-0ea5e9?style=flat-square" alt="Version v2.0.1" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.1.0-0ea5e9?style=flat-square" alt="Version v2.1.0" /></a>
   <a href="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml"><img src="https://github.com/Sansana50/desk-core/actions/workflows/ci.yml/badge.svg" alt="Desk Core CI" /></a>
-  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v2.0.1%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
+  <a href="https://github.com/Sansana50/desk-core/actions/workflows/android-apk.yml"><img src="https://img.shields.io/badge/Android-Desk%20Voice%20v2.1.0%20APK-6366f1?style=flat-square" alt="Android Desk Voice" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D20-10b981?style=flat-square" alt="Node.js >= 20" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License MIT" /></a>
 </p>
@@ -213,7 +213,7 @@ adb install -r .\app\build\outputs\apk\release\app-release.apk
 
 1. **开放兼容而非重造轮子**：推动 `Desk Voice` 语音伴侣支持作为独立外部语音节点（Webhook / MQTT），便于与 `PhoneBox`、Home Assistant 等现有桌面面板配合使用。
 2. **降低安卓端部署门槛**：探索将前端 WebView 与轻量边缘自治收拢进单 APK，逐步摆脱对 Termux 的重度依赖。
-3. **精细化路由模块化与多设备独立会话**：将 `server.js` 按业务域进一步拆分为独立路由子模块，并在共享口令基础上探索按设备签发的独立审批会话令牌。
+3. **多设备独立审批会话**：在现有 `DESK_CORE_TOKEN` / `DESK_SENSOR_TOKEN` 隔离基础上，探索按设备签发短生命周期审批会话令牌。
 
 ---
 

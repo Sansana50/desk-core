@@ -4,6 +4,21 @@
 
 ---
 
+## [2.1.0] - 2027-01-03
+
+### 架构拆层与连接级 DNS IP Pinning 纵深防御
+- **连接级 DNS IP Pinning 安全出站引擎 (`src/outbound-fetch.js`)**：
+  - 零 npm 第三方依赖（纯 Node.js 原生 `http`/`https`/`dns`/`net`），统一接管 OpenAI TTS（`src/tts-router.js`）、云端/本地 AI 调用（`assistant.js`）、自定义 Webhook 宏（`src/routes/action-routes.js`）与 JSON 数据小组件（`src/widgets.js`）；
+  - 全量校验 DNS 解析返回的全部 A/AAAA 记录且**解析异常严格 Fail-Closed**，随后通过自定义 `lookup` 回调将实际 TCP/TLS 建连固定到已校验通过的 `{ address, family }`（保留原始 `Host` 与 HTTPS TLS SNI），彻底消除 DNS Rebinding TOCTOU 窗口；同步阻断一切 3xx 跳转并强制流式字节上限。
+- **`server.js` 分域路由模块化拆分（2,507 行 → ~1,380 行轻量外壳 + 4 个高内聚路由模块）**：
+  - 拆分为 `src/routes/config-routes.js`（内置单点 `guardBaseUrlSecretChange` 统一封死 `pcNode`/`aiRouter`/`tts`/`/api/ai/test` 的两段式改址窃密）、`src/routes/voice-routes.js`、`src/routes/data-routes.js`、`src/routes/action-routes.js`；
+  - 全部新增路由与出站模块纳入 `npm run check` 语法门禁。
+- **运维可观测与持久外设隔离**：
+  - `DESK_SENSOR_TOKEN` 支持 `data/sensor-token` 持久化文件与环境变量双来源；
+  - `/api/health` 新增 `configCorrupt` 与 `sensorTokenEnabled` 状态字段，`scripts/doctor.js` 在检测到配置损坏备份时主动告警提示。
+
+---
+
 ## [2.0.1] - 2027-01-03
 
 ### 终审精细封口：配置防窃取一致性、DNS 解析层 SSRF、外设最小权限与冷启动零堵点

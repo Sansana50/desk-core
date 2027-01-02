@@ -98,9 +98,17 @@ async function runDoctorDiagnostics({
     startHint: '在 desk-core 目录运行 "npm start"（旧安卓平板 Termux 运行 "sh start-termux.sh"）',
     httpProbe,
     formatLiveDetail: (live, h) =>
-      `在线 v${live.version} (${live.latencyMs}ms) · 模式: ${h.mode || 'unknown'} · PC联动: ${h.pcOnline ? '在线' : '离线'} · 语音伴侣: ${Number(h.voiceClients || 0)} 个${live.failClosed ? ' · Fail-Closed 熔断' : ''}`
+      `在线 v${live.version} (${live.latencyMs}ms) · 模式: ${h.mode || 'unknown'} · PC联动: ${h.pcOnline ? '在线' : '离线'} · 语音伴侣: ${Number(h.voiceClients || 0)} 个${live.failClosed ? ' · Fail-Closed 熔断' : ''}${h.configCorrupt ? ' · 配置文件曾损坏已备份' : ''}`
   });
   checks.push(...localProbe.checks);
+  if (localProbe.live && localProbe.live.raw && localProbe.live.raw.configCorrupt) {
+    checks.push({
+      name: '运行态配置完整性',
+      status: 'WARN',
+      detail: '服务端启动时检测到 core-config.json 损坏并已自动备份为 .corrupt.*.bak，当前以默认配置运行',
+      fix: '检查 data/core-config.json.corrupt.*.bak 修复 JSON 后重启服务'
+    });
+  }
 
   const liveInfo = localProbe.live
     ? {

@@ -9,74 +9,32 @@
 
 'use strict';
 
-const dns = require('dns');
-const net = require('net');
-const { normalizeUrlHostname, isBlockedMetadataOrLinkLocalHost } = require('./security');
+const {
+  checkStaticEndpointUrl,
+  resolveAndPinEndpoint,
+  pinnedFetch
+} = require('./outbound-fetch');
 
 const ALLOWED_AUDIO_CT_RE = /^audio\/(mpeg|mp3|wav|x-wav|ogg|opus|aac|flac|webm)$/i;
 const DEFAULT_MAX_AUDIO_BYTES = 8 * 1024 * 1024; // 8 MB 上限
 
-function isLoopbackHost(rawHost) {
-  const host = normalizeUrlHostname(rawHost);
-  return host === 'localhost'
-    || host === '127.0.0.1'
-    || host === '::1'
-    || host.startsWith('127.');
-}
-
 function isSafeTtsEndpointUrl(rawUrl, { selfPort = 0 } = {}) {
   const s = String(rawUrl || '').trim();
   if (!s) return { ok: false, reason: 'empty', msg: '地址不能为空' };
-  let parsed;
-  try {
-    parsed = new URL(s);
-  } catch (_) {
-    return { ok: false, reason: 'invalid_url', msg: 'URL 格式无效' };
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return { ok: false, reason: 'unsupported_protocol', msg: '仅支持 http/https 协议' };
-  }
-  const host = normalizeUrlHostname(parsed.hostname);
-  if (isBlockedMetadataOrLinkLocalHost(host)) {
-    return { ok: false, reason: 'blocked_metadata_host', msg: '安全限制：禁止访问云元数据或链路本地保留地址' };
-  }
-  const effPort = parsed.port ? parseInt(parsed.port, 10) : (parsed.protocol === 'https:' ? 443 : 80);
-  if (selfPort > 0 && effPort === Number(selfPort) && isLoopbackHost(host)) {
-    return { ok: false, reason: 'blocked_self_recursion', msg: '安全限制：禁止回调中枢自身端口造成递归' };
-  }
-  return { ok: true, url: parsed.toString().replace(/\/+$/, ''), host, port: effPort };
+  const r = checkStaticEndpointUrl(s, { selfPort, allowLocalhost: true });
+  if (!r.ok) return r;
+  return { ok: true, url: r.url.replace(/\/+$/, ''), host: r.host, port: r.port };
 }
 
 /**
- * 出站 DNS 解析二次校验：阻断类似 169.254.169.254.nip.io / 恶意 DNS 指向元数据、链路本地或本机自端口
+ * 出站 DNS 解析二次校验（Fail-Closed）：委托 outbound-fetch.resolveAndPinEndpoint
  */
 async function verifyResolvedEndpointDns(rawUrl, { selfPort = 0, lookupFn = null } = {}) {
-  const staticCheck = isSafeTtsEndpointUrl(rawUrl, { selfPort });
-  if (!staticCheck.ok) return staticCheck;
-  const host = staticCheck.host;
-  if (!host || net.isIP(host) !== 0) {
-    return staticCheck;
-  }
-  const doLookup = typeof lookupFn === 'function'
-    ? lookupFn
-    : (h) => dns.promises.lookup(h, { all: true });
-  try {
-    const records = await doLookup(host);
-    const list = Array.isArray(records) ? records : (records ? [records] : []);
-    for (const rec of list) {
-      const addr = normalizeUrlHostname(typeof rec === 'string' ? rec : (rec && rec.address));
-      if (!addr) continue;
-      if (isBlockedMetadataOrLinkLocalHost(addr)) {
-        return { ok: false, reason: 'blocked_dns_metadata', msg: `安全限制：域名 ${host} 解析到受限元数据/链路本地地址 (${addr})` };
-      }
-      if (selfPort > 0 && staticCheck.port === Number(selfPort) && isLoopbackHost(addr)) {
-        return { ok: false, reason: 'blocked_dns_self_recursion', msg: `安全限制：域名 ${host} 解析到本机回环并指向自身端口` };
-      }
-    }
-    return staticCheck;
-  } catch (_) {
-    return staticCheck;
-  }
+  const s = String(rawUrl || '').trim();
+  if (!s) return { ok: false, reason: 'empty', msg: '地址不能为空' };
+  const r = await resolveAndPinEndpoint(s, { selfPort, allowLocalhost: true, lookupFn });
+  if (!r.ok) return r;
+  return { ...r, url: r.url.replace(/\/+$/, '') };
 }
 
 function buildOpenAiSpeechUrl(baseUrl) {
@@ -130,37 +88,36 @@ async function synthesizeOpenAiCompatibleTts(text, {
   timeoutMs = 10000,
   selfPort = 0,
   maxBytes = DEFAULT_MAX_AUDIO_BYTES,
-  fetchImpl = fetch,
+  fetchImpl = null,
   lookupFn = null
 } = {}) {
-  const check = (fetchImpl !== fetch && !lookupFn)
+  const useCustomFetch = typeof fetchImpl === 'function';
+  const check = (useCustomFetch && !lookupFn)
     ? isSafeTtsEndpointUrl(baseUrl, { selfPort })
     : await verifyResolvedEndpointDns(baseUrl, { selfPort, lookupFn });
   if (!check.ok) {
     throw new Error(`Invalid OpenAI TTS endpoint (${check.reason})`);
   }
   const endpoint = buildOpenAiSpeechUrl(check.url);
+  const effTimeout = Math.max(1500, Math.min(30000, Number(timeoutMs) || 10000));
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), Math.max(1500, Math.min(30000, Number(timeoutMs) || 10000)));
+  const timer = setTimeout(() => ctrl.abort(), effTimeout);
   if (typeof timer.unref === 'function') timer.unref();
   try {
     const headers = { 'Content-Type': 'application/json' };
     const key = String(apiKey || '').trim();
     if (key) headers.Authorization = `Bearer ${key}`;
     const numSpeed = Number(speed);
-    const resp = await fetchImpl(endpoint, {
-      method: 'POST',
-      headers,
-      redirect: 'error',
-      body: JSON.stringify({
-        model: String(model || 'tts-1').trim() || 'tts-1',
-        input: String(text || '').trim().slice(0, 1000),
-        voice: String(voice || 'alloy').trim() || 'alloy',
-        response_format: 'mp3',
-        speed: Number.isFinite(numSpeed) ? Math.max(0.5, Math.min(2.0, numSpeed)) : 1.0
-      }),
-      signal: ctrl.signal
+    const reqBody = JSON.stringify({
+      model: String(model || 'tts-1').trim() || 'tts-1',
+      input: String(text || '').trim().slice(0, 1000),
+      voice: String(voice || 'alloy').trim() || 'alloy',
+      response_format: 'mp3',
+      speed: Number.isFinite(numSpeed) ? Math.max(0.5, Math.min(2.0, numSpeed)) : 1.0
     });
+    const resp = useCustomFetch
+      ? await fetchImpl(endpoint, { method: 'POST', headers, redirect: 'error', body: reqBody, signal: ctrl.signal })
+      : await pinnedFetch(endpoint, { method: 'POST', headers, body: reqBody, signal: ctrl.signal, timeoutMs: effTimeout, selfPort, maxBytes, lookupFn });
     if (resp.status >= 300 && resp.status < 400) {
       throw new Error(`OpenAI-compatible TTS redirect blocked (HTTP ${resp.status})`);
     }

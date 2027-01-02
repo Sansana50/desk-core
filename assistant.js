@@ -13,6 +13,7 @@
 'use strict';
 
 const { execFile } = require('child_process');
+const { pinnedFetch } = require('./src/outbound-fetch');
 const { formatReminderTimeZh } = require('./src/reminders');
 const {
   getActiveHistory,
@@ -393,10 +394,13 @@ async function callOpenAiCompat(promptObj, baseUrl, apiKey, model, routeTag, ext
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), 25000);
   try {
-    const r = await fetch(endpoint, {
+    const selfPort = parseInt(process.env.DESK_CORE_PORT || '8890', 10) || 8890;
+    const r = await pinnedFetch(endpoint, {
       method: 'POST',
       signal: c.signal,
-      redirect: 'error',
+      timeoutMs: 25000,
+      selfPort,
+      maxBytes: 2 * 1024 * 1024,
       headers,
       body: JSON.stringify(reqBody)
     });
@@ -446,10 +450,13 @@ async function callAnthropicMessages(promptObj, baseUrl, apiKey, model, routeTag
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), 25000);
   try {
-    const r = await fetch(endpoint, {
+    const selfPort = parseInt(process.env.DESK_CORE_PORT || '8890', 10) || 8890;
+    const r = await pinnedFetch(endpoint, {
       method: 'POST',
       signal: c.signal,
-      redirect: 'error',
+      timeoutMs: 25000,
+      selfPort,
+      maxBytes: 2 * 1024 * 1024,
       headers,
       body: JSON.stringify({
         model,
@@ -499,10 +506,13 @@ async function callOpenAiResponses(promptObj, baseUrl, apiKey, model, routeTag, 
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), 25000);
   try {
-    const r = await fetch(endpoint, {
+    const selfPort = parseInt(process.env.DESK_CORE_PORT || '8890', 10) || 8890;
+    const r = await pinnedFetch(endpoint, {
       method: 'POST',
       signal: c.signal,
-      redirect: 'error',
+      timeoutMs: 25000,
+      selfPort,
+      maxBytes: 2 * 1024 * 1024,
       headers,
       body: JSON.stringify({
         model,

@@ -40,7 +40,8 @@
 
 | 凭证位置 | 保护对象 | 消费方 | 请求头 |
 | :--- | :--- | :--- | :--- |
-| `desk-core/data/auth-token` | 平板 `:8890` | 平板前端、`Desk Voice APK`、ESP32 节点、本机 MCP（`DESK_CORE_TOKEN_FILE` 热读） | `X-DeskCore-Token` |
+| `desk-core/data/auth-token` | 平板 `:8890` | 平板前端、`Desk Voice APK`、本机 MCP（`DESK_CORE_TOKEN_FILE` 热读） | `X-DeskCore-Token` |
+| `desk-core/data/sensor-token`（可选） | 仅限 `POST /api/sensor/report` | ESP32-S3 等低权限硬件外设（与状态/审批彻底隔离） | `X-DeskCore-Token` |
 | `desk-hub/data/auth-token` | PC `:8899` 与 `:8898`（共用） | 平板 `Desk Core`（填入 `core-config.json` 的 `pcNode.token`） | `X-DeskHub-Token` |
 
 ---
@@ -48,7 +49,7 @@
 ## 3. 仓库子系统边界与日常修改纪律
 
 - **`desk-core` 内的 4 条线**：
-  1. `server.js` + `src/` + `assistant.js` + `edge-tts.js`：24/7 边缘 Node 后端；
+  1. `server.js`（外壳与鉴权调度）+ `src/routes/{config,voice,data,action}-routes.js`（分域路由）+ `src/outbound-fetch.js`（连接级 DNS IP Pinning 出站引擎）+ `src/voice-bus.js` / `src/tts-router.js` / `assistant.js`：24/7 边缘 Node 后端；
   2. `public/`：零构建前端（含 10 个同步给 `desk-hub` 的共享文件）；
   3. `android-voice/`：Kotlin 端侧离线语音伴侣 APK（`VoiceWakeService.kt` 等）；
   4. `hardware/esp32-desk-sensor/` & `mcp/`：ESP32-S3 物理外设固件与 MCP stdio 桥接。

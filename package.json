@@ -1,6 +1,6 @@
 {
   "name": "desk-core",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "24/7 Edge Desk Hub + AI Agent MCP Physical Terminal (Browser L1 / Android Offline Voice L2 / ESP32-S3 Radar & Knob L3) + Optional Wireless PC Compute Dock.",
   "main": "server.js",
   "bin": {
@@ -12,7 +12,7 @@
     "doctor": "node scripts/doctor.js",
     "test": "node --test test/*.test.js",
     "sync-ui": "node scripts/sync-shared-ui.js",
-    "check": "node --check server.js && node --check mcp/server.js && node --check scripts/doctor.js && node --check scripts/sync-shared-ui.js && node --check assistant.js && node --check edge-tts.js && node --check qr.js && node --check wol.js && node --check src/security.js && node --check src/doctor-kit.js && node --check src/config-schema.js && node --check src/config.js && node --check src/audit-log.js && node --check src/tts-router.js && node --check src/voice-bus.js && node --check src/otp.js && node --check src/weather.js && node --check src/widgets.js && node --check src/reminders.js && node --check src/voice-duck.js && node --check src/pc-dock.js && node --check src/pc-wake.js && node --check src/life-memory.js && node --check src/mi-health.js && node --check src/edge-telemetry.js && node --check src/ai/actions.js && node --check src/ai/memory.js && node --check public/app.js && node --check public/core-addon.js && node scripts/sync-shared-ui.js --check"
+    "check": "node --check server.js && node --check mcp/server.js && node --check scripts/doctor.js && node --check scripts/sync-shared-ui.js && node --check assistant.js && node --check edge-tts.js && node --check qr.js && node --check wol.js && node --check src/security.js && node --check src/outbound-fetch.js && node --check src/doctor-kit.js && node --check src/config-schema.js && node --check src/config.js && node --check src/audit-log.js && node --check src/tts-router.js && node --check src/voice-bus.js && node --check src/routes/config-routes.js && node --check src/routes/voice-routes.js && node --check src/routes/data-routes.js && node --check src/routes/action-routes.js && node --check src/otp.js && node --check src/weather.js && node --check src/widgets.js && node --check src/reminders.js && node --check src/voice-duck.js && node --check src/pc-dock.js && node --check src/pc-wake.js && node --check src/life-memory.js && node --check src/mi-health.js && node --check src/edge-telemetry.js && node --check src/ai/actions.js && node --check src/ai/memory.js && node --check public/app.js && node --check public/core-addon.js && node scripts/sync-shared-ui.js --check"
   },
   "engines": {
     "node": ">=20.0.0"

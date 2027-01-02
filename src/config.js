@@ -239,8 +239,15 @@ function saveConfig(filePath, cfg) {
   writeJsonAtomicSync(filePath, cfg);
 }
 
+let lastConfigLoadStatus = { corrupt: false, backupPath: '', error: '' };
+
+function getLastConfigLoadStatus() {
+  return { ...lastConfigLoadStatus };
+}
+
 function loadConfig(filePath) {
   let corruptDetected = false;
+  lastConfigLoadStatus = { corrupt: false, backupPath: '', error: '' };
   try {
     if (fs.existsSync(filePath)) {
       const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -257,13 +264,16 @@ function loadConfig(filePath) {
     }
   } catch (err) {
     corruptDetected = true;
+    let backupPath = '';
     try {
-      const bakPath = `${filePath}.corrupt.${Date.now()}.bak`;
-      fs.copyFileSync(filePath, bakPath);
-      console.error(`[DeskConfig] 配置文件解析失败，已先备份至 ${bakPath} 防数据丢失：${err && err.message}`);
+      backupPath = `${filePath}.corrupt.${Date.now()}.bak`;
+      fs.copyFileSync(filePath, backupPath);
+      console.error(`[DeskConfig] 配置文件解析失败，已先备份至 ${backupPath} 防数据丢失：${err && err.message}`);
     } catch (_) {
+      backupPath = '';
       console.error(`[DeskConfig] 配置文件解析失败：${err && err.message}`);
     }
+    lastConfigLoadStatus = { corrupt: true, backupPath, error: String((err && err.message) || 'parse_error') };
   }
   const init = {
     weather: { ...DEFAULT_CORE_CONFIG.weather },
@@ -323,5 +333,6 @@ module.exports = {
   normalizeSensorAutomation,
   maskSecret,
   loadConfig,
+  getLastConfigLoadStatus,
   saveConfig
 };
